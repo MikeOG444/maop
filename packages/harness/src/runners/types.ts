@@ -40,6 +40,15 @@ export type RunResult = RunOutcomeResult | RunReleaseResult
 
 export interface Runner {
   kind: string
+  /**
+   * The runner's declared worst-case NON-execution overhead in milliseconds:
+   * time `run` may legitimately spend outside the agent's own `timeoutMs`
+   * window (session setup, kill headroom, teardown). The worker's backstop
+   * (runWithBackstop, worker.ts) adds it to its deadline so a runner's native
+   * timeout path can win the race. Omitted means 0: the backstop allows only
+   * its bare grace beyond `timeoutMs`.
+   */
+  readonly overheadMs?: number
   available(): Promise<boolean>
   run(ctx: RunContext): Promise<RunResult>
 }

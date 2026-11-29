@@ -8,8 +8,9 @@ a sentence rather than a vibe.
 Requirement language is RFC-2119 (MUST/SHOULD/MAY). Every requirement carries one of two
 status markers, and the distinction is load-bearing:
 
-- **[Implemented — v0.2]** — the code does this today; the text names the real schema,
-  table, or function. If the code and the spec disagree, one of them has a bug worth filing.
+- **[Implemented — v0.2]** / **[Implemented — v0.3]** — the code does this today; the tag
+  names the release that shipped the behavior, and the text names the real schema, table,
+  or function. If the code and the spec disagree, one of them has a bug worth filing.
 - **[Defined — target v0.3]** — a design decision made ahead of implementation. Decided,
   not speculative; marked honestly so nobody mistakes intent for behavior.
 

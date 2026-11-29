@@ -13,7 +13,8 @@ const HELP = `${bold('maop demo')} — deterministic end-to-end proof, fully in-
 Usage: maop demo
 
 Creates three tasks (A research → B implement → C ship, C requires a
-human ack), then drives one orchestrator and one mock-runner worker
+human ack), then drives one orchestrator, one mock-runner executor and
+an independent mock-runner verifier (claimNext refuses self-verification)
 tick-by-tick through the full lifecycle:
 
   created → routed → executed → delivered → verified → presented → done
@@ -197,21 +198,35 @@ export async function cmdDemo(argv: string[]): Promise<number> {
     console.log(`created  C ${c.id}  'Ship summary' (${implementRole}, depends on B, requires ack)`)
     console.log('')
 
-    // 3. Drive one orchestrator + one worker deterministically, tick by tick.
+    // 3. Drive one orchestrator + two workers deterministically, tick by tick.
+    //    Two workers, not one: claimNext's self-verify guard refuses to hand a
+    //    verify claim to the agent that made the delivery, so the demo runs an
+    //    executor and an independent verifier — which is also the honest shape.
     const orchestrator = new Orchestrator({ config, store, catalog })
-    const workerRoles = [...new Set([...roleNames, researchRole, implementRole, verifyRole])]
+    const executeRoles = [...new Set([...roleNames.filter((r) => r !== verifyRole), researchRole, implementRole])]
+    const verifierRoles = [verifyRole]
     const worker = new Worker({
       config,
       store,
       catalog,
-      roles: workerRoles,
+      roles: executeRoles,
       runner: 'mock',
       id: 'demo-worker',
       name: 'demo worker',
     })
+    const verifier = new Worker({
+      config,
+      store,
+      catalog,
+      roles: verifierRoles,
+      runner: 'mock',
+      id: 'demo-verifier',
+      name: 'demo verifier',
+    })
     // run() normally registers the worker; the demo drives tick() directly,
     // so register here or the dispatcher records capability blockers.
-    store.upsertWorker({ id: 'agent:demo-worker', name: 'demo worker', roles: workerRoles, runner: 'mock' })
+    store.upsertWorker({ id: 'agent:demo-worker', name: 'demo worker', roles: executeRoles, runner: 'mock' })
+    store.upsertWorker({ id: 'agent:demo-verifier', name: 'demo verifier', roles: verifierRoles, runner: 'mock' })
 
     let lastSeq = 0
     const drain = (): void => {
@@ -229,6 +244,7 @@ export async function cmdDemo(argv: string[]): Promise<number> {
       for (; iterations < MAX_ITERATIONS; iterations++) {
         orchestrator.tick()
         await worker.tick()
+        await verifier.tick()
 
         // In real use these two moves happen in the dashboard's decision
         // inbox / task view; the demo plays the human after a short delay.
@@ -251,6 +267,7 @@ export async function cmdDemo(argv: string[]): Promise<number> {
       }
     } finally {
       worker.stop()
+      verifier.stop()
     }
     drain()
 

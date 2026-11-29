@@ -1,5 +1,7 @@
 # MAOP — Multi-Agent Orchestration Platform
 
+[![ci](https://github.com/MikeOG444/maop/actions/workflows/ci.yml/badge.svg)](https://github.com/MikeOG444/maop/actions/workflows/ci.yml)
+
 An open-source platform for **asynchronous agent work**: an orchestrator, pull-based worker harnesses, a versioned role catalog, and durable shared task records — with a functional control dashboard where humans observe passively and act only when a decision is genuinely theirs.
 
 MAOP is a reference implementation of the [Guiding Principles for Asynchronous Agent Work](docs/guiding-principles.md):

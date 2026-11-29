@@ -2,7 +2,10 @@
 // role-pin dispatch gate (docs/catalog.md "Versions and pins"): a pin that
 // exists but no longer matches the catalog's current content-hash version
 // must hold the task in 'tasked' with a once-per-task+role advisory note;
-// no pin means unrestricted dispatch.
+// no pin means unrestricted dispatch. Also the delivered-stall note
+// (authority.md §4.3): a delivered task whose only online verifyRole holder
+// is its own deliverer gets a one-time advisory note, since claimNext
+// refuses self-verification and the task would otherwise stall silently.
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -113,5 +116,71 @@ describe('tasked → ready routing and the role-pin gate', () => {
     )
     orchestrator.tick()
     expect(store.getTask(task.id)!.state).toBe('planning')
+  })
+})
+
+describe('delivered-stall note (authority.md §4.3)', () => {
+  /** create -> tick (tasked→ready) -> claim execute as agentId -> deliver. */
+  function deliverTask(agentId: string): Task {
+    const task = createDispatchableTask()
+    orchestrator.tick()
+    expect(store.getTask(task.id)!.state).toBe('ready')
+    const asg = store.claimNext({ agentId, roles: ['implementer'] })
+    if (!asg) throw new Error('expected an execute claim, got null')
+    const res = store.completeStep(
+      asg.claim.token,
+      {
+        status: 'delivered',
+        artifact: { kind: 'git', branch: 'task/widget', commit: 'abc1234', summary: 'widget implemented' },
+      },
+      agentId
+    )
+    if (!res.ok) throw new Error(`deliver failed: ${res.reason}`)
+    const after = store.getTask(task.id)!
+    expect(after.state).toBe('delivered')
+    return after
+  }
+
+  function stallNotes(taskId: string): string[] {
+    return noteTexts(taskId).filter((t) => t.includes('Verification stalled'))
+  }
+
+  it('notes once when the only online verifyRole holder is the deliverer, naming the self-verify refusal', () => {
+    store.upsertWorker({ id: 'agent:A', name: 'A', roles: ['implementer', 'verifier'], runner: 'mock' })
+    const task = deliverTask('agent:A')
+
+    orchestrator.tick()
+    const notes = stallNotes(task.id)
+    expect(notes).toHaveLength(1)
+    expect(notes[0]).toContain('no independent verifier online for role verifier')
+    expect(notes[0]).toContain('agent:A')
+    expect(notes[0]).toContain('refuses self-verification')
+
+    // advisory de-duplication: a second tick neither moves the task nor repeats the note
+    orchestrator.tick()
+    expect(store.getTask(task.id)!.state).toBe('delivered')
+    expect(stallNotes(task.id)).toHaveLength(1)
+  })
+
+  it('notes (without the self-verify clause) when no online worker holds the verify role at all', () => {
+    store.upsertWorker({ id: 'agent:A', name: 'A', roles: ['implementer'], runner: 'mock' })
+    const task = deliverTask('agent:A')
+
+    orchestrator.tick()
+    const notes = stallNotes(task.id)
+    expect(notes).toHaveLength(1)
+    expect(notes[0]).toContain('no independent verifier online for role verifier')
+    expect(notes[0]).not.toContain('refuses self-verification')
+  })
+
+  it('records no stall note for a fresh task once an independent verifier is online', () => {
+    store.upsertWorker({ id: 'agent:A', name: 'A', roles: ['implementer', 'verifier'], runner: 'mock' })
+    store.upsertWorker({ id: 'agent:B', name: 'B', roles: ['verifier'], runner: 'mock' })
+    const task = deliverTask('agent:A')
+
+    orchestrator.tick()
+    orchestrator.tick()
+    expect(stallNotes(task.id)).toHaveLength(0)
+    expect(store.getTask(task.id)!.state).toBe('delivered') // B has not claimed; just no false stall
   })
 })

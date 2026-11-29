@@ -16,7 +16,11 @@
  *                                 event; auto-closes unless the task requires ack.
  *   f. worker liveness          — workers whose heartbeat went stale are marked
  *                                 offline so routing sees real availability.
- *   g. blocked revisits         — deliberately out of v0.1.
+ *   g. delivered stall notes    — authority.md §4.3: a delivered task whose
+ *                                 only online verifyRole holder is its own
+ *                                 deliverer cannot be verify-claimed (claimNext
+ *                                 refuses self-verification); record why, once.
+ *   h. blocked revisits         — deliberately out of v0.1.
  */
 import { serve } from '@hono/node-server'
 import type { Catalog } from '@maop/catalog'
@@ -42,6 +46,7 @@ export class Orchestrator {
   private readonly notedIntake = new Set<string>()
   private readonly notedCapability = new Set<string>()
   private readonly notedPinMismatch = new Set<string>()
+  private readonly notedVerifyStall = new Set<string>()
 
   constructor(opts: OrchestratorOptions) {
     this.config = opts.config
@@ -112,7 +117,13 @@ export class Orchestrator {
       }
     }
 
-    // g. blocked tasks with a recorded revisitAt: deliberately out of v0.1
+    // g. delivered tasks with no independent verifier online: surface the stall
+    // (runs after f so this tick's stale-heartbeat workers already read offline)
+    for (const task of store.listTasks({ state: 'delivered' })) {
+      this.noteVerifyStall(task)
+    }
+
+    // h. blocked tasks with a recorded revisitAt: deliberately out of v0.1
   }
 
   /** Pin gate: the role was edited after its version was approved — record why dispatch is held. */
@@ -125,6 +136,41 @@ export class Orchestrator {
       ACTOR,
       `role ${roleName} version ${current} is not the approved pinned version ${pinned}. ` +
         `The task stays in 'tasked' until the current version is re-approved with 'maop roles pin ${roleName}'.`
+    )
+  }
+
+  /**
+   * Passive observation for authority.md §4.3: a delivered task can only leave
+   * 'delivered' via a verify claim, and claimNext refuses to grant one to the
+   * agent that recorded the latest delivery. When the only online holder(s) of
+   * the task's verifyRole are that deliverer — or there are none — the task is
+   * stalled; record why, once per task. The check is role- and identity-aware
+   * only (registered roles, worker liveness, the latest delivery's createdBy):
+   * it does not consider role pins or project membership, so a worker it
+   * counts as independent may still be unable to claim for other reasons.
+   * Advisory and de-duplicated like the other notes; correctness never
+   * depends on the set.
+   */
+  private noteVerifyStall(task: Task): void {
+    if (this.notedVerifyStall.has(task.id)) return
+    const candidates = this.store
+      .listWorkers()
+      .filter((w) => w.status === 'online' && w.roles.includes(task.verifyRole))
+    const deliverer = this.store.latestDelivery(task.id)?.createdBy
+    if (candidates.some((w) => w.id !== deliverer)) return // independent verifier online: no stall
+    const selfOnly = candidates.length > 0 // every online candidate is the deliverer
+    // Under the deployment waiver the deliverer itself may claim verify, so a
+    // deliverer-only roster is not a stall.
+    if (selfOnly && this.config.allowSelfVerify) return
+    this.notedVerifyStall.add(task.id)
+    this.store.appendNote(
+      task.id,
+      ACTOR,
+      `Verification stalled: no independent verifier online for role ${task.verifyRole}.` +
+        (selfOnly
+          ? ` The only online worker holding the role (${deliverer}) recorded the latest delivery, and claimNext refuses self-verification.`
+          : '') +
+        ` The task stays queued in delivered.`
     )
   }
 

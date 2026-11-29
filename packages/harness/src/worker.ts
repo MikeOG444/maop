@@ -3,7 +3,73 @@ import { installSkillsIntoWorkspace, type Catalog } from '@maop/catalog'
 import { PLANNER_ROLE, type MaopConfig, type Store, type WorkerOutcome } from '@maop/core'
 import { buildPrompt, buildSystemPromptAppend, type PromptExtras } from './prompt.ts'
 import { createRunner, type Runner, type RunnerKind } from './runners/index.ts'
+import type { RunContext, RunResult } from './runners/types.ts'
 import { prepareWorkspace } from './workspace.ts'
+
+/**
+ * Headroom past the role's timeoutMs plus the runner's declared overheadMs
+ * before the worker-level backstop fires.
+ */
+export const BACKSTOP_GRACE_MS = 30_000
+
+/** Largest delay Node's setTimeout honors; anything above is clamped to 1 ms. */
+const MAX_TIMEOUT_DELAY_MS = 2 ** 31 - 1
+
+/**
+ * Worker-level timeout backstop (role-catalog.md §3.2 [Implemented — v0.3]):
+ * arm a worker-owned timer at `timeoutMs + overheadMs + graceMs` that aborts
+ * the runner through the shared controller, so a runner that ignores
+ * `timeoutMs` (e.g. mock) can never run unbounded. `overheadMs` is the
+ * runner's declared worst-case non-execution overhead (Runner.overheadMs —
+ * session setup, kill headroom, teardown; herder declares 120 s, claude and
+ * mock declare nothing), and the grace sits on top of that budget: together
+ * they let runner-native enforcement win when it works — the claude runner's
+ * own timer fires at timeoutMs and keeps its documented `failed` outcome, and
+ * herder's exit-4 timeout-release (which refunds the attempt by design)
+ * returns inside its declared overhead budget. When the backstop DOES fire,
+ * whatever the runner produces afterwards — a rejection, a late outcome, or a
+ * release request — is superseded by a `failed` outcome noting the backstop
+ * (a release here would refund the attempt and requeue a task whose runner
+ * ignores timeouts, i.e. unbounded retry of an unbounded run). An abort from
+ * elsewhere (lease lost, shutdown) propagates unchanged. The delay is clamped
+ * to the 32-bit setTimeout max (a larger delay would be clamped to 1 ms by
+ * Node, firing the backstop instantly), and the timer is only armed after
+ * `run(ctx)` has been invoked successfully — a synchronous throw propagates
+ * with no timer left behind.
+ */
+export async function runWithBackstop(
+  run: (ctx: RunContext) => Promise<RunResult>,
+  ctx: RunContext,
+  abort: AbortController,
+  overheadMs = 0,
+  graceMs: number = BACKSTOP_GRACE_MS
+): Promise<RunResult> {
+  // invoke the runner FIRST: if run throws synchronously, the error propagates
+  // before any timer exists, so nothing leaks or fires a spurious later abort
+  const running = run(ctx)
+  // a runner settling (or rejecting) only after the backstop already won the
+  // race must not surface as an unhandled rejection
+  running.catch(() => {})
+
+  const delay = Math.min(ctx.timeoutMs + overheadMs + graceMs, MAX_TIMEOUT_DELAY_MS)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const backstop = new Promise<RunResult>((resolve) => {
+    timer = setTimeout(() => {
+      const notes = `worker backstop timeout after ${delay}ms`
+      // resolve BEFORE aborting: the backstop outcome deterministically wins
+      // the race (a cooperating runner's abort rejection settles synchronously
+      // inside abort()), and a runner whose promise NEVER settles cannot wedge
+      // the worker either
+      resolve({ outcome: { status: 'failed', notes } })
+      abort.abort(new Error(notes))
+    }, delay)
+  })
+  try {
+    return await Promise.race([running, backstop])
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
 export interface WorkerOptions {
   config: MaopConfig
@@ -86,6 +152,9 @@ export class Worker {
       agentId: this.agentId,
       roles,
       roleVersions,
+      // deployment flag (authority.md §4.3): a granted waiver is recorded on
+      // the claim.created event as selfVerifyWaived by the store
+      allowSelfVerify: this.config.allowSelfVerify,
       leaseMs: this.leaseMs,
       project: this.config.project,
     })
@@ -168,19 +237,27 @@ export class Worker {
         const prompt = buildPrompt(assignment, role, extras)
         const systemPromptAppend = buildSystemPromptAppend(role)
 
-        const result = await this.runner.run({
-          assignment,
-          role,
-          workspaceDir,
-          prompt,
-          systemPromptAppend,
-          timeoutMs: Math.max(1, Math.round(role.config.timeoutMinutes * 60_000)),
-          signal: abort.signal,
-          onSession: (sid) => {
-            sessionId = sid
-            this.store.setClaimSession(token, sid)
+        // The backstop wraps EVERY runner (role-catalog.md §3.2): runner-native
+        // timeout enforcement fires first where it exists; a runner is aborted
+        // at timeoutMs + its declared overhead + grace.
+        const result = await runWithBackstop(
+          (c) => this.runner.run(c),
+          {
+            assignment,
+            role,
+            workspaceDir,
+            prompt,
+            systemPromptAppend,
+            timeoutMs: Math.max(1, Math.round(role.config.timeoutMinutes * 60_000)),
+            signal: abort.signal,
+            onSession: (sid) => {
+              sessionId = sid
+              this.store.setClaimSession(token, sid)
+            },
           },
-        })
+          abort,
+          this.runner.overheadMs ?? 0
+        )
         if (result.release) {
           releaseReason = result.reason
           sessionId = result.sessionId ?? sessionId
@@ -255,6 +332,9 @@ export class Worker {
       name: this.name,
       roles: this.requestedRoles,
       runner: this.runnerKind,
+      // project-membership guard (authority.md §3.3): registering the served
+      // project(s) bounds every later claim by this agentId to that set
+      projects: [this.config.project],
     })
 
     const onSigint = () => {

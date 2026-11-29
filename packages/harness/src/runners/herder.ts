@@ -69,6 +69,16 @@ function herder(
 export class HerderRunner implements Runner {
   readonly kind = 'herder'
 
+  /**
+   * Declared worst-case non-execution overhead (Runner.overheadMs): up to 60 s
+   * for `session new` (its own child timeout), 30 s of kill headroom the
+   * `session wait` child gets beyond `timeoutMs`, and up to ~20 s for archive,
+   * rounded up. The worker's backstop arms at `timeoutMs + overheadMs + grace`,
+   * so herder's native exit-4 timeout-release (which refunds the attempt by
+   * design) wins the race instead of being superseded by a backstop `failed`.
+   */
+  readonly overheadMs = 120_000
+
   async available(): Promise<boolean> {
     if (!hasOnPath('herder')) return false
     try {

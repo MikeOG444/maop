@@ -162,6 +162,13 @@ export interface ClaimRequest {
   roles: string[]
   /** Role name → role content-hash version (recorded on the claim, principle 5). */
   roleVersions?: Record<string, string>
+  /**
+   * Waive the no-self-verification rule (authority.md §4.3) for this request.
+   * Workers pass the deployment flag `MaopConfig.allowSelfVerify` here; a
+   * granted waiver is recorded on the claim.created event as
+   * `selfVerifyWaived: true`.
+   */
+  allowSelfVerify?: boolean
   leaseMs?: number
   project?: string
   /** Restrict to a specific task (used by tests and targeted re-runs). */
@@ -522,6 +529,49 @@ export class Store {
     if (roles.length === 0) return null
 
     const claim = this.db.transaction((): Claim | null => {
+      // PROJECT-MEMBERSHIP GUARD (authority.md §3.3): when the requesting agent
+      // has a workers row that registered the projects it serves (workers.meta
+      // `projects`), claims are bounded by that set. A request naming a project
+      // outside the set is refused outright; a request with NO project is
+      // scoped to the registered project(s) — single or several — and NOT to
+      // all projects. An agentId with no workers row (tests, trusted CLI code)
+      // keeps the old unrestricted behavior, as does a worker registered
+      // without projects — but the HARNESS always passes its project(s) at
+      // registration, so a real worker is always bounded. The claim-anything
+      // form survives only for explicitly targeted claims (`req.taskId`, the
+      // CLI's --task path).
+      let projectScope: string[] | null = null
+      const workerRow = this.db.prepare(`SELECT meta FROM workers WHERE id = ?`).get(req.agentId) as
+        | { meta: string }
+        | undefined
+      if (workerRow) {
+        const registered = J.parse<Record<string, unknown>>(workerRow.meta, {}).projects
+        if (Array.isArray(registered) && registered.length > 0 && registered.every((p) => typeof p === 'string')) {
+          if (req.project != null) {
+            if (!registered.includes(req.project)) return null
+          } else if (req.taskId == null) {
+            projectScope = registered as string[]
+          }
+        }
+      }
+
+      // PIN GUARD (task-records.md §5.2, role-catalog.md §5): a pinned role is
+      // claimable only when the worker's reported version matches the pin.
+      // Checked per candidate (skip, don't throw — other candidates may be
+      // claimable); the pin lookup is cached per role within this call.
+      const pinCache = new Map<string, string | null>()
+      const pinnedVersion = (name: string): string | null => {
+        let v = pinCache.get(name)
+        if (v === undefined) {
+          const r = this.db.prepare(`SELECT version FROM role_pins WHERE name = ?`).get(name) as
+            | { version: string }
+            | undefined
+          v = r?.version ?? null
+          pinCache.set(name, v)
+        }
+        return v
+      }
+
       const params: unknown[] = []
       const rolePh = roles.map(() => '?').join(',')
       const conds: string[] = []
@@ -537,13 +587,20 @@ export class Store {
       let sql = `SELECT * FROM tasks WHERE (${conds.join(' OR ')})
         AND (run_after IS NULL OR run_after <= ?)`
       params.push(now)
-      if (req.project) {
+      // Same nullish test as the membership guard above: an empty-string
+      // project must be a real (unmatchable) filter, never an escape to
+      // all-projects scope.
+      if (req.project != null) {
         sql += ` AND project = ?`
         params.push(req.project)
       }
       if (req.taskId) {
         sql += ` AND id = ?`
         params.push(req.taskId)
+      }
+      if (projectScope) {
+        sql += ` AND project IN (${projectScope.map(() => '?').join(',')})`
+        params.push(...projectScope)
       }
       sql += ` ORDER BY priority DESC, created_at ASC`
 
@@ -555,6 +612,27 @@ export class Store {
         const role =
           task.state === 'planning' ? PLANNER_ROLE : step === 'verify' ? task.verifyRole : (task.role as string)
         if (!roles.includes(role)) continue
+
+        // PIN GUARD: a pinned role requires the worker's reported version to be
+        // present and equal to the pin; otherwise skip this candidate.
+        const pin = pinnedVersion(role)
+        if (pin != null && req.roleVersions?.[role] !== pin) continue
+
+        // SELF-VERIFY GUARD (authority.md §4.3): the agent that recorded the
+        // latest delivery must not verify it. completeStep records deliveries
+        // with created_by = actor ?? claim.agentId, and the worker passes its
+        // own agentId as actor (packages/harness/src/worker.ts), so the
+        // comparison is agentId-to-agentId. The deployment flag
+        // (MaopConfig.allowSelfVerify, passed through req.allowSelfVerify)
+        // waives the rule; the waiver is recorded on the claim.created event.
+        let selfVerifyWaived = false
+        if (step === 'verify') {
+          const delivery = this.latestDelivery(task.id)
+          if (delivery && delivery.createdBy === req.agentId) {
+            if (!req.allowSelfVerify) continue
+            selfVerifyWaived = true
+          }
+        }
 
         // execute claims count against attempts; verify claims against the
         // task's own verify counter (so a failing verifier cannot loop forever)
@@ -580,7 +658,13 @@ export class Store {
              VALUES(?,?,?,?,?,?,?,?,?,'active',?,?,?)`
           )
           .run(id, task.id, task.revision, step, attempt, req.agentId, role, req.roleVersions?.[role] ?? null, token, now, expiresAt, now)
-        this.event(task.id, EVENT.CLAIM_CREATED, req.agentId, { step, role, attempt, claimId: id })
+        this.event(task.id, EVENT.CLAIM_CREATED, req.agentId, {
+          step,
+          role,
+          attempt,
+          claimId: id,
+          ...(selfVerifyWaived ? { selfVerifyWaived: true } : {}),
+        })
         this.event(task.id, EVENT.TASK_STATE, req.agentId, { to: toState, from: [fromState] })
         return rowToClaim(
           this.db.prepare(`SELECT * FROM claims WHERE id = ?`).get(id) as Record<string, unknown>
@@ -1379,8 +1463,27 @@ export class Store {
 
   // -- workers -------------------------------------------------------------
 
-  upsertWorker(info: { id: string; name: string; roles: string[]; runner: string; meta?: Record<string, unknown> }): void {
+  /**
+   * Register (or refresh) a worker. `projects` — the projects this worker
+   * serves — is persisted in workers.meta and bounds the worker's claims
+   * (claimNext's project-membership guard, authority.md §3.3). Registering
+   * WITHOUT projects keeps the worker unrestricted for backward compatibility
+   * (existing callers, tests, trusted CLI code) — but the HARNESS always
+   * passes its project(s), so a real worker is always bounded.
+   */
+  upsertWorker(info: {
+    id: string
+    name: string
+    roles: string[]
+    runner: string
+    projects?: string[]
+    meta?: Record<string, unknown>
+  }): void {
     const now = nowIso()
+    const meta: Record<string, unknown> = {
+      ...(info.meta ?? {}),
+      ...(info.projects && info.projects.length > 0 ? { projects: info.projects } : {}),
+    }
     this.db
       .prepare(
         `INSERT INTO workers(id, name, roles, runner, status, started_at, heartbeat_at, meta)
@@ -1388,8 +1491,13 @@ export class Store {
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, roles = excluded.roles, runner = excluded.runner,
            status = 'online', heartbeat_at = excluded.heartbeat_at, meta = excluded.meta`
       )
-      .run(info.id, info.name, J.str(info.roles), info.runner, now, now, J.str(info.meta ?? {}))
-    this.event(null, EVENT.WORKER_ONLINE, info.id, { name: info.name, roles: info.roles, runner: info.runner })
+      .run(info.id, info.name, J.str(info.roles), info.runner, now, now, J.str(meta))
+    this.event(null, EVENT.WORKER_ONLINE, info.id, {
+      name: info.name,
+      roles: info.roles,
+      runner: info.runner,
+      ...(info.projects && info.projects.length > 0 ? { projects: info.projects } : {}),
+    })
   }
 
   heartbeatWorker(id: string): void {

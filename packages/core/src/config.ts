@@ -11,11 +11,19 @@ export const MaopConfigSchema = z.object({
   workspacesDir: z.string().default('.maop/workspaces'),
   /** Orchestrator HTTP port (dashboard + API). Binds to 127.0.0.1. */
   port: z.number().int().default(4100),
-  project: z.string().default('default'),
+  /** Project name; must be non-empty (an empty project cannot scope claims). */
+  project: z.string().min(1).default('default'),
   /** Poll interval for orchestrator and worker watcher loops, ms. */
   pollMs: z.number().int().default(2000),
   /** Claim lease duration, ms. Workers heartbeat at lease/3. */
   leaseMs: z.number().int().default(5 * 60_000),
+  /**
+   * Deployment flag waiving the no-self-verification rule (authority.md §4.3):
+   * when true, the agent that recorded a task's latest delivery may also claim
+   * its verification. Every waived claim is recorded on the claim.created
+   * event (`selfVerifyWaived: true`) so the record shows independence was waived.
+   */
+  allowSelfVerify: z.boolean().default(false),
 })
 export type MaopConfig = z.output<typeof MaopConfigSchema> & { root: string }
 

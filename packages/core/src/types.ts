@@ -52,7 +52,7 @@ export const TaskScopeSchema = z
 export type TaskScope = z.infer<typeof TaskScopeSchema>
 
 export const TaskSpecInputSchema = z.object({
-  project: z.string().default('default'),
+  project: z.string().min(1).default('default'),
   parentId: z.string().optional(),
   title: z.string().min(1),
   /** Desired outcome — what done means, in prose. */

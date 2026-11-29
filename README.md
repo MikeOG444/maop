@@ -78,7 +78,7 @@ npm run maop -- purge --yes --workspaces --vacuum   # actually delete, with work
 | `@maop/dashboard` | Control dashboard: board, task detail with full audit timeline, decision inbox, workers, roles |
 | `@maop/cli` | `maop` — init, intake, tasks, decisions, workers, roles, catalog, orchestrator, worker, report, purge, demo |
 
-Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design, [docs/catalog.md](docs/catalog.md) for roles and skills, and [docs/herder.md](docs/herder.md) for running workers under herder.
+Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design, [docs/spec/](docs/spec/README.md) for the normative specification (records, state machine, roles, authority, harness contract, execution), [docs/catalog.md](docs/catalog.md) for roles and skills, and [docs/herder.md](docs/herder.md) for running workers under herder.
 
 ## Runners
 

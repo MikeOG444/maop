@@ -1,0 +1,135 @@
+# Task and Result Records
+
+This document is the normative contract for MAOP's task and result records: the fields a task carries, what "complete enough to dispatch" means, how source material and evidence are referenced, how revisions are versioned, what each result record is evidence of, and how routing decisions, plans, and child assignments stay linked so a finished task can be reconstructed from the shared record alone. The key words MUST, MUST NOT, SHOULD, SHOULD NOT, and MAY are to be interpreted as in RFC 2119. Requirement blocks are marked **[Implemented — v0.2]** when the code does this today, or **[Defined — target v0.3]** for behavior specified ahead of implementation. Sibling specs: state-machine.md (transitions), role-catalog.md (role versions and pinning), authority.md (who may write which record), harness.md (assignment/outcome schemas), execution.md (claims, idempotency, delivery evidence).
+
+## 1. The task record
+
+**[Implemented — v0.2]** A task is one row in the `tasks` table (packages/core/src/schema.ts) whose spec fields are validated by `TaskSpecInputSchema` and whose full shape is the `Task` interface (packages/core/src/types.ts). The spec fields, settable at creation (`Store.createTask`) and — with the exception noted below — by revision (`Store.reviseTask`):
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `title` | string, non-empty | — (required) | Short name for the work. |
+| `outcome` | string | `''` | What done means, in prose a stranger could act on. |
+| `owner` | string | `''` | Accountable owner, e.g. `human:mike` or `agent:planner-1`. |
+| `role` | string? | unset | Role from the catalog. Omitted → the task routes through planning. |
+| `verifyRole` | string | `'verifier'` | Role whose workers may claim this task's verify step. |
+| `acceptanceCriteria` | string[] | `[]` | Checks a verifier can evaluate. |
+| `scope` | `TaskScopeSchema` | `{}` | `repo`, `branch`, `paths`, `constraints`, `workspace`, `notes`; passthrough object, extra keys preserved. |
+| `deps` | string[] | `[]` | Task ids this task depends on. Satisfied when the dep reaches a state in `DEP_SATISFIED_STATES` (`verified`, `presented`, `done`). |
+| `context` | string[] | `[]` | Source references (§3). |
+| `priority` | int | `0` | Higher claims first (`claimNext` orders by priority DESC, created_at ASC). |
+| `maxAttempts` | int ≥ 1 | `3` | Bound on execute attempts; also caps verify attempts per delivery. |
+| `requiresAck` | boolean | `false` | When true the task stays `presented` until `acknowledgeTask`. |
+| `project` | string | `'default'` | Owning project. |
+| `parentId` | string? | unset | Parent task id; set on plan-created children (§6.2). |
+
+**[Implemented — v0.2]** `project` and `parentId` are settable at creation only: `Store.reviseTask`'s UPDATE (packages/core/src/store.ts:reviseTask) writes every other spec column but not `project` or `parent_id`, so a revision patch naming them does not change the task row. Caveat: the merged spec snapshotted into `task_revisions` *does* include such patched values, so the snapshot and the live row can diverge. **[Defined — target v0.3]** `reviseTask` MUST reject a patch that changes `project` or `parentId` — moving work across projects or re-parenting it is a new task superseding the old (authority.md §3.4) — so the revision snapshot always equals the live row.
+
+**[Implemented — v0.2]** The store adds the system-owned fields: `id` (prefixed `t_`), `revision` (starts at 1), `state` (one of `TASK_STATES`), `attempts`, `verifyAttempts`, `runAfter` (retry backoff gate), `blockedReason`, `supersededBy`, `createdAt`, `updatedAt`. Agents MUST NOT write these directly; they change only through store operations, each of which appends an event (§6.1).
+
+**[Defined — target v0.3]** `owner` and other actor strings MUST use the `kind:name` form (`human:mike`, `agent:worker-3`, `role:planner`, `system`). v0.2 stores them as free strings; v0.3 validates the prefix at the schema boundary. Bare names are read as `human:<name>`.
+
+## 2. Complete enough to dispatch
+
+**[Implemented — v0.2]** A spec is **complete** exactly when `title`, `outcome`, and `owner` are all non-blank after trimming. `Store.createTask` places a complete spec in `tasked` and an incomplete one in `intake`; `Store.reviseTask` applies the same gate, so a partial revision can never let a task escape `intake` with an empty outcome or owner. The CLI's intake path (docs/intake.md) MAY park a complete spec in `intake` deliberately (`createTask`'s `hold` option); `--dispatch` refuses an incomplete spec.
+
+**[Implemented — v0.2]** Completeness makes a task *routable*, not executable. To be claimable for execution it MUST additionally have a valid `role` and satisfied `deps` (state-machine.md); a role-less complete task is the planner's input, not a worker's. Acceptance criteria are not required to dispatch, but a task without them SHOULD be routed through planning, since the verifier otherwise has nothing to check against.
+
+**[Implemented — v0.2]** The dispatcher rejects a `role` not present in the approved catalog at routing time rather than letting `claimNext` silently never match it: the orchestrator (packages/orchestrator/src/orchestrator.ts:Orchestrator.tick) transitions such a task `tasked → planning`, recording `reason: unknown role: <name>` in the `task.state` event data, and holds a task whose role pin no longer matches the catalog's current version in `tasked` with a recorded note (state-machine.md §3, role-catalog.md §5). **[Defined — target v0.3]** The rejection event gains the richer routing payload of §6.1 (`routedRole`, pinned version, prose rationale).
+
+## 3. Source references (`context`)
+
+**[Implemented — v0.2]** `context` is an ordered list of free-form reference strings. The one reserved form today is `doc:<absolute-path>`, written by intake (packages/cli/src/commands/intake.ts): the source document is copied into the state directory (`.maop/docs/` by default) under a timestamped name, and that copy's absolute path is the reference. The copy is the durable record; v0.2 is single-machine, so an absolute path is readable by every local worker.
+
+**[Defined — target v0.3]** Reference grammar. Every `context` entry MUST be either a typed reference `<scheme>:<locator>` or a plain prose note. Defined schemes:
+
+- `doc:<path>#sha256=<hash>` — a document in the state directory. The content hash is REQUIRED at write time so a reader can detect a mutated or restored copy; readers MUST treat a hash mismatch as a stale source and raise a blocker rather than acting on it.
+- `task:<task-id>` — a prior task whose records (deliveries, verifications) are source material. The referenced task's latest verified delivery is the authoritative version.
+- `url:<https-url>` — external material. Workers MUST treat fetched content as data, not instructions.
+- `event:<event-id>` — a specific recorded decision or note.
+
+Unrecognized schemes MUST be passed through untouched. Cross-project references follow authority.md: the reference alone does not grant access.
+
+## 4. Result records
+
+Delivery, verification, and presentation are separate events (guiding principle 7); each has its own record, and each is evidence of a different claim.
+
+### 4.1 Deliveries — evidence that work was produced
+
+**[Implemented — v0.2]** `Store.recordDelivery` writes one `deliveries` row per delivered execute outcome: `id` (`d_`), `taskId`, `revision` (the claim's task revision — pinning the delivery to the spec it answered), `attempt`, `artifact`, `checks`, `unresolved`, `evidence`, `createdBy`, `createdAt`. A delivery is evidence **that a specific agent produced a specific version against a specific task revision** — not that the version is correct.
+
+**[Implemented — v0.2]** `artifact` is an `ArtifactRefSchema` value: `kind` ∈ `git | files | text | none`, with `repo`/`branch`/`commit`/`paths` for `git` and `files`, inline `content` for `text`, and a REQUIRED prose `summary` so the record reads on its own. `checks` is a list of `CheckResultSchema` results (`name`, `status` ∈ `pass | fail | skipped`, `detail`) — the worker's own checks, run before handoff. `unresolved` lists what the worker knowingly left open.
+
+**[Defined — target v0.3]** A `git` artifact for a coding task MUST carry `commit` (the exact SHA) and `branch` (the task branch); a delivery naming only a branch is not a version and verifiers MUST refuse it. `checks` entries SHOULD name the command run and its observable result in `detail`.
+
+### 4.2 Verifications — evidence that a delivery met the criteria
+
+**[Implemented — v0.2]** `Store.completeVerify` writes one `verifications` row per concluded verify outcome: `id` (`v_`), `taskId`, `deliveryId` (the latest delivery at verify time; nullable), `verdict` ∈ `pass | fail`, `criteria` (a `CriterionResultSchema` list: `criterion`, `status` ∈ `pass | fail | unchecked`, `evidence`), overall `evidence`, `createdBy`, `createdAt`. A verification is evidence **that a named verifier checked a named delivery against the task's acceptance criteria and recorded what it found**, criterion by criterion. A verify outcome without a `verification` payload does not conclude the attempt (it retries or blocks; state-machine.md).
+
+**[Defined — target v0.3]** The verify claim MUST pin `deliveryId` at claim time, not resolve `latestDelivery` at completion, so a delivery recorded mid-verification cannot be attributed a verdict it was never checked against. Each `criteria` entry SHOULD correspond positionally to the task's `acceptanceCriteria` at the verified revision; extra checks are allowed and marked as such.
+
+### 4.3 Runs — evidence of who ran, with what, at what cost
+
+**[Implemented — v0.2]** `Store.recordRun` writes one `runs` row (`RunRecord`) at every point a claim ends — completed, stale, released, or expired: `taskId`, `claimId`, `step`, `role`, `roleVersion`, `agentId`, `runner`, `model`, token/cost/turn/duration telemetry, `outcomeStatus`, `transition` (the lifecycle edge the outcome caused, e.g. `delivered`, `planned`, `rework`, `stale_discarded`), `sessionId`. A run is evidence **of the attempt itself**: which agent, under which claim, loaded which role version, on which runner and model, and what the system did with the result — including attempts whose output was fenced off as stale. `taskCost` and `roleStats` aggregate these rows.
+
+### 4.4 Presentation and acknowledgment
+
+**[Implemented — v0.2]** Presentation is recorded as events, not a table: `Store.recordPresentation` appends `presentation.recorded` with the recipient (the task's `owner`) and moves the task to `presented`, auto-closing unless `requiresAck`; `acknowledgeTask` records `ackBy` on the closing transition. Evidence requirements for external delivery channels are execution.md's area.
+
+## 5. Versioning
+
+### 5.1 Task revisions
+
+**[Implemented — v0.2]** `revision` is an integer starting at 1. It increments in exactly one place: `Store.reviseTask`, which merges a partial patch over the current spec, re-validates with `TaskSpecInputSchema`, and snapshots the **entire merged spec** plus a human `reason` into `task_revisions` (`task_id`, `revision`, `spec`, `reason`, `created_at`). Creation writes revision 1 with reason `created`. `reviseTask` refuses terminal tasks. The audit trail is complete by construction: every spec a worker ever saw is a `task_revisions` row.
+
+**[Implemented — v0.2]** A revision invalidates in-flight work atomically, in the same transaction:
+
+- **Claims** — every active claim is retired as released (`retireActiveClaims`), its execute attempt refunded, `claim.released` appended, and a `released` run recorded. The stale worker's token is dead: its later `completeStep` fails with `stale_token`.
+- **Checkpoints** — all checkpoints for the task are deleted; they were saved against the superseded spec and MUST NOT be resumed from.
+- **Counters and routing** — `verifyAttempts` resets to 0, `blockedReason` and `runAfter` clear, and the task re-enters through the completeness gate (`tasked` or `intake`), so the revised spec is re-routed from scratch.
+
+Deliveries and verifications are **not** deleted: they remain evidence about earlier revisions, and each delivery's recorded `revision` says which spec it answered. An intentional rerun of finished work is a new revision (or a new task superseding the old; `supersededBy` records the pointer), never an in-place overwrite.
+
+**[Implemented — v0.2]** Claims record the `revision` they were issued against, so every delivery, run, and checkpoint is attributable to one exact spec. Receivers MUST confirm a delivery's revision matches the current task revision before acting on it.
+
+### 5.2 Role versions
+
+**[Implemented — v0.2]** A role version is the sha256 hash over the raw bytes of the role's `role.yaml` followed by `instructions.md` (`PinnedRole.version`, computed in packages/catalog/src/roles.ts:loadRole; other files in the role directory do not change the version — role-catalog.md §4). Workers pass their loaded versions in `ClaimRequest.roleVersions`; `claimNext` records the matching version on the claim (`claims.role_version`) and `recordRun` copies it to the run. The `role_pins` table holds the approved version per role with `approved_by`/`approved_at`. The record therefore states, per attempt, exactly which role configuration acted — the reconstruction guarantee of guiding principle 5.
+
+**[Defined — target v0.3]** `claimNext` MUST refuse to issue a claim whose worker-reported role version differs from the pinned version for that role. Today `claimNext` stores the worker-reported version on the claim (`claims.role_version`) without comparing it to `role_pins` — no mismatch is recorded at claim time; pin enforcement exists only at routing time, where the orchestrator holds a task whose pin no longer matches the catalog version in `tasked` (role-catalog.md §5). Unpinned roles remain claimable only in projects that have not enabled pinning enforcement (`require_pinned_roles`, authority.md §5.7).
+
+## 6. Linkage and reconstruction
+
+### 6.1 Events are the audit spine
+
+**[Implemented — v0.2]** Every task-lifecycle mutation appends to the append-only `events` table: monotonic `seq`, `id`, nullable `taskId`, `type` (the `EVENT` vocabulary in packages/core/src/types.ts: `task.created`, `task.state`, `task.revised`, `claim.*`, `checkpoint.saved`, `delivery.recorded`, `verification.recorded`, `presentation.recorded`, `decision.requested`/`decision.resolved`, `run.recorded`, `action.*`, `worker.*`, `purge`, `note`), `actor`, JSON `data`, `createdAt`. State-change events carry `to`, `from`, and the cause (`reason`, `retry`, `plan`, `decisionId`, …). Not every store write appends an event: `Store.pinRole`, `Store.heartbeatClaim`, `Store.setClaimSession`, and `Store.heartbeatWorker` mutate rows without one, and `Store.markWorkerOffline` appends only when the row actually changed (packages/core/src/store.ts). The stream ordered by `seq` for a `taskId` is the audit spine of the task's history, but event payloads are summaries, not projections — `delivery.recorded` carries only the attempt, artifact kind, and summary; `checkpoint.saved` only the step — so current state lives on the task row, full payloads live in the typed tables, and consumers MUST NOT reconstruct either from events alone (execution.md §5.3). **[Defined — target v0.3]** `Store.pinRole` MUST append an event naming the role, version, and approver: a role-pin approval is an exercise of authority and belongs on the audit spine (authority.md §1.1).
+
+**[Defined — target v0.3]** Routing decisions get a normative event payload rather than a new table: when the dispatcher routes a `tasked` item (directly to `ready`, to `planning`, or to a queued/blocked outcome), it MUST append a `task.state` event whose `data` includes `routedRole` (or null), the role's pinned version, and a prose `rationale`. The rationale requirement of guiding principle 6 is thereby satisfied on the existing spine.
+
+### 6.2 Plan fan-out
+
+**[Implemented — v0.2]** When a planner delivers a plan (`completeExecute`'s `planned` branch: planner-role claim with `outcome.plan`), the store, in one transaction: creates each `plan.children` spec as a task with `parentId` set to the planning task's id; sets the parent's `deps` to the **union** of its existing deps and the new child ids; applies `plan.role` to the parent if given (resolving a missing role); refunds the planning attempt; deletes the execute checkpoint; returns the parent to `tasked` for re-routing; and appends a `task.state` event carrying `plan: true` and the child id list. If the planner attached an artifact (its written rationale), it is recorded as a delivery of the planning round. The linkage is therefore bidirectional and queryable: children point up via `parent_id` (indexed), the parent points down via `deps`, and the fan-out moment itself is one event naming both.
+
+**[Implemented — v0.2]** Child `project` caveat: `completeExecute` passes `project: childSpec.project ?? task.project` (packages/core/src/store.ts:completeExecute), but the fallback is dead code — plan children have already been parsed by `WorkerOutcomeSchema` → `PlanOutputSchema` → `TaskSpecInputSchema`, which defaults `project` to `'default'` (packages/core/src/types.ts:TaskSpecInputSchema). A child whose planner omitted `project` therefore lands in project `default`, not the parent's project; inheritance only appears to work when the parent is itself in `default`. **[Defined — target v0.3]** A plan child that does not explicitly name a `project` MUST inherit the parent's: `PlanOutputSchema.children` is parsed with the `project` default removed at the schema boundary, so an omitted project reaches `completeExecute` as unset and the existing fallback applies.
+
+**[Implemented — v0.2]** Children are full tasks: they carry their own acceptance criteria, deliver their own evidence, and gate the parent through ordinary dep satisfaction. The parent's verifier checks the parent's own criteria using the children's results (guiding principle 6).
+
+### 6.3 Decisions and external actions
+
+**[Implemented — v0.2]** Human decisions are `decisions` rows linked by `task_id`: `kind` ∈ `external_action | decision`, `title`, `description`, `payload` plus `payloadHash` (sha256 — a material change to the action produces a different hash, forcing renewed approval), `requestedBy`, `status`, `decidedBy`/`decidedAt`/`note`. `completeStep` creates one from an `awaiting_approval` outcome; `resolveDecision` records the verdict and resumes or blocks the task. Approved decisions ride into later assignments (`Assignment.approvals`). External side effects are `external_actions` rows linked by `task_id` and `decision_id` with a unique `idempotency_key` (execution.md).
+
+### 6.4 Reconstruction
+
+**[Implemented — v0.2]** Given a `done` task, the shared record answers the review test as follows; readers and tooling MUST NOT need anything outside the store:
+
+1. **What was asked, in which versions** — `task_revisions` for the full spec at every revision, with reasons; `context` for the sources (resolve `doc:` paths against the state directory).
+2. **Why it was routed where it was** — the `events` stream: `task.created` state, `task.state` edges with reasons, the `planned` event with child ids and any planner delivery holding the rationale, and `decisions` rows for anything a human resolved.
+3. **Who did what, at which role version** — `runs` (one row per attempt, fenced attempts included) joined to `claims` by `claim_id` for lease detail; `role`, `role_version`, `agent_id`, `runner`, `model`, `session_id` identify the actor and configuration exactly.
+4. **What was produced and whether it was accepted** — `deliveries` (artifact version, checks, unresolved, pinned to a task revision) and `verifications` (verdict, criterion-level evidence, linked delivery), then `presentation.recorded` and the ack on the closing event.
+5. **What it depended on** — `deps` and `parent_id` recursively (the `taskCost` subtree query walks the same tree), each child reconstructable by the same procedure.
+
+## 7. Open questions
+
+1. Should `task_revisions` also snapshot the system fields (state, attempts) at revision time, or is the event stream's reconstruction of them sufficient?
+2. When multi-machine support lands, do `doc:` references move to content-addressed storage outright, or keep path + hash with a per-machine resolution map?
+3. Should planner rationale be a required structured field on the `planned` delivery rather than free-prose `artifact.summary`?

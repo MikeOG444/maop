@@ -151,4 +151,4 @@ Nothing is deleted silently. Task history — events, deliveries, verifications,
 
 - No distributed store: SQLite + one orchestrator. The contracts (claims, fencing, outbox) are the part that must be right; swapping in Postgres later changes the store, not the contracts.
 - No auth on the API: bind to localhost; front with your own proxy if exposed.
-- Cross-project federation, per-project authority policies, and richer planning are sketched in `docs/guiding-principles.md` §"Details to define next".
+- Cross-project federation, per-project authority policies, and richer planning are specified in [docs/spec/](spec/README.md) — the blocks marked **[Defined]** there are the implementation roadmap.

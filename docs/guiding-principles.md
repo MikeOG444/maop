@@ -75,13 +75,17 @@ A worker that encounters work outside its assigned role returns a scope mismatch
 
 **Portability test.** Stop a worker after it saves a checkpoint. Resume the same task revision and step on a different eligible runtime using the pinned role, current permissions, and the shared record. The replacement should explain prior decisions, pick up from the checkpoint, reuse completed results, and deliver evidence the verifier can use.
 
-## Details to define next
+## Details, defined
 
-- **Task and result records.** Required fields, source and evidence references, versioning, and how routing decisions, plans, and child assignments are linked.
-- **State transitions.** Intake and routing, planning and scope mismatch, eligibility, blocker and escalation rules, verification failures, revisions, and terminal outcomes.
-- **Role catalog.** How roles declare ownership, contributions, handoffs, and required capabilities. How configurations are approved and pinned, and how workers qualify or resume.
-- **Project authority.** Task-scoped access grants, assignments across projects, verifier independence, approval rules, branch protection, merge, and deployment.
-- **Harness interface.** Define the assignment and outcome schemas, portable checkpoints, and how runtimes signal cancellation and expiry.
-- **Execution and delivery.** Claim expiry and recovery, idempotency, external action reconciliation, and evidence of delivery or acknowledgment.
+Each of these is now resolved by a normative document in [docs/spec/](spec/README.md). The
+spec marks every requirement **[Implemented]** (the code does it today) or **[Defined]**
+(decided design awaiting implementation), so intent and behavior are never conflated.
+
+- **Task and result records** → [spec/task-records.md](spec/task-records.md). Required fields, source and evidence references, versioning, and how routing decisions, plans, and child assignments are linked.
+- **State transitions** → [spec/state-machine.md](spec/state-machine.md). Intake and routing, planning and scope mismatch, eligibility, blocker and escalation rules, verification failures, revisions, and terminal outcomes.
+- **Role catalog** → [spec/role-catalog.md](spec/role-catalog.md). How roles declare ownership, contributions, handoffs, and required capabilities. How configurations are approved and pinned, and how workers qualify or resume.
+- **Project authority** → [spec/authority.md](spec/authority.md). Task-scoped access grants, assignments across projects, verifier independence, approval rules, branch protection, merge, and deployment.
+- **Harness interface** → [spec/harness.md](spec/harness.md). The assignment and outcome schemas, portable checkpoints, and how runtimes signal cancellation and expiry.
+- **Execution and delivery** → [spec/execution.md](spec/execution.md). Claim expiry and recovery, idempotency, external action reconciliation, and evidence of delivery or acknowledgment.
 
 **Review test.** Can a different eligible agent pick up the task tomorrow, explain why it was assigned or rerouted, load the assigned role, see what has already been decided and verified, and take the next authorized step using the shared record alone?

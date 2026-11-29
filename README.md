@@ -100,7 +100,7 @@ npm test
 
 ## Status
 
-v0.2 — single-machine, single SQLite file, API bound to localhost. The contracts (claims, fencing, outbox, role pinning) are the stable part; the store can grow into Postgres without changing them. See "Details to define next" in the principles doc for the roadmap.
+v0.2 — single-machine, single SQLite file, API bound to localhost. The contracts (claims, fencing, outbox, role pinning) are the stable part; the store can grow into Postgres without changing them. The full normative spec lives in [docs/spec/](docs/spec/README.md); the blocks marked **[Defined]** there are the roadmap.
 
 ## License
 

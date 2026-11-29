@@ -6,8 +6,19 @@ import { Worker } from './worker.ts'
 
 function fail(message: string): never {
   console.error(`maop-worker: ${message}`)
-  console.error('usage: maop-worker --roles a,b [--runner mock|claude|herder] [--id w-1] [--project p]')
+  console.error(
+    'usage: maop-worker --roles a,b [--runner mock|claude|herder] [--id w-1] [--project p] [--poll ms] [--idle-exit ms]'
+  )
   process.exit(1)
+}
+
+/** Shared validation for the millisecond flags (--poll, --idle-exit). */
+function parsePositiveIntFlag(flag: string, raw: string): number {
+  const n = Number(raw)
+  if (!Number.isInteger(n) || n <= 0) {
+    fail(`--${flag} expects a positive integer number of milliseconds (got "${raw}")`)
+  }
+  return n
 }
 
 async function main(): Promise<void> {
@@ -17,9 +28,15 @@ async function main(): Promise<void> {
       runner: { type: 'string' },
       id: { type: 'string' },
       project: { type: 'string' },
+      poll: { type: 'string' },
+      'idle-exit': { type: 'string' },
     },
     allowPositionals: false,
   })
+
+  const pollMs = values.poll != null ? parsePositiveIntFlag('poll', values.poll) : undefined
+  const idleExitMs =
+    values['idle-exit'] != null ? parsePositiveIntFlag('idle-exit', values['idle-exit']) : undefined
 
   const roles = (values.roles ?? '')
     .split(',')
@@ -60,13 +77,15 @@ async function main(): Promise<void> {
 
   let config = loadConfig(process.cwd())
   if (values.project) config = { ...config, project: values.project }
+  if (pollMs != null) config = { ...config, pollMs }
 
   const store = new Store(config.dbPath)
   const catalog = await loadCatalog(config.catalogDir)
 
-  const worker = new Worker({ config, store, catalog, roles, runner: runnerKind, id: values.id })
+  const worker = new Worker({ config, store, catalog, roles, runner: runnerKind, id: values.id, idleExitMs })
   console.log(
-    `[maop] worker ${worker.id} starting — roles=${roles.join(',')} runner=${runnerKind} project=${config.project} db=${config.dbPath}`
+    `[maop] worker ${worker.id} starting — roles=${roles.join(',')} runner=${runnerKind} project=${config.project} db=${config.dbPath}` +
+      (idleExitMs != null ? ` idle-exit=${idleExitMs}ms` : '')
   )
   await worker.run()
   store.close()

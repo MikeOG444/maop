@@ -81,6 +81,13 @@ export interface WorkerOptions {
   id?: string
   name?: string
   leaseMs?: number
+  /**
+   * Exit the run loop (resolving run(), so the process exits 0) after this
+   * many ms without a successful claim. The clock resets on every claim.
+   * Unset: poll until stop(). Used by the pool (--idle-exit) so idle stop is
+   * the worker's own decision — nothing ever SIGTERMs a possibly-busy worker.
+   */
+  idleExitMs?: number
 }
 
 /**
@@ -100,6 +107,7 @@ export class Worker {
   private readonly catalog: Catalog
   private readonly requestedRoles: string[]
   private readonly leaseMs: number
+  private readonly idleExitMs: number | undefined
   private readonly runner: Runner
   private readonly warnedMissingRoles = new Set<string>()
 
@@ -118,6 +126,7 @@ export class Worker {
     this.agentId = 'agent:' + this.id
     this.name = opts.name ?? this.id
     this.leaseMs = opts.leaseMs ?? opts.config.leaseMs
+    this.idleExitMs = opts.idleExitMs
   }
 
   /** Roles we can actually serve right now: requested ∩ catalog (planner always eligible). */
@@ -337,19 +346,27 @@ export class Worker {
       projects: [this.config.project],
     })
 
-    const onSigint = () => {
-      this.log('SIGINT — shutting down')
-      const active = this.active
-      this.stop()
-      if (active) {
-        active.abort.abort(new Error('worker shutdown'))
-        this.store.releaseClaim(active.token, this.agentId, 'worker shutdown')
+    // Graceful shutdown: the first SIGTERM/SIGINT only sets the stopping flag
+    // — no new claims; a run in progress finishes and completes its fenced
+    // write (aborting it would discard real work the lease still fences), the
+    // loop falls out, the finally marks the worker offline, and run() resolves
+    // so the process exits 0. A second signal force-exits 130; the lease
+    // reaper then requeues whatever was in flight from its checkpoint.
+    let signalled = false
+    const onSignal = (signal: NodeJS.Signals) => {
+      if (signalled) {
+        this.log(`${signal} again — forcing exit`)
+        process.exit(130)
       }
-      this.store.markWorkerOffline(this.agentId, this.agentId)
+      signalled = true
+      this.log(`${signal} — no new claims; finishing current work, then exiting (signal again to force)`)
+      this.stop()
     }
-    process.once('SIGINT', onSigint)
+    process.on('SIGINT', onSignal)
+    process.on('SIGTERM', onSignal)
 
     try {
+      let lastClaimAt = Date.now()
       while (!this.stopped) {
         this.store.heartbeatWorker(this.agentId)
         let found = false
@@ -359,10 +376,17 @@ export class Worker {
           this.log(`tick failed: ${String(err)}`)
         }
         if (this.stopped) break
+        if (found) {
+          lastClaimAt = Date.now()
+        } else if (this.idleExitMs != null && Date.now() - lastClaimAt > this.idleExitMs) {
+          this.log(`no claims for ${Date.now() - lastClaimAt}ms (--idle-exit ${this.idleExitMs}ms) — exiting`)
+          break
+        }
         await this.sleep(found ? 100 : this.config.pollMs)
       }
     } finally {
-      process.removeListener('SIGINT', onSigint)
+      process.removeListener('SIGINT', onSignal)
+      process.removeListener('SIGTERM', onSignal)
       this.store.markWorkerOffline(this.agentId, this.agentId)
     }
   }

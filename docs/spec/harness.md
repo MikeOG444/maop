@@ -124,7 +124,7 @@ The conformance meaning of "portable": a checkpoint written under runner A, repl
 - **Worker-level readiness release.** If readiness fails after a claim (role not in catalog; by extension a missing capability, source, or permission), the worker calls `Store.releaseClaim(token, agentId, reason)` instead of running. The task returns to its pre-claim state, the attempt counter is refunded, and a `released` run row records the reason.
 - **Runner-requested release.** A runner returns `RunReleaseResult` (`{ release: true, reason, sessionId? }`, packages/harness/src/runners/types.ts) and the worker releases the claim. The synthesized internal outcome is never reported through `completeStep`.
 
-Shutdown (SIGINT) aborts the active run, releases the active claim with reason `worker shutdown`, and marks the worker offline (`worker.ts:run`).
+**[Implemented — v0.3]** Shutdown is graceful, not a release: the first `SIGTERM`/`SIGINT` only stops new claims — the in-flight attempt finishes and completes its fenced write, the worker marks itself offline, and the process exits 0; a second signal force-exits 130 and the lease reaper requeues the work from its checkpoint (`worker.ts:run`). A worker spawned by the pool additionally exits on its own after `--idle-exit` ms without a successful claim (pool.md §5).
 
 ### 7.4 Worked example: herder's exit-code mapping
 

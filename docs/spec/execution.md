@@ -21,6 +21,8 @@ This document is the normative contract for how MAOP executes claimed work and p
 - for a `verify` claim on a `verifying` task: requeues to `delivered` with backoff, or on the final attempt goes `blocked` ("verification could not complete") so a human decides — a dead verifier MUST NOT fail the work it never judged;
 - the **caller** then records the run row — the helper itself writes none: `reapExpiredClaims` records `outcome_status = 'expired'` (transition `lease_expired`) after the helper returns, while `completeStep`'s fencing path, invoking the same helper, records `outcome_status = 'stale'` (transition `stale_discarded`) (§5.4).
 
+This recovery path is also how a crashed pool-managed worker's work survives: the pool only replaces the *process* and never touches claims — the reaper requeues whatever the dead worker held, checkpoint intact (pool.md §5).
+
 Checkpoints are deliberately **not** touched by expiry: `saveCheckpoint` upserts into the `checkpoints` table keyed `(task_id, step)`, and the next claimant receives the saved checkpoint in its `Assignment` (`claimNext` returns `getCheckpoint(taskId, step)`). Checkpoints are deleted only when they can no longer be trusted or needed: on task revision (`reviseTask` — the spec they were written against is dead), on successful execute delivery, and on a passing verification.
 
 ### 1.4 Backoff

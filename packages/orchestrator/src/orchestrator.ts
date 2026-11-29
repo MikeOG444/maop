@@ -22,10 +22,16 @@
  *                                 refuses self-verification); record why, once.
  *   h. blocked revisits         — deliberately out of v0.1.
  */
+import { fileURLToPath } from 'node:url'
 import { serve } from '@hono/node-server'
 import type { Catalog } from '@maop/catalog'
 import type { MaopConfig, Store, Task } from '@maop/core'
 import { createApp } from './api.ts'
+import { WorkerPool } from './pool.ts'
+
+// MAOP repo root (orchestrator/src → ../../..): where node_modules/.bin/tsx
+// and packages/harness/src/main.ts live for pool-spawned workers.
+const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url))
 
 const WORKER_OFFLINE_MS = 30_000
 const ACTOR = 'orchestrator'
@@ -195,7 +201,7 @@ export class Orchestrator {
    * `ready` resolves once the server is actually listening; a bind failure
    * (e.g. the port is busy) prints a one-line message and exits instead.
    */
-  start(): { stop(): void; ready: Promise<void> } {
+  start(): { stop(): Promise<void>; ready: Promise<void> } {
     const runTick = (): void => {
       try {
         this.tick()
@@ -205,7 +211,23 @@ export class Orchestrator {
     }
     runTick()
     const timer = setInterval(runTick, this.config.pollMs)
-    const app = createApp({ config: this.config, store: this.store, catalog: this.catalog })
+    // Worker pool (v0.3): its own interval so a slow spawn pass never delays
+    // routing; each tick is cheap and exception-wrapped like runTick.
+    let pool: WorkerPool | undefined
+    let poolTimer: NodeJS.Timeout | undefined
+    if (this.config.pool.enabled) {
+      pool = new WorkerPool({ config: this.config, store: this.store, catalog: this.catalog, repoRoot: REPO_ROOT })
+      const runPoolTick = (): void => {
+        try {
+          pool!.tick()
+        } catch (err) {
+          console.error('[maop] pool tick failed:', err instanceof Error ? err.message : err)
+        }
+      }
+      runPoolTick()
+      poolTimer = setInterval(runPoolTick, this.config.pollMs)
+    }
+    const app = createApp({ config: this.config, store: this.store, catalog: this.catalog, pool })
     const server = serve({ fetch: app.fetch, port: this.config.port, hostname: '127.0.0.1' })
     // listen() fails asynchronously, so without a handler a busy port becomes
     // an unhandled 'error' event and a raw stack trace — against the CLI
@@ -215,6 +237,12 @@ export class Orchestrator {
     })
     server.on('error', (err: NodeJS.ErrnoException) => {
       clearInterval(timer)
+      if (poolTimer) clearInterval(poolTimer)
+      // Children do not die with the parent. stop() SIGTERMs them all before
+      // its first await, so the unawaited call still delivers the signals;
+      // the orphaned children finish their current attempt and exit on their
+      // own while this process exits immediately.
+      void pool?.stop()
       if (err.code === 'EADDRINUSE') {
         console.error(
           `maop: port ${this.config.port} is already in use (is another orchestrator running?). ` +
@@ -226,8 +254,13 @@ export class Orchestrator {
       process.exit(1)
     })
     return {
-      stop: () => {
+      stop: async () => {
         clearInterval(timer)
+        if (poolTimer) clearInterval(poolTimer)
+        // Await the pool's drain (SIGTERM, grace, SIGKILL stragglers) so the
+        // caller can close the store only after every child-exit audit row
+        // has been written.
+        await pool?.stop()
         server.close()
       },
       ready,

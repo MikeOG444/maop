@@ -11,8 +11,9 @@ status markers, and the distinction is load-bearing:
 - **[Implemented — v0.2]** / **[Implemented — v0.3]** — the code does this today; the tag
   names the release that shipped the behavior, and the text names the real schema, table,
   or function. If the code and the spec disagree, one of them has a bug worth filing.
-- **[Defined — target v0.3]** — a design decision made ahead of implementation. Decided,
-  not speculative; marked honestly so nobody mistakes intent for behavior.
+- **[Defined — target v0.3]** / **[Defined — target v0.4]** — a design decision made ahead
+  of implementation; the tag names the release it targets. Decided, not speculative; marked
+  honestly so nobody mistakes intent for behavior.
 
 ## The documents
 
@@ -24,6 +25,7 @@ status markers, and the distinction is load-bearing:
 | [authority.md](authority.md) | Task-scoped access, cross-project assignment, verifier independence, approval rules, branch protection, worktrees, merge, and deployment — with an honest account of which rules are enforced by code and which are procedural today. |
 | [harness.md](harness.md) | The worker-harness contract: assignment and outcome schemas, the two reporting channels, portable checkpoints, cancellation and lease-expiry semantics, and the conformance checklist a new runner must pass. |
 | [execution.md](execution.md) | Claim expiry and recovery, attempt accounting, idempotency and fencing, external-action reconciliation, evidence of delivery and acknowledgment, and the retention/purge contract. |
+| [pool.md](pool.md) | The worker pool: the demand signal and its deliberate overcounting, the spawn policy and verify-independence rule, capacity accounting, worker lifecycle (idle exit, graceful shutdown, crash backoff), audit events, the trusted spawn boundary, and failure surfacing. |
 
 Reading order for newcomers: task-records → state-machine → execution, then the other three
 as your work demands. Each document cross-references the siblings where their contracts meet.

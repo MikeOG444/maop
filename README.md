@@ -23,31 +23,48 @@ npm install
 npm run maop init
 ```
 
-**Bring a PRD — that's the front door.** Point intake at any document, ready or not:
+`init` writes a config with the **worker pool enabled**: the project defines the roles, skills, and operating limits (`maop.config.json` + the role catalog), and MAOP manages the workers within them. You never run a worker command.
 
-```bash
-npm run maop -- intake my-prd.md --outcome "What done means" --owner human:you --dispatch
-```
-
-The document is copied into the durable record, a role-less task is created, and the planner decomposes it into child tasks. Not ready to commit? Drop the flags:
-
-```bash
-npm run maop -- intake my-prd.md
-```
-
-Without `--dispatch` the task always parks in `intake` — a durable state that is never dispatched, even when the spec is complete — with any gaps recorded. Release it later in chat (the `maop-intake` Claude Code skill interviews you and dispatches) or with `maop task revise` (a revision that leaves the spec complete moves it out of `intake`). See [docs/intake.md](docs/intake.md) for both paths.
-
-Then run the fleet:
+Start the orchestrator:
 
 ```bash
 npm run maop orchestrator
 ```
 
+**Then release a PRD — that's the whole job.** In MAOP's vocabulary, *releasing* a PRD is `intake --dispatch`; *saving a draft* is `intake` without it. Point intake at any document, ready or not:
+
+```bash
+npm run maop -- intake my-prd.md --outcome "What done means" --owner human:you --dispatch
+```
+
+The document is copied into the durable record and a role-less task is created. With zero workers running, the pool starts one and hands it the planner role; the plan fans out into child tasks; the pool reuses idle workers or starts more (up to `pool.maxWorkers`) as jobs become ready; each delivery is verified by a *different* worker than the one that made it (`claimNext` refuses self-verification); idle workers stop themselves. The dashboard at `http://127.0.0.1:4100` shows the result, a specific blocker (an unavailable runner, a missing `tsx` binary, or crash backoff — surfaced as `pool.blocked` on the record and in the Workers view; a pool that is simply at capacity is not blocked, it just shows managed workers at `maxWorkers` in the pool panel and `GET /api/pool`), or a decision that needs you in the inbox.
+
+Not ready to commit? Save a draft instead:
+
+```bash
+npm run maop -- intake my-prd.md
+```
+
+Without `--dispatch` the task always parks in `intake` — a durable state that is never dispatched and never starts a worker, even when the spec is complete — with any gaps recorded. Release it later in chat (the `maop-intake` Claude Code skill interviews you and dispatches) or with `maop task revise` (a revision that leaves the spec complete moves it out of `intake`). See [docs/intake.md](docs/intake.md) for both paths.
+
+The pool's limits live in the project config:
+
+```jsonc
+"pool": {
+  "enabled": true,      // false: run workers by hand (below)
+  "maxWorkers": 2,      // upper bound on pool-managed workers
+  "runner": "claude",   // or "mock" (offline) / "herder"
+  "roles": "all",       // or a list restricting what spawned workers may load
+  "idleStopMs": 120000, // a worker exits itself after this long with no claim
+  "pollMs": 1000        // claim-poll interval passed to spawned workers
+}
+```
+
+Prefer to manage workers yourself? Set `pool.enabled` to `false` and start them by hand — a worker only claims tasks whose role is in its `--roles` list, so cover every role your tasks use, including `planner`:
+
 ```bash
 npm run maop -- worker --roles planner,implementer,verifier,tech-writer --runner claude
 ```
-
-A worker only claims tasks whose role is in its `--roles` list, so the list must cover every role your tasks use — including `planner`, which handles intake-dispatched and other role-less tasks. Open the dashboard at `http://127.0.0.1:4100`.
 
 You can also create fully-specified tasks directly:
 
@@ -55,10 +72,11 @@ You can also create fully-specified tasks directly:
 npm run maop -- task create --title "Write release notes" --outcome "Release notes for v0.1 in docs/release-notes.md" --owner human:you --role tech-writer --criterion "Covers all merged changes" --criterion "Under 300 words"
 ```
 
-Or watch a full lifecycle in-process first, with no setup:
+Or watch a full lifecycle first, with no setup:
 
 ```bash
-npm run maop demo
+npm run maop demo             # in-process: three tasks through the lifecycle
+npm run maop -- demo --pool   # zero workers: one released PRD; the pool starts, reuses and stops real workers
 ```
 
 Keep the record useful over time:
@@ -75,7 +93,7 @@ npm run maop -- purge --yes --workspaces --vacuum   # actually delete, with work
 | --- | --- |
 | `@maop/core` | The shared task record: SQLite store, task lifecycle, atomic lease claims with fencing, append-only events, checkpoints, decisions, transactional outbox |
 | `@maop/catalog` | Role catalog: roles as `role.yaml` + `instructions.md` with content-hash versions; pinned, trust-tiered skill registry seeded from curated catalogs |
-| `@maop/orchestrator` | Watcher loops (routing, lease reaper, lifecycle advancement), HTTP API + SSE, serves the dashboard |
+| `@maop/orchestrator` | Watcher loops (routing, lease reaper, lifecycle advancement), the worker pool (starts/reuses/replaces workers within project limits), HTTP API + SSE, serves the dashboard |
 | `@maop/harness` | Worker harness: claim → load role → run → report structured outcome. Runners: `mock`, `claude` (Claude Agent SDK), `herder` ([herder.sh](https://herder.sh), optional) |
 | `@maop/dashboard` | Control dashboard: board, task detail with full audit timeline, decision inbox, workers, roles |
 | `@maop/cli` | `maop` — init, intake, tasks, decisions, workers, roles, catalog, orchestrator, worker, report, purge, demo |
@@ -100,7 +118,7 @@ npm test
 
 ## Status
 
-v0.2 — single-machine, single SQLite file, API bound to localhost. The contracts (claims, fencing, outbox, role pinning) are the stable part; the store can grow into Postgres without changing them. The full normative spec lives in [docs/spec/](docs/spec/README.md); the blocks marked **[Defined]** there are the roadmap.
+v0.3 — single-machine, single SQLite file, API bound to localhost; the orchestrator now manages its own worker pool (POSIX only). The contracts (claims, fencing, outbox, role pinning) are the stable part; the store can grow into Postgres without changing them. The full normative spec lives in [docs/spec/](docs/spec/README.md); the blocks marked **[Defined]** there are the roadmap.
 
 ## License
 

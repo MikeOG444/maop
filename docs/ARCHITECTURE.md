@@ -96,6 +96,21 @@ Single process, several short-interval loops over the shared record (Principle 2
 
 It also serves the HTTP API (`hono`), SSE event stream, and the dashboard.
 
+### Worker pool (v0.3)
+
+With `pool.enabled` in `maop.config.json`, MAOP manages its own workers: the orchestrator starts with **zero** workers and brings them online as the shared record's demand requires. The project defines the limits (`maxWorkers`, `runner`, `roles`, `idleStopMs`, `pollMs`); the pool operates within them. Releasing a PRD (`maop intake <file> --dispatch`) is all a human does — a draft saved without `--dispatch` parks in `intake` and starts nothing.
+
+Each pool tick (its own interval beside the routing loop):
+
+- **Demand** comes from `Store.demandSummary`: how many execute claims (`planning`/`ready` tasks with deps and `run_after` satisfied, no active claim) and verify claims (`delivered` tasks, no active claim) `claimNext` could hand out right now, which roles they would run as, and who delivered each verify-claimable task.
+- **Spawn policy** (pure, exported as `decidePoolAction`): spawn at most one worker per tick while under `maxWorkers`, when demand exceeds online capacity — hand-started and pool-managed workers both count — **or** when verify work exists but every online worker delivered it themselves; `claimNext` refuses self-verification, so only a new worker can unblock that. This is how a delivery is always checked by a *different* worker than the one that made it.
+- **Spawned workers are ordinary harness processes** (`tsx packages/harness/src/main.ts --id pool-<n>-<hex4> --roles … --runner … --poll … --idle-exit …`, cwd = the project root; the random hex suffix makes the id unique per spawn, so an orphan of a killed orchestrator never collides with a new worker's registration) polling the same shared record. A worker that plans one job can implement another; roles load per assignment from the catalog.
+- **Idle stop is the worker's own decision** (`--idle-exit`): the pool never signals a possibly-busy worker. On orchestrator shutdown the pool's async `stop()` SIGTERMs its children (the first signal lets a worker finish its current attempt and exit 0), waits up to a grace period (default 10s) for them to drain, then SIGKILLs stragglers; the lease reaper requeues anything a killed worker left behind, resuming from a saved checkpoint.
+- **Blockers are recorded, not swallowed**: a configured runner that is unavailable (no `ANTHROPIC_API_KEY`/`claude` binary, no `herder` on PATH), a missing `tsx` binary, or three consecutive worker crashes within 10s of spawn each append a `pool.blocked` audit row (with a stderr tail for crashes) and pause spawning. A crash block recovers by probing: after a 60s cooldown the pool retries one probe worker — a probe surviving 10s clears the block, a crashed probe doubles the cooldown (capped at 15 min) — while runner/tsx blocks last until restart; a failed spawn (e.g. tsx vanished) counts as a crash rather than lingering as phantom capacity. Every spawn and exit is likewise audited (`pool.worker.started` / `pool.worker.stopped`, global rows with `task_id` null).
+- **Observability**: `GET /api/pool` returns the pool status (managed workers, cap, runner, blocked reason and kind, next probe time), and the dashboard's Workers view shows the pool panel and tags pool-managed workers.
+
+POSIX only in v0.3 (workers spawn via `node_modules/.bin/tsx`; Windows would need the `.cmd` shim). `maop demo --pool` is the end-to-end proof: one released PRD against an empty pool, planner started automatically, parallel fan-out, independent verification, zero hand-started workers.
+
 ## Worker harness (`@maop/harness`)
 
 Pull-based. A worker declares which roles it can run and polls for eligible steps (its own short-interval watcher). Per assignment it follows the harness contract:
@@ -107,7 +122,7 @@ Pull-based. A worker declares which roles it can run and polls for eligible step
    - `mock` runner — deterministic, for tests and the demo.
 4. **Outcome** — structured: `delivered | blocked | awaiting_approval | scope_mismatch | failed`, with artifact version (e.g. commit SHA), checks, evidence, unresolved items, checkpoint, and usage (tokens, cost, model, runner). Written under the claim token; the store records a `runs` row from it.
 
-Workers send heartbeats; a dead worker's claim simply expires. Fleet supervision (keeping N workers alive) is delegated to a process supervisor — see `docs/herder.md`.
+Workers send heartbeats; a dead worker's claim simply expires, and the reaper requeues the step with its checkpoint preserved. Fleet supervision is the orchestrator's worker pool when `pool.enabled` (see above); for hand-run fleets a process supervisor works too — see `docs/herder.md`.
 
 ## Control dashboard (`@maop/dashboard`)
 
@@ -147,7 +162,7 @@ Nothing is deleted silently. Task history — events, deliveries, verifications,
 - A dry run computes the identical result (task ids, per-table counts, skip reasons) with zero writes; run one first.
 - A real purge appends a single global `purge` event recording what was removed, so even the deletion is audited.
 
-## What's deliberately out (v0.2)
+## What's deliberately out (v0.3)
 
 - No distributed store: SQLite + one orchestrator. The contracts (claims, fencing, outbox) are the part that must be right; swapping in Postgres later changes the store, not the contracts.
 - No auth on the API: bind to localhost; front with your own proxy if exposed.

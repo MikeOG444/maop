@@ -21,8 +21,8 @@ ${bold('Decisions')}
   decide <id> approve|deny [--note n] [--by name]     Resolve a decision
 
 ${bold('Fleet')}
-  orchestrator                         Run the dispatcher + HTTP API + dashboard
-  worker --roles a,b [--runner mock|claude|herder] [--id w1]
+  orchestrator                         Run the dispatcher + HTTP API + dashboard (+ worker pool when pool.enabled)
+  worker --roles a,b [--runner mock|claude|herder] [--id w1]   Start a worker by hand (not needed with the pool)
   workers                              Worker registry with heartbeats
 
 ${bold('Catalog')}
@@ -36,6 +36,6 @@ ${bold('Observability')}
   events [--task id] [--follow]        Append-only audit log (--follow polls every 1s)
   report [--since 7d]                  Telemetry: totals, per-role stats, top costs, signals
   purge [--older-than 30d] [--yes]     Delete old terminal tasks (dry run unless --yes)
-  demo                                 Deterministic end-to-end proof with the mock runner
+  demo [--pool]                        End-to-end proof with the mock runner (--pool: zero hand-started workers)
 
 ${dim("Run 'maop <command> --help' for details on any command.")}`

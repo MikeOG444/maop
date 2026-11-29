@@ -12,11 +12,14 @@ import {
   type TaskState,
 } from '@maop/core'
 import type { Catalog } from '@maop/catalog'
+import type { WorkerPool } from './pool.ts'
 
 export interface ApiOptions {
   config: MaopConfig
   store: Store
   catalog: Catalog
+  /** The orchestrator's worker pool, when config.pool.enabled; absent otherwise. */
+  pool?: WorkerPool
 }
 
 const DASHBOARD_DIR = fileURLToPath(new URL('../../dashboard/public', import.meta.url))
@@ -69,7 +72,7 @@ function serveStatic(reqPath: string): Response | null {
 }
 
 export function createApp(opts: ApiOptions): Hono {
-  const { store, catalog } = opts
+  const { store, catalog, pool } = opts
   const app = new Hono()
 
   app.onError((err, c) => {
@@ -217,6 +220,27 @@ export function createApp(opts: ApiOptions): Hono {
   // -- workers, events, roles ------------------------------------------------------
 
   app.get('/api/workers', (c) => c.json(store.listWorkers()))
+
+  // PoolStatus when a pool exists. Without one (pool disabled, or an app
+  // constructed without the orchestrator) the response keeps the SAME shape
+  // with inert values: { enabled:false, maxWorkers:0, runner:null, managed:[],
+  // blocked:null, blockedKind:null, nextProbeAt:null } — clients never need a
+  // second schema for "pool off".
+  app.get('/api/pool', (c) =>
+    c.json(
+      pool
+        ? pool.status()
+        : {
+            enabled: false,
+            maxWorkers: 0,
+            runner: null,
+            managed: [],
+            blocked: null,
+            blockedKind: null,
+            nextProbeAt: null,
+          }
+    )
+  )
 
   app.get('/api/events', (c) => {
     const afterSeqRaw = c.req.query('afterSeq')

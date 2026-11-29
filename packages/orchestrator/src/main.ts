@@ -18,9 +18,16 @@ function shutdown(signal: string): void {
   if (shuttingDown) return
   shuttingDown = true
   console.log(`[maop] ${signal} received, shutting down`)
-  handle.stop()
-  store.close()
-  process.exit(0)
+  // handle.stop() is async: it drains the worker pool (SIGTERM, bounded
+  // grace, SIGKILL stragglers). Await it before closing the store and
+  // exiting, so child-exit audit rows land and no write hits a closed store.
+  handle
+    .stop()
+    .catch((err) => console.error('[maop] shutdown error:', err instanceof Error ? err.message : err))
+    .finally(() => {
+      store.close()
+      process.exit(0)
+    })
 }
 
 process.on('SIGINT', () => shutdown('SIGINT'))

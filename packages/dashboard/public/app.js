@@ -235,20 +235,50 @@ async function resolveDecision(id, status, note) {
 // Workers view
 // ---------------------------------------------------------------------------
 
+// A pool-managed worker registers as 'agent:pool-<n>' (harness --id pool-<n>).
+function isPoolWorker(id) {
+  return String(id ?? '').startsWith('agent:pool-')
+}
+
+function poolPanel(p) {
+  if (!p || !p.enabled) return ''
+  const managed = Array.isArray(p.managed) ? p.managed.length : 0
+  const blocked = p.blocked
+    ? `<div class="rec" style="border-color:var(--attention);margin-top:8px"><b>Blocked:</b> ${esc(p.blocked)}</div>`
+    : ''
+  return `
+  <div class="rec" style="margin-bottom:12px">
+    <div class="rec-head">
+      <b>Worker pool</b>
+      <span class="chip" title="pool-managed workers running / limit">${managed}/${Number(p.maxWorkers)} managed</span>
+      <span class="chip" title="runner spawned workers use">runner: ${esc(p.runner ?? '—')}</span>
+      ${p.blocked ? `<span class="tag g-attention">blocked</span>` : ''}
+    </div>
+    ${blocked}
+  </div>`
+}
+
 async function renderWorkers(epoch) {
-  const workers = await api('/api/workers')
+  const [workers, pool] = await Promise.all([
+    api('/api/workers'),
+    api('/api/pool', { silent: true }).catch(() => null),
+  ])
   if (epoch !== viewEpoch || state.view !== 'workers') return
   if (!workers.length) {
-    $view.innerHTML = `<div class="empty">No workers registered. Start one with <code>npm run maop -- worker --roles planner,implementer,verifier</code>.</div>`
+    const empty = pool?.enabled
+      ? `<div class="empty">No workers yet — the pool starts them as work becomes claimable.</div>`
+      : `<div class="empty">No workers registered. Start one with <code>npm run maop -- worker --roles planner,implementer,verifier</code>.</div>`
+    $view.innerHTML = poolPanel(pool) + empty
     return
   }
   $view.innerHTML = `
+  ${poolPanel(pool)}
   <div class="table-wrap"><table>
     <thead><tr><th>Status</th><th>Name</th><th>ID</th><th>Roles</th><th>Runner</th><th>Last heartbeat</th><th>Started</th></tr></thead>
     <tbody>${workers.map((w) => `
       <tr>
         <td><span class="status-dot ${w.status === 'online' ? 'online' : ''}"></span>${esc(w.status)}</td>
-        <td>${esc(w.name)}</td>
+        <td>${esc(w.name)}${isPoolWorker(w.id) ? ` <span class="pill skipped" title="started and managed by the worker pool">pool</span>` : ''}</td>
         <td class="mono" title="${esc(w.id)}">${esc(shortId(w.id))}</td>
         <td>${(w.roles ?? []).map((r) => `<span class="chip">${esc(r)}</span>`).join(' ')}</td>
         <td>${esc(w.runner)}</td>

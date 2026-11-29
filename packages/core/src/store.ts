@@ -9,6 +9,7 @@ import {
   type Claim,
   type Decision,
   type Delivery,
+  type DemandSummary,
   DEP_SATISFIED_STATES,
   EVENT,
   type EventRecord,
@@ -512,6 +513,53 @@ export class Store {
       if (!dep || !DEP_SATISFIED_STATES.includes(dep.state)) return false
     }
     return true
+  }
+
+  /**
+   * Read-only demand snapshot for the worker pool: the claims claimNext could
+   * hand out right now, the distinct roles they would run as, and who
+   * delivered each verify-claimable task. Mirrors claimNext's eligibility
+   * semantics — run_after comparison, deps gating ready (planning is exempt),
+   * active-claim detection via the claims table, optional project filter —
+   * without the worker-specific guards (role match, pins, self-verification),
+   * which depend on which worker asks. No transaction: a single consistent
+   * read is enough for a scheduling hint.
+   */
+  demandSummary(project?: string): DemandSummary {
+    const now = nowIso()
+    const params: unknown[] = [now]
+    let sql = `SELECT * FROM tasks WHERE state IN ('planning','ready','delivered')
+      AND (run_after IS NULL OR run_after <= ?)`
+    if (project != null) {
+      sql += ` AND project = ?`
+      params.push(project)
+    }
+    const candidates = (this.db.prepare(sql).all(...params) as Record<string, unknown>[]).map(rowToTask)
+    const activeClaim = this.db.prepare(
+      `SELECT 1 FROM claims WHERE task_id = ? AND step = ? AND status = 'active' LIMIT 1`
+    )
+    let executeClaimable = 0
+    let verifyClaimable = 0
+    const roles = new Set<string>()
+    const verifyDeliverers: Record<string, string> = {}
+    for (const task of candidates) {
+      if (task.state === 'delivered') {
+        if (activeClaim.get(task.id, 'verify')) continue
+        verifyClaimable += 1
+        roles.add(task.verifyRole)
+        verifyDeliverers[task.id] = this.latestDelivery(task.id)?.createdBy ?? ''
+      } else {
+        // deps gate real execution only: the planner can plan while deps run
+        if (task.state === 'ready' && !this.depsSatisfied(task)) continue
+        // a ready task with no role matches no worker's role list in claimNext
+        const role = task.state === 'planning' ? PLANNER_ROLE : task.role
+        if (!role) continue
+        if (activeClaim.get(task.id, 'execute')) continue
+        executeClaimable += 1
+        roles.add(role)
+      }
+    }
+    return { executeClaimable, verifyClaimable, rolesNeeded: [...roles], verifyDeliverers }
   }
 
   // -- claims ---------------------------------------------------------------

@@ -1,11 +1,24 @@
-import type { WorkerOutcome } from '@maop/core'
+import { PLANNER_ROLE, type WorkerOutcome } from '@maop/core'
 import type { RunContext, Runner, RunResult } from './types.ts'
 import { sleep } from './util.ts'
 
 interface MockScope {
   execute?: WorkerOutcome
   verify?: WorkerOutcome
+  /**
+   * Outcome replayed when the claim runs as the planner role (a role-less
+   * task's planning round). Falls back to `execute` when absent — needed
+   * because a planned parent later re-enters execution against the SAME
+   * scope, and that second claim must get the real execute outcome, not the
+   * plan again.
+   */
+  plan?: WorkerOutcome
+  /** Simulated work duration in ms (default 50, capped at 60s). Lets the demo show real execution overlap. */
+  delayMs?: number
 }
+
+const DEFAULT_DELAY_MS = 50
+const MAX_DELAY_MS = 60_000
 
 /**
  * Same merge direction as the claude runner: the runner owns model/runner, so
@@ -28,10 +41,19 @@ export class MockRunner implements Runner {
 
   async run(ctx: RunContext): Promise<RunResult> {
     const { task, claim } = ctx.assignment
-    await sleep(50, ctx.signal) // simulate a little work; honors abort
-
     const mock = (task.scope as Record<string, unknown>)['mock'] as MockScope | undefined
-    const canned = claim.step === 'verify' ? mock?.verify : mock?.execute
+    const delay =
+      typeof mock?.delayMs === 'number' && Number.isFinite(mock.delayMs) && mock.delayMs >= 0
+        ? Math.min(mock.delayMs, MAX_DELAY_MS)
+        : DEFAULT_DELAY_MS
+    await sleep(delay, ctx.signal) // simulate a little work; honors abort
+
+    const canned =
+      claim.step === 'verify'
+        ? mock?.verify
+        : claim.role === PLANNER_ROLE
+          ? mock?.plan ?? mock?.execute
+          : mock?.execute
     if (canned) return { outcome: withRunnerUsage(canned) }
 
     if (claim.step === 'verify') {

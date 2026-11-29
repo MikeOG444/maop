@@ -18,6 +18,13 @@ Two things are always true after `maop intake <file>`:
   parks in `intake`**, even when the spec is complete; with `--dispatch` (which
   refuses an incomplete spec) it is created normally and lands `tasked`.
 
+In the words of the PRDs this feature came from: **releasing** a PRD is
+`maop intake <file> --dispatch`; **saving a draft** is `maop intake <file>`
+without it. A released PRD is picked up by the fleet — and when the worker
+pool is enabled (`pool.enabled` in `maop.config.json`, the default for new
+`maop init` projects), MAOP starts the workers itself: nobody runs a worker
+command. A draft parks and starts nothing.
+
 `intake` is a durable parking state. The orchestrator never dispatches from it,
 so a task can sit there for a day or a month with its gaps recorded, waiting
 for someone to finish the thinking. Nothing rots silently — `maop task list
@@ -77,17 +84,25 @@ specs.
 An intake task is created **without a role** on purpose — decomposition is the
 planner's job. Once the task is complete and dispatched:
 
-1. **Planning** — a planner agent claims it, reads the attached document, and
+1. **Planning** — with the pool enabled, MAOP starts (or reuses) a worker and
+   hands it the planner role; the planner reads the attached document and
    returns `plan.children`; the store creates the child tasks and makes the
    parent depend on them.
 2. **Parallel execution** — workers pull eligible children by role, each under
-   a lease-based claim with fencing tokens.
+   a lease-based claim with fencing tokens. The pool adds workers as jobs
+   become ready, up to `pool.maxWorkers`; jobs whose dependencies are not yet
+   met wait, visibly, in the record.
 3. **Verify** — a separate role checks each delivery against the acceptance
-   criteria and records evidence.
+   criteria and records evidence. `claimNext` refuses self-verification, and
+   the pool starts another worker if everyone online delivered the work
+   themselves — so the checker is always a different worker.
 4. **Present** — verified work is presented to the owner (and waits for an ack
    when the task requires one), then closes.
 
-Watch any of it with `maop task show <id>`, the events log, or the dashboard.
+Watch any of it with `maop task show <id>`, the events log, or the dashboard —
+which shows the result, a named blocker (a `pool.blocked` row says what will
+clear it), or a decision waiting in the inbox. Run `maop demo --pool` to watch
+the whole flow against an empty pool with the mock runner.
 
 ## Worked examples
 

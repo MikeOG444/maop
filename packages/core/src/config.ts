@@ -24,6 +24,27 @@ export const MaopConfigSchema = z.object({
    * event (`selfVerifyWaived: true`) so the record shows independence was waived.
    */
   allowSelfVerify: z.boolean().default(false),
+  /**
+   * Worker pool (v0.3): when enabled, the orchestrator starts with zero
+   * workers and brings them online as demand requires, within these limits.
+   * Always present after parse (defaults fill a missing or partial object).
+   */
+  pool: z
+    .object({
+      /** Pool off by default: workers are started by hand unless enabled. */
+      enabled: z.boolean().default(false),
+      /** Upper bound on pool-managed workers running at once. */
+      maxWorkers: z.number().int().min(1).default(2),
+      /** Runner spawned workers use. */
+      runner: z.enum(['mock', 'claude', 'herder']).default('claude'),
+      /** Roles spawned workers may load: 'all' = every catalog role. */
+      roles: z.union([z.literal('all'), z.array(z.string())]).default('all'),
+      /** A spawned worker exits after this long with no successful claim. */
+      idleStopMs: z.number().int().min(1000).default(120_000),
+      /** Claim-poll interval passed to spawned workers, ms. */
+      pollMs: z.number().int().min(100).default(1000),
+    })
+    .default({}),
 })
 export type MaopConfig = z.output<typeof MaopConfigSchema> & { root: string }
 

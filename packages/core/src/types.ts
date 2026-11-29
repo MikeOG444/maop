@@ -365,6 +365,23 @@ export interface WorkerInfo {
   meta: Record<string, unknown>
 }
 
+/**
+ * Read-only snapshot of outstanding claimable work, computed by
+ * Store.demandSummary for the worker pool: how many claims claimNext could
+ * hand out right now, which roles they would run as, and who delivered each
+ * verify-claimable task (so the pool can ensure an independent verifier).
+ */
+export interface DemandSummary {
+  /** Tasks in planning/ready that claimNext could hand an execute claim for right now. */
+  executeClaimable: number
+  /** Delivered tasks that claimNext could hand a verify claim for right now. */
+  verifyClaimable: number
+  /** Distinct roles those claims would run as (planner / verifyRole / task role). */
+  rolesNeeded: string[]
+  /** verify-claimable task id -> latest delivery's createdBy ('' when none). */
+  verifyDeliverers: Record<string, string>
+}
+
 export interface ExternalAction {
   id: string
   taskId: string | null
@@ -465,6 +482,10 @@ export const EVENT = {
   WORKER_OFFLINE: 'worker.offline',
   ACTION_ENQUEUED: 'action.enqueued',
   ACTION_RESOLVED: 'action.resolved',
+  // Worker-pool audit rows (appended with task_id null — global, not per-task).
+  POOL_WORKER_STARTED: 'pool.worker.started',
+  POOL_WORKER_STOPPED: 'pool.worker.stopped',
+  POOL_BLOCKED: 'pool.blocked',
   RUN_RECORDED: 'run.recorded',
   PURGE: 'purge',
   NOTE: 'note',

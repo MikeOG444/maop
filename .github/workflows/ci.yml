@@ -34,3 +34,12 @@ jobs:
 
       - name: End-to-end demo
         run: npm run maop --silent -- demo
+
+      # The pool demo spawns real worker processes against the shared record in
+      # its cwd. Both demos refuse a record with non-terminal tasks, so run this
+      # one in a fresh scratch directory to keep the two proofs independent.
+      - name: End-to-end demo (worker pool, zero hand-started workers)
+        run: |
+          mkdir -p "$RUNNER_TEMP/maop-pool-demo"
+          cd "$RUNNER_TEMP/maop-pool-demo"
+          "$GITHUB_WORKSPACE/node_modules/.bin/tsx" "$GITHUB_WORKSPACE/packages/cli/src/main.ts" demo --pool

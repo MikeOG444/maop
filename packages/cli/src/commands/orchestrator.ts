@@ -28,7 +28,7 @@ export async function cmdOrchestrator(argv: string[]): Promise<number> {
   console.log(dim('  ctrl-c to stop'))
   const signal = await waitForShutdown()
   console.log(dim(`received ${signal}, shutting down…`))
-  handle.stop()
+  await handle.stop() // drains the worker pool before the store closes
   store.close()
   console.log('orchestrator stopped')
   return 0

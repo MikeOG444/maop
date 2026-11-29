@@ -1,0 +1,222 @@
+[
+  {
+    "name": "brainstorming",
+    "source": "https://github.com/obra/superpowers",
+    "path": "skills/brainstorming",
+    "pin": null,
+    "trust": "community",
+    "roles": ["planner"],
+    "why": "Forces alternative decompositions to surface before the planner commits to one",
+    "discoveredFrom": "VoltAgent/awesome-agent-skills"
+  },
+  {
+    "name": "writing-plans",
+    "source": "https://github.com/obra/superpowers",
+    "path": "skills/writing-plans",
+    "pin": null,
+    "trust": "community",
+    "roles": ["planner"],
+    "why": "Plan structure with explicit success criteria maps directly onto child-task acceptance criteria",
+    "discoveredFrom": "VoltAgent/awesome-agent-skills"
+  },
+  {
+    "name": "test-driven-development",
+    "source": "https://github.com/obra/superpowers",
+    "path": "skills/test-driven-development",
+    "pin": null,
+    "trust": "community",
+    "roles": ["implementer", "tester"],
+    "why": "Red-green-refactor discipline so delivered checks reflect tests that actually failed first",
+    "discoveredFrom": "VoltAgent/awesome-agent-skills"
+  },
+  {
+    "name": "systematic-debugging",
+    "source": "https://github.com/obra/superpowers",
+    "path": "skills/systematic-debugging",
+    "pin": null,
+    "trust": "community",
+    "roles": ["implementer"],
+    "why": "Root-cause-before-fix keeps rework attempts from burning max_attempts on symptom patches",
+    "discoveredFrom": "VoltAgent/awesome-agent-skills"
+  },
+  {
+    "name": "verification-before-completion",
+    "source": "https://github.com/obra/superpowers",
+    "path": "skills/verification-before-completion",
+    "pin": null,
+    "trust": "community",
+    "roles": ["implementer", "verifier"],
+    "why": "Evidence-before-assertion matches the delivery contract: never report a check you did not run",
+    "discoveredFrom": "VoltAgent/awesome-agent-skills"
+  },
+  {
+    "name": "receiving-code-review",
+    "source": "https://github.com/obra/superpowers",
+    "path": "skills/receiving-code-review",
+    "pin": null,
+    "trust": "community",
+    "roles": ["implementer"],
+    "why": "Handles verifier rework feedback with verification instead of performative agreement",
+    "discoveredFrom": "VoltAgent/awesome-agent-skills"
+  },
+  {
+    "name": "mcp-builder",
+    "source": "https://github.com/anthropics/skills",
+    "path": "skills/mcp-builder",
+    "pin": null,
+    "trust": "official",
+    "roles": ["implementer"],
+    "why": "Reference workflow when a task's outcome is an MCP server",
+    "discoveredFrom": "VoltAgent/awesome-agent-skills"
+  },
+  {
+    "name": "webapp-testing",
+    "source": "https://github.com/anthropics/skills",
+    "path": "skills/webapp-testing",
+    "pin": null,
+    "trust": "official",
+    "roles": ["tester"],
+    "why": "Browser-level verification of web app behavior for e2e test tasks",
+    "discoveredFrom": "VoltAgent/awesome-agent-skills"
+  },
+  {
+    "name": "differential-review",
+    "source": "https://github.com/trailofbits/skills",
+    "path": "plugins/differential-review/skills/differential-review",
+    "pin": null,
+    "trust": "official",
+    "roles": ["security-reviewer"],
+    "why": "Security review focused on what a change altered, matching per-delivery review tasks",
+    "discoveredFrom": "VoltAgent/awesome-agent-skills"
+  },
+  {
+    "name": "semgrep",
+    "source": "https://github.com/trailofbits/skills",
+    "path": "plugins/static-analysis/skills/semgrep",
+    "pin": null,
+    "trust": "official",
+    "roles": ["security-reviewer", "tester"],
+    "why": "Semgrep static-analysis workflow from Trail of Bits' static-analysis plugin (the plugin ships codeql, sarif-parsing and semgrep as separate skills; vendor the others the same way if needed)",
+    "discoveredFrom": "VoltAgent/awesome-agent-skills"
+  },
+  {
+    "name": "property-based-testing",
+    "source": "https://github.com/trailofbits/skills",
+    "path": "plugins/property-based-testing/skills/property-based-testing",
+    "pin": null,
+    "trust": "official",
+    "roles": ["tester", "security-reviewer"],
+    "why": "Property-based tests find the input classes example-based suites miss",
+    "discoveredFrom": "VoltAgent/awesome-agent-skills"
+  },
+  {
+    "name": "code-review",
+    "source": "https://github.com/coderabbitai/skills",
+    "path": "skills/code-review",
+    "pin": null,
+    "trust": "official",
+    "roles": ["verifier"],
+    "why": "Structured review pass the verifier runs over the delivered diff",
+    "discoveredFrom": "awesomeskill.ai"
+  },
+  {
+    "name": "autofix",
+    "source": "https://github.com/coderabbitai/skills",
+    "path": "skills/autofix",
+    "pin": null,
+    "trust": "official",
+    "roles": ["implementer"],
+    "why": "Applies review findings as fixes; curated for the implementer because the verifier never fixes code",
+    "discoveredFrom": "awesomeskill.ai"
+  },
+  {
+    "name": "writing-guidelines",
+    "source": "https://github.com/vercel-labs/agent-skills",
+    "path": "skills/writing-guidelines",
+    "pin": null,
+    "trust": "official",
+    "roles": ["tech-writer"],
+    "why": "Prose quality bar for developer-facing documentation deliveries",
+    "discoveredFrom": "VoltAgent/awesome-agent-skills"
+  },
+  {
+    "name": "web-design-guidelines",
+    "source": "https://github.com/vercel-labs/agent-skills",
+    "path": "skills/web-design-guidelines",
+    "pin": null,
+    "trust": "official",
+    "roles": ["verifier"],
+    "why": "Checklist for verifying UI deliveries against web design and accessibility criteria",
+    "discoveredFrom": "VoltAgent/awesome-agent-skills"
+  },
+  {
+    "name": "security-threat-model",
+    "source": "https://github.com/openai/skills",
+    "path": "skills/.curated/security-threat-model",
+    "pin": null,
+    "trust": "official",
+    "roles": ["security-reviewer"],
+    "why": "Threat modeling workflow for design-stage security review tasks",
+    "discoveredFrom": "awesomeskill.ai"
+  },
+  {
+    "name": "playwright-skill",
+    "source": "https://github.com/LambdaTest/agent-skills",
+    "path": "playwright-skill",
+    "pin": null,
+    "trust": "official",
+    "roles": ["tester"],
+    "why": "Playwright end-to-end test authoring for browser test tasks",
+    "discoveredFrom": "awesomeskill.ai"
+  },
+  {
+    "name": "security-audit",
+    "source": "https://github.com/cloudflare/security-audit-skill",
+    "path": "skills/security-audit",
+    "pin": null,
+    "trust": "official",
+    "roles": ["security-reviewer"],
+    "why": "Cloudflare's structured security audit passes over a codebase",
+    "discoveredFrom": "VoltAgent/awesome-agent-skills"
+  },
+  {
+    "name": "terraform-skill",
+    "source": "https://github.com/antonbabenko/terraform-skill",
+    "path": "skills/terraform-skill",
+    "pin": null,
+    "trust": "community",
+    "roles": ["devops"],
+    "why": "Terraform authoring and review practices from the terraform-aws-modules maintainer",
+    "discoveredFrom": "VoltAgent/awesome-agent-skills"
+  },
+  {
+    "name": "last30days",
+    "source": "https://github.com/mvanhorn/last30days-skill",
+    "path": "skills/last30days",
+    "pin": null,
+    "trust": "community",
+    "roles": ["researcher"],
+    "why": "Recency-aware research for fast-moving topics where stale sources mislead",
+    "discoveredFrom": "awesomeskill.ai"
+  },
+  {
+    "name": "agent-evaluation",
+    "source": "https://github.com/NeoLabHQ/context-engineering-kit",
+    "path": "skills/agent-evaluation",
+    "pin": null,
+    "trust": "community",
+    "roles": ["verifier"],
+    "why": "Systematic judging of agent output quality for verification tasks",
+    "discoveredFrom": "awesomeskill.ai"
+  },
+  {
+    "name": "review-local-changes",
+    "source": "https://github.com/NeoLabHQ/context-engineering-kit",
+    "path": "plugins/review/skills/review-local-changes",
+    "pin": null,
+    "trust": "community",
+    "roles": ["verifier"],
+    "why": "Reviews a delivered change in the workspace, from the review plugin",
+    "discoveredFrom": "awesomeskill.ai"
+  }
+]

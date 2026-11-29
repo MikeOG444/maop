@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MAOP</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%233b6fe0'/%3E%3Ctext x='8' y='12' font-size='10' font-family='sans-serif' fill='white' text-anchor='middle'%3EM%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<header class="top">
+  <span class="wordmark">MAOP</span>
+  <nav class="tabs" id="tabs" aria-label="Views">
+    <a href="#board" data-tab="board">Board</a>
+    <a href="#decisions" data-tab="decisions">Decisions<span class="badge hidden" id="decBadge">0</span></a>
+    <a href="#workers" data-tab="workers">Workers</a>
+    <a href="#roles" data-tab="roles">Roles</a>
+    <a href="#metrics" data-tab="metrics">Metrics</a>
+  </nav>
+  <div class="chips" id="chips" aria-label="Task summary"></div>
+  <span class="conn" id="conn" title="Connecting…"><span class="dot" id="connDot"></span><span class="conn-label" id="connLabel">connecting</span></span>
+</header>
+
+<main id="view" aria-live="polite"></main>
+
+<div class="backdrop hidden" id="backdrop"></div>
+<aside class="panel hidden" id="panel" role="dialog" aria-label="Task detail"></aside>
+
+<div class="toasts" id="toasts" aria-live="assertive"></div>
+
+<script type="module" src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,154 @@
+# MAOP Architecture
+
+MAOP (Multi-Agent Orchestration Platform) implements the [guiding principles](guiding-principles.md) for asynchronous agent work: written handoffs, durable shared records, scoped authority, separate delivery/verification/presentation, idempotent retries, and human approval only where it is reserved.
+
+Design stance: **passive human observation, active machine coordination.** Humans watch a dashboard; the system only escalates when a decision or approval is genuinely theirs.
+
+## Components
+
+```
+packages/
+  core          Shared task records: SQLite store, types, claims, events, checkpoints
+  catalog       Role catalog: versioned role configs, skills & MCP references
+  orchestrator  Dispatcher, watcher loops, approval routing, HTTP API + SSE
+  harness       Worker harness: claim → load role → run → report outcome
+  dashboard     Control dashboard (static HTML/JS served by the orchestrator)
+  cli           `maop` CLI: init, task, worker, orchestrator, demo
+```
+
+All coordination goes through the shared record (SQLite, WAL mode). The orchestrator and workers never talk to each other directly; they read and write task records. This is what makes work resumable, auditable, and portable across runtimes (Principles 1–3).
+
+## The shared record (`@maop/core`)
+
+One SQLite database (default `.maop/maop.db`) holds:
+
+| Table | Purpose | Principle |
+| --- | --- | --- |
+| `tasks` | Current state of every task: outcome, owner, role, acceptance criteria, scope, deps, attempts | 1, 4 |
+| `task_revisions` | Immutable spec snapshot per revision; reruns create revisions | 8 |
+| `claims` | Atomic step claims with lease expiry and fencing tokens | 8 |
+| `events` | Append-only audit log of everything that happened | 3 |
+| `deliveries` | Delivered artifact versions + checks + unresolved items | 7 |
+| `verifications` | Criterion-level verification evidence, separate from delivery | 7 |
+| `decisions` | Approval/decision requests routed to humans, with payload hash | 10 |
+| `checkpoints` | Resumable progress saved under a current claim | 8 |
+| `workers` | Worker registry + heartbeats | 2 |
+| `external_actions` | Outbox for side-effectful actions: idempotency keys + reconciliation states | 8, 10 |
+| `role_pins` | Approved role config versions (content hashes) | 5 |
+| `runs` | One row per finished agent run: role + version, model, runner, tokens, cost, duration, transition | 3, 5 |
+
+### Task lifecycle
+
+```
+intake → tasked → (planning) → ready → executing → delivered → verifying
+      → verified → presented → done
+               ↘ blocked / awaiting_approval / failed / canceled / superseded
+```
+
+- **intake**: missing title/outcome/owner — stays here until clarified (a task with all three starts in `tasked`).
+- **tasked → ready**: dispatcher validates role against the catalog and checks deps. Missing role or multi-discipline work routes to the `planner` role instead.
+- **executing / verifying**: a worker holds an active claim for the `execute` or `verify` step.
+- **delivered ≠ verified ≠ presented**: three separate recorded events; verification is performed by a *different* role (default `verifier`) against the acceptance criteria.
+- Terminal: `done`, `failed` (with recorded reason), `canceled`, `superseded`. Every task can stop (Principle 11); `max_attempts` bounds retries.
+
+### Claims, leases, fencing (Principle 8)
+
+A worker claims a step inside a single SQLite transaction: task must be in an eligible state and have no active claim for that step+attempt (enforced by a partial unique index). The claim carries a **token**; every subsequent write for that step (checkpoint, delivery, outcome) must present a token that is still active and unexpired — late writes from a worker whose lease lapsed are rejected. A reaper loop in the orchestrator expires stale claims, preserves the checkpoint, and requeues the step; the replacement worker gets a fresh claim and resumes from the checkpoint (portability test, Worker Harness Contract).
+
+### External actions
+
+Side effects that may have happened even when the process died (sending a message, spending money) go through the `external_actions` outbox: insert with idempotency key → mark `in_flight` → perform → record result. An action found `in_flight` on recovery is **reconciled, not repeated**; if its outcome stays unknown it is surfaced on the dashboard. Actions of reserved kinds require an approved `decision` whose payload hash still matches — a material change invalidates the approval (Principle 10).
+
+## Role catalog (`@maop/catalog`)
+
+A role is a directory: `catalog/roles/<name>/role.yaml` + `instructions.md`.
+
+```yaml
+name: implementer
+description: Implements code changes on a task branch
+owns: [code-changes]
+contributes: [tests]
+hands_off: [verification, deployment]
+model: claude-sonnet-5-5
+max_turns: 80
+timeout_minutes: 30
+verify_role: verifier
+tools:
+  allowed: [Read, Edit, Write, Bash, Grep, Glob]
+skills:
+  - name: test-driven-development
+    source: https://github.com/obra/superpowers
+    pin: <commit-sha>
+mcp: []
+```
+
+The role **version is the content hash** of the directory; `role_pins` records which version is approved for dispatch (`maop roles pin <name>`). A pinned role whose on-disk version drifts from its pin is not dispatched until re-approved; an unpinned role is unrestricted. An assignment references `role@version`, so the shared record always says exactly which configuration acted (Principle 5). Skills and MCP servers are referenced by pinned source, discovered from curated catalogs (VoltAgent/awesome-agent-skills, awesomeskill.ai) via `maop catalog`.
+
+## Orchestrator (`@maop/orchestrator`)
+
+Single process, several short-interval loops over the shared record (Principle 2 — a watcher, not a message bus):
+
+1. **Intake/validation** — tasks missing outcome/owner/criteria stay in intake with a recorded reason.
+2. **Routing/dispatch** (the routing table from the principles doc): valid role + met deps → `ready`; a pinned role whose on-disk version no longer matches its approved pin → hold in `tasked` with an advisory note until re-approved via `maop roles pin`; missing role / cross-discipline → re-route to `planner`; no eligible worker → record capability blocker, keep queued; decision needed → create a `decision` and hold.
+3. **Lease reaper** — expire stale claims, requeue with checkpoint preserved.
+4. **Lifecycle advancement** — delivered → spawn verify step; verified → present (record delivery to recipient, auto-ack unless the task requires human ack); verification failed → requeue for revision or `failed` after `max_attempts`.
+5. **Approval routing** — pending decisions surface on the dashboard; approval resumes the held step; denial records the reason.
+
+It also serves the HTTP API (`hono`), SSE event stream, and the dashboard.
+
+## Worker harness (`@maop/harness`)
+
+Pull-based. A worker declares which roles it can run and polls for eligible steps (its own short-interval watcher). Per assignment it follows the harness contract:
+
+1. **Claim** the step atomically (records agent id, role version, token, expiry).
+2. **Readiness** — load role config, task brief, checkpoint, authorized context. Missing capability → record blocker, release claim. Out of role boundary → `scope_mismatch`, return for routing.
+3. **Run** via a pluggable runner:
+   - `claude` runner — Claude Code headless in an isolated workspace (git worktree / task branch for coding tasks, per Principle 9), with the role's instructions as system prompt, tool allowlist, model, max-turns and timeout from the role config.
+   - `mock` runner — deterministic, for tests and the demo.
+4. **Outcome** — structured: `delivered | blocked | awaiting_approval | scope_mismatch | failed`, with artifact version (e.g. commit SHA), checks, evidence, unresolved items, checkpoint, and usage (tokens, cost, model, runner). Written under the claim token; the store records a `runs` row from it.
+
+Workers send heartbeats; a dead worker's claim simply expires. Fleet supervision (keeping N workers alive) is delegated to a process supervisor — see `docs/herder.md`.
+
+## Control dashboard (`@maop/dashboard`)
+
+Functional, not flashy: server-rendered static page + SSE.
+
+- **Board** — tasks by state, with owner, role, attempt, age.
+- **Task detail** — spec, revisions, claims, event timeline, deliveries with checks, verification evidence.
+- **Decision inbox** — the *only* place human action is required: pending approvals/decisions with approve/deny and a note field. Everything else is passive observation.
+- **Workers** — registry, heartbeats, current claims.
+- **Roles** — catalog contents, pinned versions.
+
+## Telemetry & retention
+
+### Runs
+
+Every finished agent run leaves one row in `runs` — not only clean completions. A run finishes by completing its step, by being fenced off as **stale** (its write arrived after the lease lapsed), by being **released** (the worker handed the claim back), or by **expiring** (the reaper requeued it). Every row records who/what/when/how-long: the role and role version that acted, duration, the outcome status, and the lifecycle transition it produced. Usage details — model, runner, token counts, cost, turns — are present only on completed and stale rows, where an outcome was actually written; released and expired runs carry no outcome, so those columns are NULL.
+
+Stale, released, and expired runs are recorded on purpose: lost work is still lost time and spend, and a role that keeps timing out or losing its lease is a tuning signal (shorter steps, longer leases, a different model) that would be invisible if only successes were kept. For released and expired runs that signal is a count and duration, not a dollar figure — their cost columns are empty.
+
+### Metrics surfaces
+
+- `roleStats()` (`@maop/core`) — per role@version: run counts by outcome, verify pass/fail, token and cost totals, average duration, cost per delivered task.
+- `taskCost(taskId)` (`@maop/core`) — cost/token rollup for one task and its planner-created subtree.
+- `GET /api/metrics` — the same aggregates over HTTP, feeding the dashboard.
+- `maop report` — the CLI view of the above.
+
+### The role-version feedback loop
+
+Role versions are content hashes and dispatch is pinned (`role_pins`), so an edited role is a *new* version — and `roleStats` keys on role@version. Pin a revised role, let it work, and compare its delivered rate, verify pass rate, and cost per delivered task against the prior version before keeping it. This closes the self-improvement loop the guiding principles call for (Principle 5): the shared record already says exactly which configuration acted; run telemetry now says how well it did.
+
+### Retention and purge
+
+Nothing is deleted silently. Task history — events, deliveries, verifications, runs — accumulates until a human runs `maop purge`, the explicit retention mechanism:
+
+- It deletes only tasks in terminal states (`done`, `canceled`, `superseded` by default; `failed` only when asked for explicitly) whose last update is older than the given cutoff, together with all their dependent rows (revisions, claims, events, deliveries, verifications, checkpoints, runs, decisions, external actions).
+- It refuses to orphan live work: a task with a pending decision, a child that is not itself purgeable, or a surviving task depending on it is skipped — and a skipped task in turn rescues its own parents and dependencies.
+- A dry run computes the identical result (task ids, per-table counts, skip reasons) with zero writes; run one first.
+- A real purge appends a single global `purge` event recording what was removed, so even the deletion is audited.
+
+## What's deliberately out (v0.2)
+
+- No distributed store: SQLite + one orchestrator. The contracts (claims, fencing, outbox) are the part that must be right; swapping in Postgres later changes the store, not the contracts.
+- No auth on the API: bind to localhost; front with your own proxy if exposed.
+- Cross-project federation, per-project authority policies, and richer planning are sketched in `docs/guiding-principles.md` §"Details to define next".

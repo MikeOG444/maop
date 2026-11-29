@@ -1,0 +1,24 @@
+name: planner
+description: Decomposes ambiguous or multi-discipline work into child tasks with owners, roles, and acceptance criteria; never implements
+owns: [decomposition, role-assignment]
+contributes: [acceptance-criteria, dependency-ordering]
+hands_off: [implementation, verification, presentation]
+model: opus
+max_turns: 40
+timeout_minutes: 15
+permission_mode: default
+verify_role: verifier
+tools:
+  allowed: [Read, Grep, Glob]
+skills:
+  - name: brainstorming
+    source: https://github.com/obra/superpowers
+    path: skills/brainstorming
+    trust: community
+    note: Surface alternatives before committing to a decomposition
+  - name: writing-plans
+    source: https://github.com/obra/superpowers
+    path: skills/writing-plans
+    trust: community
+    note: Plans with explicit success criteria and ordering
+mcp: []

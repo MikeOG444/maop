@@ -1,0 +1,28 @@
+{
+  "name": "maop",
+  "version": "0.2.0",
+  "private": true,
+  "description": "MAOP — an asynchronous multi-agent orchestration platform: orchestrator, worker harnesses, role catalog, and shared task records.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "maop": "tsx packages/cli/src/main.ts",
+    "orchestrator": "tsx packages/orchestrator/src/main.ts",
+    "worker": "tsx packages/harness/src/main.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0",
+    "vitest": "^2.1.0"
+  }
+}

@@ -1,0 +1,105 @@
+# Intake — bringing work into MAOP
+
+Intake is MAOP's front door, and it is built on one assumption: **what arrives
+is usually not ready**. A PRD with no owner, a half-written spec, a pasted
+Slack thread, a one-line idea — all of these are legitimate inputs. Intake
+never demands that a document be finished before it can enter the system; it
+demands only that nothing underspecified ever reaches the planner.
+
+Two things are always true after `maop intake <file>`:
+
+- The document is copied into the state directory (`.maop/docs/` by default)
+  under a timestamped name, and that copy's **absolute path** is referenced in
+  the task's `context` (prefixed `doc:`). Workers run in their own workspace
+  directories, and v0.2 is single-machine, so an absolute path is readable by
+  every local worker. The copy is the durable record; your original is
+  untouched.
+- Where the task lands follows one rule: **without `--dispatch` it always
+  parks in `intake`**, even when the spec is complete; with `--dispatch` (which
+  refuses an incomplete spec) it is created normally and lands `tasked`.
+
+`intake` is a durable parking state. The orchestrator never dispatches from it,
+so a task can sit there for a day or a month with its gaps recorded, waiting
+for someone to finish the thinking. Nothing rots silently — `maop task list
+--state intake` shows exactly what is parked. If a parked task turned out to be
+noise, cancel it (`maop task cancel <id>`); `maop purge` removes it once it is
+canceled, since purge only takes terminal states.
+
+## Path A — chat-first (preferred for raw documents)
+
+Most documents need a short conversation, not a form. Open this repository in a
+Claude Code session and ask it to feed your document into MAOP (or just mention
+the file and MAOP together). The `maop-intake` skill guides a brief interview:
+
+- **Outcome** — what does done mean, in prose a stranger could act on?
+- **Owner** — which human is accountable for accepting the result?
+- **Acceptance criteria** — checks a verifier can actually evaluate, not vibes.
+- **Scope and priority** — what is out of bounds; how urgent is this?
+
+The skill surfaces what the document already answers rather than re-asking it,
+then runs `maop intake` with `--dispatch` and the distilled fields. The
+original document rides along as context, so the planner reads your full PRD,
+not just the distilled summary. If you are not ready to commit, the skill runs
+without `--dispatch` and the task parks in `intake` instead — always, even
+when every field is already filled in.
+
+## Path B — direct
+
+```bash
+npm run maop -- intake notes/payments-prd.md
+```
+
+Without `--dispatch` this always parks the task in `intake` — durable, never
+dispatched, even when the spec is complete — and prints any missing fields plus
+both refinement paths. Revise whenever ready:
+
+```bash
+echo '{"outcome": "Refunds self-serve within 90 days", "owner": "human:mike"}' > patch.json
+npm run maop -- task revise t_abc123 --file patch.json --reason "completed spec"
+```
+
+A revision that leaves the spec complete moves the task out of `intake`
+automatically. If you already know the fields and want it planned now, skip
+the parking entirely:
+
+```bash
+npm run maop -- intake notes/payments-prd.md \
+  --outcome "Refunds self-serve within 90 days" --owner mike --dispatch
+```
+
+`--dispatch` refuses (exit 1, gaps listed) unless title, outcome, and owner are
+all present. That refusal is the design center: chat or revision can take as
+many rounds as the document needs, but the planner only ever sees finished
+specs.
+
+## What happens downstream
+
+An intake task is created **without a role** on purpose — decomposition is the
+planner's job. Once the task is complete and dispatched:
+
+1. **Planning** — a planner agent claims it, reads the attached document, and
+   returns `plan.children`; the store creates the child tasks and makes the
+   parent depend on them.
+2. **Parallel execution** — workers pull eligible children by role, each under
+   a lease-based claim with fencing tokens.
+3. **Verify** — a separate role checks each delivery against the acceptance
+   criteria and records evidence.
+4. **Present** — verified work is presented to the owner (and waits for an ack
+   when the task requires one), then closes.
+
+Watch any of it with `maop task show <id>`, the events log, or the dashboard.
+
+## Worked examples
+
+**Path A.** You drop `payments-prd.md` (a real but ownerless PRD) into the repo
+and tell Claude Code "get this into maop". The skill reads it, notes the PRD
+already states the outcome and three testable criteria, asks only "who owns
+acceptance, and is anything out of scope?", then runs intake with `--dispatch`.
+You get a task id and a dashboard link; the planner fans it out while you do
+something else.
+
+**Path B.** You have ten minutes and a half-formed idea in `idea.md`. You run
+`npm run maop -- intake idea.md`, it parks in `intake` with `missing: outcome,
+owner` recorded, and you close the laptop. Next week you revise it with the two
+missing fields and it routes to planning. Nothing was lost, and nothing was
+dispatched before it was ready.

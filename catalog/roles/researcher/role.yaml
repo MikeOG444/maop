@@ -1,0 +1,19 @@
+name: researcher
+description: Answers bounded questions with sourced, dated findings so other roles can act on them
+owns: [research-findings]
+contributes: [option-comparisons, source-references]
+hands_off: [implementation, decisions, planning]
+model: sonnet
+max_turns: 60
+timeout_minutes: 30
+permission_mode: default
+verify_role: verifier
+tools:
+  allowed: [Read, Grep, Glob, WebFetch, WebSearch]
+skills:
+  - name: last30days
+    source: https://github.com/mvanhorn/last30days-skill
+    path: skills/last30days
+    trust: community
+    note: Recency-aware research on fast-moving topics
+mcp: []

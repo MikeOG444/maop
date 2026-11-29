@@ -1,0 +1,301 @@
+import { readFileSync, statSync } from 'node:fs'
+import { extname, normalize, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { Hono, type Context } from 'hono'
+import { streamSSE } from 'hono/streaming'
+import {
+  TASK_STATES,
+  TaskSpecInputSchema,
+  type MaopConfig,
+  type Store,
+  type TaskSpecInput,
+  type TaskState,
+} from '@maop/core'
+import type { Catalog } from '@maop/catalog'
+
+export interface ApiOptions {
+  config: MaopConfig
+  store: Store
+  catalog: Catalog
+}
+
+const DASHBOARD_DIR = fileURLToPath(new URL('../../dashboard/public', import.meta.url))
+
+const CONTENT_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.txt': 'text/plain; charset=utf-8',
+  '.woff2': 'font/woff2',
+}
+
+const TaskPatchSchema = TaskSpecInputSchema.partial()
+
+/** Parse the request body as a JSON object, or null when it is not one. */
+async function readJsonObject(c: Context): Promise<Record<string, unknown> | null> {
+  try {
+    const body: unknown = await c.req.json()
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) return null
+    return body as Record<string, unknown>
+  } catch {
+    return null
+  }
+}
+
+function serveStatic(reqPath: string): Response | null {
+  let rel: string
+  try {
+    rel = decodeURIComponent(reqPath === '/' ? '/index.html' : reqPath)
+  } catch {
+    return null
+  }
+  // resolve + prefix check: no path may escape the dashboard public dir
+  const file = resolve(DASHBOARD_DIR, '.' + normalize('/' + rel))
+  if (file !== DASHBOARD_DIR && !file.startsWith(DASHBOARD_DIR + sep)) return null
+  try {
+    if (!statSync(file).isFile()) return null
+    const body = new Uint8Array(readFileSync(file))
+    const type = CONTENT_TYPES[extname(file).toLowerCase()] ?? 'application/octet-stream'
+    return new Response(body, { status: 200, headers: { 'content-type': type } })
+  } catch {
+    return null
+  }
+}
+
+export function createApp(opts: ApiOptions): Hono {
+  const { store, catalog } = opts
+  const app = new Hono()
+
+  app.onError((err, c) => {
+    // JSON errors only; never leak a stack trace to the client
+    const message = err instanceof Error ? err.message : 'internal error'
+    return c.json({ error: message }, 500)
+  })
+  app.notFound((c) => c.json({ error: 'not found' }, 404))
+
+  // -- summary ---------------------------------------------------------------
+
+  app.get('/api/summary', (c) => {
+    const tasksByState: Record<string, number> = {}
+    for (const state of TASK_STATES) tasksByState[state] = 0
+    const rows = store.db.prepare(`SELECT state, COUNT(*) AS n FROM tasks GROUP BY state`).all() as {
+      state: string
+      n: number
+    }[]
+    for (const row of rows) tasksByState[row.state] = row.n
+    const pending = store.db.prepare(`SELECT COUNT(*) AS n FROM decisions WHERE status = 'pending'`).get() as {
+      n: number
+    }
+    const workers = store.listWorkers()
+    return c.json({
+      tasksByState,
+      pendingDecisions: pending.n,
+      workers: { online: workers.filter((w) => w.status === 'online').length, total: workers.length },
+    })
+  })
+
+  // -- tasks -------------------------------------------------------------------
+
+  app.get('/api/tasks', (c) => {
+    const stateParam = c.req.query('state')
+    let states: TaskState[] | undefined
+    if (stateParam) {
+      const parts = stateParam.split(',').map((s) => s.trim()).filter((s) => s !== '')
+      const bad = parts.filter((s) => !(TASK_STATES as readonly string[]).includes(s))
+      if (bad.length > 0) return c.json({ error: `unknown state(s): ${bad.join(', ')}` }, 400)
+      states = parts as TaskState[]
+    }
+    return c.json(store.listTasks({ state: states, project: c.req.query('project') }))
+  })
+
+  app.post('/api/tasks', async (c) => {
+    const body = await readJsonObject(c)
+    if (!body) return c.json({ error: 'request body must be a JSON object' }, 400)
+    const parsed = TaskSpecInputSchema.safeParse(body)
+    if (!parsed.success) return c.json({ error: parsed.error.message }, 400)
+    const actor = typeof body.by === 'string' && body.by !== '' ? body.by : parsed.data.owner || 'api'
+    return c.json(store.createTask(parsed.data, actor), 201)
+  })
+
+  app.get('/api/tasks/:id', (c) => {
+    const id = c.req.param('id')
+    const task = store.getTask(id)
+    if (!task) return c.json({ error: 'not found' }, 404)
+    return c.json({
+      task,
+      claims: store.listClaims(id),
+      deliveries: store.listDeliveries(id),
+      verifications: store.listVerifications(id),
+      decisions: store.listDecisions({ taskId: id }),
+      events: store.listEvents({ taskId: id, limit: 500 }),
+      runs: store.listRuns({ taskId: id, limit: 20 }),
+    })
+  })
+
+  app.get('/api/tasks/:id/cost', (c) => {
+    const cost = store.taskCost(c.req.param('id'))
+    if (!cost) return c.json({ error: 'not found' }, 404)
+    return c.json(cost)
+  })
+
+  app.post('/api/tasks/:id/cancel', async (c) => {
+    const id = c.req.param('id')
+    if (!store.getTask(id)) return c.json({ error: 'not found' }, 404)
+    const body = await readJsonObject(c)
+    if (!body || typeof body.reason !== 'string' || typeof body.by !== 'string' || body.by === '') {
+      return c.json({ error: 'body must be { reason: string, by: string }' }, 400)
+    }
+    const task = store.cancelTask(id, body.by, body.reason)
+    if (!task) return c.json({ error: 'task is already in a terminal state' }, 409)
+    return c.json(task)
+  })
+
+  app.post('/api/tasks/:id/ack', async (c) => {
+    const id = c.req.param('id')
+    if (!store.getTask(id)) return c.json({ error: 'not found' }, 404)
+    const body = await readJsonObject(c)
+    if (!body || typeof body.by !== 'string' || body.by === '') {
+      return c.json({ error: 'body must be { by: string }' }, 400)
+    }
+    const task = store.acknowledgeTask(id, body.by)
+    if (!task) return c.json({ error: 'task is not awaiting acknowledgment' }, 409)
+    return c.json(task)
+  })
+
+  app.post('/api/tasks/:id/revise', async (c) => {
+    const id = c.req.param('id')
+    if (!store.getTask(id)) return c.json({ error: 'not found' }, 404)
+    const body = await readJsonObject(c)
+    if (
+      !body ||
+      typeof body.patch !== 'object' || body.patch === null || Array.isArray(body.patch) ||
+      typeof body.reason !== 'string' ||
+      typeof body.by !== 'string' || body.by === ''
+    ) {
+      return c.json({ error: 'body must be { patch: object, reason: string, by: string }' }, 400)
+    }
+    const patch = TaskPatchSchema.safeParse(body.patch)
+    if (!patch.success) return c.json({ error: patch.error.message }, 400)
+    const task = store.reviseTask(id, patch.data as Partial<TaskSpecInput>, body.reason, body.by)
+    if (!task) return c.json({ error: 'task is in a terminal state and cannot be revised' }, 409)
+    return c.json(task)
+  })
+
+  // -- decisions ----------------------------------------------------------------
+
+  app.get('/api/decisions', (c) => {
+    const status = c.req.query('status')
+    if (status !== undefined && status !== 'pending' && status !== 'approved' && status !== 'denied') {
+      return c.json({ error: `unknown status: ${status}` }, 400)
+    }
+    return c.json(store.listDecisions({ status }))
+  })
+
+  app.post('/api/decisions/:id/resolve', async (c) => {
+    const id = c.req.param('id')
+    if (!store.getDecision(id)) return c.json({ error: 'not found' }, 404)
+    const body = await readJsonObject(c)
+    if (
+      !body ||
+      (body.status !== 'approved' && body.status !== 'denied') ||
+      typeof body.by !== 'string' || body.by === '' ||
+      (body.note !== undefined && typeof body.note !== 'string')
+    ) {
+      return c.json({ error: "body must be { status: 'approved'|'denied', by: string, note?: string }" }, 400)
+    }
+    const decision = store.resolveDecision(id, body.status, body.by, body.note)
+    if (!decision) return c.json({ error: 'decision is no longer pending' }, 409)
+    return c.json(decision)
+  })
+
+  // -- workers, events, roles ------------------------------------------------------
+
+  app.get('/api/workers', (c) => c.json(store.listWorkers()))
+
+  app.get('/api/events', (c) => {
+    const afterSeqRaw = c.req.query('afterSeq')
+    const limitRaw = c.req.query('limit')
+    const afterSeq = afterSeqRaw !== undefined ? Number.parseInt(afterSeqRaw, 10) : undefined
+    const limit = limitRaw !== undefined ? Number.parseInt(limitRaw, 10) : undefined
+    if ((afterSeqRaw !== undefined && Number.isNaN(afterSeq)) || (limitRaw !== undefined && Number.isNaN(limit))) {
+      return c.json({ error: 'afterSeq and limit must be integers' }, 400)
+    }
+    return c.json(store.listEvents({ afterSeq, limit, taskId: c.req.query('taskId') }))
+  })
+
+  app.get('/api/roles', (c) =>
+    c.json(
+      catalog.listRoles().map((role) => ({
+        name: role.config.name,
+        version: role.version,
+        description: role.config.description,
+        model: role.config.model ?? null,
+        verifyRole: role.config.verifyRole,
+        pinned: store.getRolePin(role.config.name)?.version === role.version,
+      }))
+    )
+  )
+
+  // -- metrics ---------------------------------------------------------------
+
+  app.get('/api/metrics', (c) => {
+    const sinceRaw = c.req.query('since')
+    if (sinceRaw !== undefined && Number.isNaN(Date.parse(sinceRaw))) {
+      return c.json({ error: 'since must be a parseable date string' }, 400)
+    }
+    // The store compares `since` lexically against ISO-UTC created_at values,
+    // so any accepted form (offset timestamps, 'Nov 29 2026', '11/29/2026')
+    // must be normalized to that exact representation first.
+    const since = sinceRaw !== undefined ? new Date(sinceRaw).toISOString() : undefined
+    return c.json({
+      roles: store.roleStats({ since }),
+      recentRuns: store.listRuns({ limit: 50 }),
+    })
+  })
+
+  // -- SSE event stream ------------------------------------------------------------
+
+  app.get('/api/stream', (c) =>
+    streamSSE(c, async (stream) => {
+      const row = store.db.prepare(`SELECT COALESCE(MAX(seq), 0) AS maxSeq FROM events`).get() as { maxSeq: number }
+      let afterSeq = row.maxSeq
+      let lastPing = Date.now()
+      let aborted = false
+      stream.onAbort(() => {
+        aborted = true
+      })
+      await stream.write(': connected\n\n')
+      while (!aborted && !stream.aborted) {
+        try {
+          const events = store.listEvents({ afterSeq, limit: 500 })
+          for (const event of events) {
+            afterSeq = Math.max(afterSeq, event.seq)
+            await stream.writeSSE({ event: 'maop', data: JSON.stringify(event) })
+          }
+          if (Date.now() - lastPing >= 15_000) {
+            await stream.write(': ping\n\n')
+            lastPing = Date.now()
+          }
+        } catch {
+          break // client went away mid-write
+        }
+        await stream.sleep(1000)
+      }
+    })
+  )
+
+  // -- static dashboard (must stay last: catch-all) ----------------------------------
+
+  app.get('*', (c) => {
+    const res = serveStatic(c.req.path)
+    return res ?? c.json({ error: 'not found' }, 404)
+  })
+
+  return app
+}

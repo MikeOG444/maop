@@ -1,0 +1,29 @@
+name: tester
+description: Builds and extends automated test coverage; reproduces reported defects as failing tests
+owns: [test-suites, defect-reproduction]
+contributes: [test-infrastructure, coverage-reports]
+hands_off: [production-code-fixes, verification, deployment]
+model: sonnet
+max_turns: 80
+timeout_minutes: 45
+permission_mode: acceptEdits
+verify_role: verifier
+tools:
+  allowed: [Read, Edit, Write, Bash, Grep, Glob]
+skills:
+  - name: test-driven-development
+    source: https://github.com/obra/superpowers
+    path: skills/test-driven-development
+    trust: community
+    note: Discipline for writing tests that actually fail first
+  - name: webapp-testing
+    source: https://github.com/anthropics/skills
+    path: skills/webapp-testing
+    trust: official
+    note: Browser-level testing of web apps
+  - name: playwright-skill
+    source: https://github.com/LambdaTest/agent-skills
+    path: playwright-skill
+    trust: official
+    note: Playwright end-to-end test authoring
+mcp: []

@@ -1,0 +1,472 @@
+import { z } from 'zod'
+
+// ---------------------------------------------------------------------------
+// Task lifecycle
+// ---------------------------------------------------------------------------
+
+export const TASK_STATES = [
+  'intake', // missing outcome/owner/criteria — not yet dispatchable
+  'tasked', // complete spec, awaiting routing
+  'planning', // routed to the planner role for decomposition / role selection
+  'ready', // dispatchable: role valid, deps met
+  'executing', // a worker holds an active execute claim
+  'delivered', // artifact + checks recorded; awaiting verification
+  'verifying', // a worker holds an active verify claim
+  'verified', // criterion-level verification passed
+  'presented', // delivered to the recipient; awaiting ack if required
+  'done', // closed
+  'blocked', // needs something; blocker records what and who can unblock
+  'awaiting_approval', // paused on a human decision
+  'failed', // terminal, with recorded reason
+  'canceled', // terminal
+  'superseded', // terminal, replaced by another task
+] as const
+export type TaskState = (typeof TASK_STATES)[number]
+export const TaskStateSchema = z.enum(TASK_STATES)
+
+export const TERMINAL_STATES: readonly TaskState[] = ['done', 'failed', 'canceled', 'superseded']
+/** Dep is satisfied when the dep task reached one of these. */
+export const DEP_SATISFIED_STATES: readonly TaskState[] = ['verified', 'presented', 'done']
+
+export const STEPS = ['execute', 'verify', 'present'] as const
+export type Step = (typeof STEPS)[number]
+export const StepSchema = z.enum(STEPS)
+
+/** The role name that planning work is routed to. */
+export const PLANNER_ROLE = 'planner'
+
+// ---------------------------------------------------------------------------
+// Task spec
+// ---------------------------------------------------------------------------
+
+export const TaskScopeSchema = z
+  .object({
+    repo: z.string().optional(),
+    branch: z.string().optional(),
+    paths: z.array(z.string()).optional(),
+    constraints: z.array(z.string()).optional(),
+    workspace: z.string().optional(),
+    notes: z.string().optional(),
+  })
+  .passthrough()
+export type TaskScope = z.infer<typeof TaskScopeSchema>
+
+export const TaskSpecInputSchema = z.object({
+  project: z.string().default('default'),
+  parentId: z.string().optional(),
+  title: z.string().min(1),
+  /** Desired outcome — what done means, in prose. */
+  outcome: z.string().default(''),
+  /** Accountable owner, e.g. "human:mike" or "agent:planner-1". */
+  owner: z.string().default(''),
+  /** Role from the catalog. Omit to route through planning. */
+  role: z.string().optional(),
+  /** Role that verifies this task's deliveries. */
+  verifyRole: z.string().default('verifier'),
+  acceptanceCriteria: z.array(z.string()).default([]),
+  scope: TaskScopeSchema.default({}),
+  /** Task ids this task depends on. */
+  deps: z.array(z.string()).default([]),
+  /** Source references: URLs, file paths, prior task ids. */
+  context: z.array(z.string()).default([]),
+  priority: z.number().int().default(0),
+  maxAttempts: z.number().int().min(1).default(3),
+  /** When true the task stays `presented` until the recipient acknowledges. */
+  requiresAck: z.boolean().default(false),
+})
+export type TaskSpecInput = z.input<typeof TaskSpecInputSchema>
+export type TaskSpec = z.output<typeof TaskSpecInputSchema>
+
+export interface Task extends TaskSpec {
+  id: string
+  revision: number
+  state: TaskState
+  attempts: number
+  /** Verify claims created against the current delivery (reset on each new delivery). */
+  verifyAttempts: number
+  /** ISO time before which the task must not be dispatched (retry backoff). */
+  runAfter: string | null
+  blockedReason: string | null
+  supersededBy: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+// ---------------------------------------------------------------------------
+// Artifacts, checks, verification
+// ---------------------------------------------------------------------------
+
+export const ArtifactRefSchema = z.object({
+  kind: z.enum(['git', 'files', 'text', 'none']),
+  repo: z.string().optional(),
+  branch: z.string().optional(),
+  commit: z.string().optional(),
+  paths: z.array(z.string()).optional(),
+  /** What was produced, in prose. Always present so the record reads on its own. */
+  summary: z.string(),
+  /** Inline content for kind=text. */
+  content: z.string().optional(),
+})
+export type ArtifactRef = z.infer<typeof ArtifactRefSchema>
+
+export const CheckResultSchema = z.object({
+  name: z.string(),
+  status: z.enum(['pass', 'fail', 'skipped']),
+  detail: z.string().optional(),
+})
+export type CheckResult = z.infer<typeof CheckResultSchema>
+
+export const CriterionResultSchema = z.object({
+  criterion: z.string(),
+  status: z.enum(['pass', 'fail', 'unchecked']),
+  evidence: z.string().optional(),
+})
+export type CriterionResult = z.infer<typeof CriterionResultSchema>
+
+export const VerificationSchema = z.object({
+  verdict: z.enum(['pass', 'fail']),
+  criteria: z.array(CriterionResultSchema).default([]),
+  evidence: z.string().optional(),
+})
+export type Verification = z.infer<typeof VerificationSchema>
+
+// ---------------------------------------------------------------------------
+// Worker outcome (the harness contract's structured status)
+// ---------------------------------------------------------------------------
+
+export const BlockerSchema = z.object({
+  reason: z.string(),
+  /** What is needed to unblock. */
+  needs: z.string().optional(),
+  /** Who can unblock it, e.g. "human:mike" or a role name. */
+  ownerHint: z.string().optional(),
+  revisitAt: z.string().optional(),
+})
+export type Blocker = z.infer<typeof BlockerSchema>
+
+export const ApprovalRequestSchema = z.object({
+  title: z.string(),
+  description: z.string(),
+  kind: z.enum(['external_action', 'decision']).default('decision'),
+  /** The specific action/version being approved. Hashing this detects material change. */
+  payload: z.unknown().optional(),
+})
+export type ApprovalRequest = z.infer<typeof ApprovalRequestSchema>
+
+/** Planner output: decomposition applied by the store when a planning task delivers. */
+export const PlanOutputSchema = z.object({
+  /** Child tasks to create; the parent becomes dependent on all of them. */
+  children: z.array(TaskSpecInputSchema).default([]),
+  /** Role to assign to the parent task itself (resolves a missing/invalid role). */
+  role: z.string().optional(),
+  notes: z.string().optional(),
+})
+export type PlanOutput = z.infer<typeof PlanOutputSchema>
+
+export const UsageSchema = z.object({
+  inputTokens: z.number().optional(),
+  outputTokens: z.number().optional(),
+  costUsd: z.number().optional(),
+  numTurns: z.number().optional(),
+  /** Runner session id (Agent SDK session, herder session, …) for resume/audit. */
+  sessionId: z.string().optional(),
+  /** Model that actually ran (may differ from the role's configured alias). */
+  model: z.string().optional(),
+  /** Runner kind that executed the agent, e.g. "sdk" or "mock". */
+  runner: z.string().optional(),
+})
+export type Usage = z.infer<typeof UsageSchema>
+
+export const OUTCOME_STATUSES = [
+  'delivered',
+  'blocked',
+  'awaiting_approval',
+  'scope_mismatch',
+  'failed',
+] as const
+export type OutcomeStatus = (typeof OUTCOME_STATUSES)[number]
+
+export const WorkerOutcomeSchema = z.object({
+  status: z.enum(OUTCOME_STATUSES),
+  artifact: ArtifactRefSchema.optional(),
+  checks: z.array(CheckResultSchema).default([]),
+  unresolved: z.array(z.string()).default([]),
+  evidence: z.string().optional(),
+  /** Required for verify-step outcomes with status=delivered. */
+  verification: VerificationSchema.optional(),
+  blocker: BlockerSchema.optional(),
+  approval: ApprovalRequestSchema.optional(),
+  plan: PlanOutputSchema.optional(),
+  checkpoint: z.unknown().optional(),
+  notes: z.string().optional(),
+  usage: UsageSchema.optional(),
+})
+export type WorkerOutcome = z.input<typeof WorkerOutcomeSchema>
+export type ParsedWorkerOutcome = z.output<typeof WorkerOutcomeSchema>
+
+// ---------------------------------------------------------------------------
+// Roles (catalog)
+// ---------------------------------------------------------------------------
+
+export const SkillRefSchema = z.object({
+  name: z.string(),
+  /** Git repo URL the skill lives in. */
+  source: z.string(),
+  /** Path of the skill directory inside the repo. */
+  path: z.string().optional(),
+  /** Pinned commit SHA. Unpinned skills are flagged by `maop catalog audit`. */
+  pin: z.string().optional(),
+  trust: z.enum(['official', 'community', 'local']).default('community'),
+  note: z.string().optional(),
+})
+export type SkillRef = z.infer<typeof SkillRefSchema>
+
+export const McpRefSchema = z.object({
+  name: z.string(),
+  command: z.string().optional(),
+  args: z.array(z.string()).default([]),
+  url: z.string().optional(),
+  note: z.string().optional(),
+})
+export type McpRef = z.infer<typeof McpRefSchema>
+
+export const RoleConfigSchema = z.object({
+  name: z.string().min(1),
+  description: z.string().default(''),
+  /** What this role owns / contributes to / hands off (principle 5). */
+  owns: z.array(z.string()).default([]),
+  contributes: z.array(z.string()).default([]),
+  handsOff: z.array(z.string()).default([]),
+  /** Model alias or full model name passed to the runner. */
+  model: z.string().optional(),
+  maxTurns: z.number().int().default(60),
+  timeoutMinutes: z.number().default(30),
+  maxBudgetUsd: z.number().optional(),
+  permissionMode: z.string().default('acceptEdits'),
+  /** Role that verifies tasks executed by this role. */
+  verifyRole: z.string().default('verifier'),
+  tools: z
+    .object({
+      allowed: z.array(z.string()).default([]),
+      disallowed: z.array(z.string()).default([]),
+    })
+    .default({}),
+  skills: z.array(SkillRefSchema).default([]),
+  mcp: z.array(McpRefSchema).default([]),
+  /** Markdown instructions (loaded from instructions.md next to role.yaml). */
+  instructions: z.string().default(''),
+})
+export type RoleConfigInput = z.input<typeof RoleConfigSchema>
+export type RoleConfig = z.output<typeof RoleConfigSchema>
+
+/** A role at an exact content-hash version, as recorded in assignments. */
+export interface PinnedRole {
+  config: RoleConfig
+  /** sha256 of the role directory contents. */
+  version: string
+  dir: string
+}
+
+// ---------------------------------------------------------------------------
+// Claims & assignments (harness contract input)
+// ---------------------------------------------------------------------------
+
+export interface Claim {
+  id: string
+  taskId: string
+  revision: number
+  step: Step
+  attempt: number
+  agentId: string
+  role: string
+  roleVersion: string | null
+  token: string
+  status: 'active' | 'completed' | 'released' | 'expired'
+  sessionId: string | null
+  claimedAt: string
+  expiresAt: string
+  heartbeatAt: string
+}
+
+export interface Assignment {
+  claim: Claim
+  task: Task
+  checkpoint: unknown | null
+  /** Approved decisions attached to this task (e.g. the approval that resumed it). */
+  approvals: Decision[]
+}
+
+// ---------------------------------------------------------------------------
+// Decisions (human approvals / escalations)
+// ---------------------------------------------------------------------------
+
+export interface Decision {
+  id: string
+  taskId: string | null
+  kind: 'external_action' | 'decision'
+  title: string
+  description: string
+  payload: unknown
+  payloadHash: string
+  requestedBy: string
+  status: 'pending' | 'approved' | 'denied'
+  decidedBy: string | null
+  decidedAt: string | null
+  note: string | null
+  createdAt: string
+}
+
+// ---------------------------------------------------------------------------
+// Other records
+// ---------------------------------------------------------------------------
+
+export interface Delivery {
+  id: string
+  taskId: string
+  revision: number
+  attempt: number
+  artifact: ArtifactRef
+  checks: CheckResult[]
+  unresolved: string[]
+  evidence: string | null
+  createdBy: string
+  createdAt: string
+}
+
+export interface VerificationRecord {
+  id: string
+  taskId: string
+  deliveryId: string | null
+  verdict: 'pass' | 'fail'
+  criteria: CriterionResult[]
+  evidence: string | null
+  createdBy: string
+  createdAt: string
+}
+
+export interface EventRecord {
+  seq: number
+  id: string
+  taskId: string | null
+  type: string
+  actor: string
+  data: Record<string, unknown>
+  createdAt: string
+}
+
+export interface WorkerInfo {
+  id: string
+  name: string
+  roles: string[]
+  runner: string
+  status: 'online' | 'offline'
+  startedAt: string
+  heartbeatAt: string
+  meta: Record<string, unknown>
+}
+
+export interface ExternalAction {
+  id: string
+  taskId: string | null
+  idempotencyKey: string
+  kind: string
+  payload: unknown
+  status: 'pending' | 'in_flight' | 'succeeded' | 'failed' | 'unknown'
+  result: unknown | null
+  decisionId: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+// ---------------------------------------------------------------------------
+// Telemetry (runs table) & purge
+// ---------------------------------------------------------------------------
+
+/** One finished agent run (completed, stale, released, or expired claim). */
+export interface RunRecord {
+  id: string
+  taskId: string
+  claimId: string
+  step: Step
+  role: string
+  roleVersion: string | null
+  agentId: string
+  runner: string | null
+  model: string | null
+  inputTokens: number | null
+  outputTokens: number | null
+  costUsd: number | null
+  turns: number | null
+  durationMs: number | null
+  outcomeStatus: string
+  transition: string | null
+  sessionId: string | null
+  createdAt: string
+}
+
+export interface RoleStats {
+  role: string
+  roleVersion: string | null
+  runs: number
+  executeRuns: number
+  verifyRuns: number
+  delivered: number
+  failed: number
+  blocked: number
+  scopeMismatch: number
+  awaitingApproval: number
+  planned: number
+  verifyPass: number
+  verifyFail: number
+  staleOrReleased: number
+  totalCostUsd: number
+  totalInputTokens: number
+  totalOutputTokens: number
+  avgDurationMs: number | null
+  costPerDelivered: number | null
+}
+
+export interface TaskCost {
+  taskId: string
+  runs: number
+  costUsd: number
+  inputTokens: number
+  outputTokens: number
+  subtree: { tasks: number; runs: number; costUsd: number; inputTokens: number; outputTokens: number }
+}
+
+export interface PurgeResult {
+  dryRun: boolean
+  cutoff: string
+  states: TaskState[]
+  taskIds: string[]
+  counts: Record<string, number>
+  skipped: { id: string; reason: string }[]
+}
+
+// ---------------------------------------------------------------------------
+// Event types (append-only log vocabulary)
+// ---------------------------------------------------------------------------
+
+export const EVENT = {
+  TASK_CREATED: 'task.created',
+  TASK_STATE: 'task.state',
+  TASK_REVISED: 'task.revised',
+  CLAIM_CREATED: 'claim.created',
+  CLAIM_RELEASED: 'claim.released',
+  CLAIM_EXPIRED: 'claim.expired',
+  CHECKPOINT_SAVED: 'checkpoint.saved',
+  DELIVERY_RECORDED: 'delivery.recorded',
+  VERIFICATION_RECORDED: 'verification.recorded',
+  PRESENTATION_RECORDED: 'presentation.recorded',
+  DECISION_REQUESTED: 'decision.requested',
+  DECISION_RESOLVED: 'decision.resolved',
+  WORKER_ONLINE: 'worker.online',
+  WORKER_OFFLINE: 'worker.offline',
+  ACTION_ENQUEUED: 'action.enqueued',
+  ACTION_RESOLVED: 'action.resolved',
+  RUN_RECORDED: 'run.recorded',
+  PURGE: 'purge',
+  NOTE: 'note',
+} as const
+export type EventType = (typeof EVENT)[keyof typeof EVENT]

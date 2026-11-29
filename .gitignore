@@ -1,0 +1,14 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.maop/
+maop.config.json
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+.env
+.DS_Store
+.claude/settings.local.json
+coverage/
+workspaces/

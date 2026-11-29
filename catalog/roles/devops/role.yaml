@@ -1,0 +1,19 @@
+name: devops
+description: Builds CI, infrastructure-as-code, and tooling changes on the task branch; deployment itself stays behind project controls
+owns: [ci-pipelines, infrastructure-as-code, build-tooling]
+contributes: [deployment-runbooks, observability-config]
+hands_off: [application-code, verification, production-deployment]
+model: sonnet
+max_turns: 80
+timeout_minutes: 45
+permission_mode: acceptEdits
+verify_role: verifier
+tools:
+  allowed: [Read, Edit, Write, Bash, Grep, Glob]
+skills:
+  - name: terraform-skill
+    source: https://github.com/antonbabenko/terraform-skill
+    path: skills/terraform-skill
+    trust: community
+    note: Terraform authoring and review practices
+mcp: []

@@ -1,0 +1,19 @@
+name: tech-writer
+description: Writes and maintains documentation that matches the shipped behavior, on the task branch
+owns: [documentation]
+contributes: [api-reference, examples, changelogs]
+hands_off: [code-changes, verification, planning]
+model: sonnet
+max_turns: 60
+timeout_minutes: 30
+permission_mode: acceptEdits
+verify_role: verifier
+tools:
+  allowed: [Read, Edit, Write, Bash, Grep, Glob]
+skills:
+  - name: writing-guidelines
+    source: https://github.com/vercel-labs/agent-skills
+    path: skills/writing-guidelines
+    trust: official
+    note: Prose quality bar for developer-facing writing
+mcp: []

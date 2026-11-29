@@ -1,0 +1,232 @@
+import type { Assignment, Delivery, PinnedRole, VerificationRecord } from '@maop/core'
+
+/**
+ * Extra shared-record material the Worker queries and passes in, keeping this
+ * module pure (no store access): dependency summaries, prior attempts, and the
+ * delivery under verification.
+ */
+export interface PromptExtras {
+  /** One line per dependency task: id, title, state, latest delivery summary. */
+  depSummaries?: string[]
+  /** Prior deliveries for this task (rework context when attempt > 1). */
+  priorDeliveries?: Delivery[]
+  /** Prior verification results (rework must see why it failed). */
+  priorVerifications?: VerificationRecord[]
+  /** For verify steps: the delivery being verified. */
+  deliveryToVerify?: Delivery
+}
+
+const FENCE = '```'
+
+function section(title: string, body: string[]): string[] {
+  if (body.length === 0) return []
+  return [`## ${title}`, ...body, '']
+}
+
+function renderDelivery(d: Delivery): string[] {
+  const lines = [
+    `- Attempt ${d.attempt} (revision ${d.revision}) by ${d.createdBy} at ${d.createdAt}:`,
+    `  - Artifact (${d.artifact.kind}): ${d.artifact.summary}`,
+  ]
+  if (d.artifact.repo) lines.push(`  - Repo: ${d.artifact.repo}`)
+  if (d.artifact.branch) lines.push(`  - Branch: ${d.artifact.branch}`)
+  if (d.artifact.commit) lines.push(`  - Commit: ${d.artifact.commit}`)
+  if (d.artifact.paths?.length) lines.push(`  - Paths: ${d.artifact.paths.join(', ')}`)
+  if (d.artifact.content) lines.push(`  - Content:`, indent(d.artifact.content, '    '))
+  for (const c of d.checks) lines.push(`  - Check "${c.name}": ${c.status}${c.detail ? ` — ${c.detail}` : ''}`)
+  if (d.unresolved.length) lines.push(`  - Unresolved: ${d.unresolved.join('; ')}`)
+  if (d.evidence) lines.push(`  - Evidence: ${d.evidence}`)
+  return lines
+}
+
+function renderVerification(v: VerificationRecord): string[] {
+  const lines = [`- Verdict ${v.verdict.toUpperCase()} by ${v.createdBy} at ${v.createdAt}:`]
+  for (const c of v.criteria) {
+    lines.push(`  - [${c.status}] ${c.criterion}${c.evidence ? ` — ${c.evidence}` : ''}`)
+  }
+  if (v.evidence) lines.push(`  - Evidence: ${v.evidence}`)
+  return lines
+}
+
+function indent(text: string, pad: string): string {
+  return text
+    .split('\n')
+    .map((l) => pad + l)
+    .join('\n')
+}
+
+const OUTCOME_FIELDS = [
+  '- status (REQUIRED): "delivered" | "blocked" | "awaiting_approval" | "scope_mismatch" | "failed"',
+  '- artifact: what you produced — { kind: "git"|"files"|"text"|"none", summary: <required, prose>, repo?, branch?, commit?, paths?: [string], content? }',
+  '- checks: checks you ran — [{ name, status: "pass"|"fail"|"skipped", detail? }]',
+  '- unresolved: open items the verifier or next worker must know — [string]',
+  '- evidence: prose or pointers backing your checks',
+  '- verification: verify step only — { verdict: "pass"|"fail", criteria: [{ criterion, status: "pass"|"fail"|"unchecked", evidence? }] }',
+  '- blocker: required with status "blocked" — { reason, needs?, ownerHint?, revisitAt? }',
+  '- approval: required with status "awaiting_approval" — { title, description, kind: "external_action"|"decision", payload? }',
+  '- plan: planner role only — { children: [task specs], role?, notes? }',
+  '- checkpoint: any JSON a replacement worker could resume from',
+  '- notes: free-form notes',
+  '- usage: { inputTokens?, outputTokens?, costUsd?, numTurns?, sessionId?, model?, runner? } — model and runner are normally filled in by the runner; you may omit them',
+]
+
+const EXAMPLE_DELIVERED = `${FENCE}json
+{
+  "status": "delivered",
+  "artifact": {
+    "kind": "git",
+    "summary": "Implemented the rate limiter with unit tests",
+    "branch": "task/t_abc123",
+    "commit": "8f2c91d",
+    "paths": ["src/limit.ts", "test/limit.test.ts"]
+  },
+  "checks": [{ "name": "npm test", "status": "pass", "detail": "42 passing" }],
+  "unresolved": []
+}
+${FENCE}`
+
+const EXAMPLE_AWAITING = `${FENCE}json
+{
+  "status": "awaiting_approval",
+  "approval": {
+    "title": "Send the release announcement email",
+    "description": "Draft is ready at drafts/release.md. Sending external mail is reserved for a human decision.",
+    "kind": "external_action"
+  },
+  "checkpoint": { "draft": "drafts/release.md" }
+}
+${FENCE}`
+
+/**
+ * Compose the complete written handoff for one assignment (guiding principle 1):
+ * everything the agent needs is in this prompt — it has no access to the store.
+ */
+export function buildPrompt(assignment: Assignment, role: PinnedRole, extras: PromptExtras = {}): string {
+  const { task, claim, checkpoint, approvals } = assignment
+  const step = claim.step
+  const lines: string[] = []
+
+  lines.push(`# Task handoff: ${task.title}`, '')
+  lines.push(
+    `You are acting as role "${role.config.name}" (version ${role.version.slice(0, 12)}) on step **${step}** of task ${task.id}.`,
+    ''
+  )
+
+  lines.push(...section('Task', [
+    `- Task id: ${task.id} (project: ${task.project})`,
+    `- Revision: ${task.revision} · Attempt: ${claim.attempt} of ${task.maxAttempts}`,
+    `- Desired outcome (what done means): ${task.outcome || task.title}`,
+    `- Accountable owner: ${task.owner || 'unassigned'}`,
+  ]))
+
+  const criteria = task.acceptanceCriteria.length
+    ? task.acceptanceCriteria.map((c, i) => `${i + 1}. ${c}`)
+    : ['None recorded — deliver against the outcome statement above and say what you checked.']
+  lines.push(...section('Acceptance criteria', criteria))
+
+  const scopeLines: string[] = []
+  if (task.scope.repo) scopeLines.push(`- Repository: ${task.scope.repo}`)
+  if (task.scope.branch) scopeLines.push(`- Branch: ${task.scope.branch}`)
+  else if (task.scope.repo) scopeLines.push(`- Branch: task/${task.id}`)
+  if (task.scope.paths?.length) scopeLines.push(`- Paths you may touch: ${task.scope.paths.join(', ')}`)
+  for (const c of task.scope.constraints ?? []) scopeLines.push(`- Constraint: ${c}`)
+  if (task.scope.notes) scopeLines.push(`- Notes: ${task.scope.notes}`)
+  scopeLines.push('- Work only inside this scope. Work that falls outside it is a scope mismatch, not an invitation.')
+  lines.push(...section('Scope', scopeLines))
+
+  if (task.context.length) {
+    lines.push(...section('Context references', task.context.map((c) => `- ${c}`)))
+  }
+
+  if (extras.depSummaries?.length) {
+    lines.push(...section('Dependency results', extras.depSummaries.map((s) => (s.startsWith('-') ? s : `- ${s}`))))
+  }
+
+  if (claim.attempt > 1 && (extras.priorDeliveries?.length || extras.priorVerifications?.length)) {
+    const prior: string[] = [
+      'This is rework. Earlier attempts and why they did not pass:',
+      '',
+    ]
+    for (const d of extras.priorDeliveries ?? []) prior.push(...renderDelivery(d))
+    if (extras.priorVerifications?.length) {
+      prior.push('', 'Verification feedback (address every failed criterion):')
+      for (const v of extras.priorVerifications) prior.push(...renderVerification(v))
+    }
+    lines.push(...section('Prior attempts', prior))
+  }
+
+  if (checkpoint != null) {
+    lines.push(...section('Saved checkpoint', [
+      'A previous worker saved this resumable progress. Reuse completed results instead of redoing them:',
+      FENCE + 'json',
+      JSON.stringify(checkpoint, null, 2),
+      FENCE,
+    ]))
+  }
+
+  if (approvals.length) {
+    lines.push(...section('Approved decisions', approvals.map((a) =>
+      `- [${a.kind}] "${a.title}" — approved by ${a.decidedBy ?? 'unknown'}${a.note ? ` (note: ${a.note})` : ''}`
+    )))
+  }
+
+  if (step === 'verify') {
+    const verifyLines = [
+      'You are VERIFYING a delivery, not fixing it. Do not modify the deliverable.',
+      'Read the delivered version from its source, confirm it belongs to this task revision, and check it against EACH acceptance criterion listed above.',
+      'Record a criterion-level result for every criterion (pass / fail / unchecked, with evidence).',
+      'Finish with status "delivered" and a `verification` object carrying your verdict and per-criterion results.',
+    ]
+    if (extras.deliveryToVerify) {
+      verifyLines.push('', 'The delivery under verification:')
+      verifyLines.push(...renderDelivery(extras.deliveryToVerify))
+    }
+    lines.push(...section('Your step: verify', verifyLines))
+  } else {
+    lines.push(...section('Your step: execute', [
+      'Do the work described above, within scope, until the acceptance criteria are met or you hit a boundary.',
+      'Save resumable progress in the `checkpoint` field of your outcome so a replacement worker can pick up where you stopped.',
+      'If you need something you do not have (a capability, a source, a permission), stop and report status "blocked" with a blocker.',
+      'If an action is reserved for a human (external messages, spending), prepare it, do NOT perform it, and report status "awaiting_approval" with an approval request.',
+      'If the required work falls outside your role boundary, save progress and report status "scope_mismatch".',
+    ]))
+  }
+
+  lines.push(...section('Outcome protocol (REQUIRED)', [
+    'When you finish, report exactly one JSON object describing your outcome. Deliver it BOTH ways:',
+    '1. Write it to the file `.maop/outcome.json` in the workspace root (this copy wins).',
+    '2. Echo it as the final fenced ```json code block of your last message.',
+    '',
+    'Fields:',
+    ...OUTCOME_FIELDS,
+    '',
+    'Example — delivered with a git artifact:',
+    EXAMPLE_DELIVERED,
+    '',
+    'Example — paused for human approval:',
+    EXAMPLE_AWAITING,
+  ]))
+
+  return lines.join('\n')
+}
+
+/**
+ * The role's instructions plus a short boundary reminder, appended to the
+ * runner's system prompt (principle 5: specialization comes from the assignment).
+ */
+export function buildSystemPromptAppend(role: PinnedRole): string {
+  const c = role.config
+  const parts: string[] = []
+  if (c.instructions.trim()) parts.push(c.instructions.trim())
+  const owns = c.owns.length ? c.owns.join(', ') : 'nothing declared'
+  const handsOff = c.handsOff.length ? c.handsOff.join(', ') : 'nothing declared'
+  parts.push(
+    [
+      `Role boundary — you are "${c.name}". You own: ${owns}. You hand off: ${handsOff}.`,
+      'If the work required falls outside this boundary or the task scope, do not do it:',
+      'save your progress and finish with status "scope_mismatch", explaining the mismatch in notes.',
+      'Never widen the task scope yourself.',
+    ].join(' ')
+  )
+  return parts.join('\n\n')
+}

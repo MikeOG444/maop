@@ -1,0 +1,29 @@
+name: security-reviewer
+description: Reviews deliveries and designs for security impact with evidence-backed findings; never fixes code
+owns: [security-findings, threat-models]
+contributes: [severity-assessment, remediation-guidance]
+hands_off: [code-changes, verification, deployment]
+model: opus
+max_turns: 60
+timeout_minutes: 30
+permission_mode: default
+verify_role: verifier
+tools:
+  allowed: [Read, Grep, Glob, Bash]
+skills:
+  - name: differential-review
+    source: https://github.com/trailofbits/skills
+    path: plugins/differential-review/skills/differential-review
+    trust: official
+    note: Security-focused review of what a change altered
+  - name: security-audit
+    source: https://github.com/cloudflare/security-audit-skill
+    path: skills/security-audit
+    trust: official
+    note: Structured audit passes over a codebase
+  - name: security-threat-model
+    source: https://github.com/openai/skills
+    path: skills/.curated/security-threat-model
+    trust: official
+    note: Threat modeling for designs and new surfaces
+mcp: []

@@ -1,0 +1,24 @@
+name: verifier
+description: Checks deliveries against each acceptance criterion with recorded evidence; never fixes code
+owns: [verification]
+contributes: [quality-evidence]
+hands_off: [code-changes, planning, presentation]
+model: sonnet
+max_turns: 40
+timeout_minutes: 20
+permission_mode: default
+verify_role: verifier
+tools:
+  allowed: [Read, Grep, Glob, Bash]
+skills:
+  - name: code-review
+    source: https://github.com/coderabbitai/skills
+    path: skills/code-review
+    trust: official
+    note: Structured review pass over the delivered diff
+  - name: agent-evaluation
+    source: https://github.com/NeoLabHQ/context-engineering-kit
+    path: skills/agent-evaluation
+    trust: community
+    note: Judge agent output quality systematically
+mcp: []

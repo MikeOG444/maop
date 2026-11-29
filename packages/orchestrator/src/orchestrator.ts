@@ -1,0 +1,190 @@
+/**
+ * The orchestrator: one deterministic watcher pass over the shared record
+ * (guiding principle 2), plus the HTTP API + dashboard server.
+ *
+ * tick() maps to docs/guiding-principles.md §"Route the assignment":
+ *   a. reapExpiredClaims        — "Retries preserve progress" (principle 8):
+ *                                 expire stale leases, requeue with checkpoints kept.
+ *   b. intake notes             — "Requests missing any of these stay in intake
+ *                                 until clarified": record once what is missing.
+ *   c. tasked routing           — row 1 "Clear scope, a valid role" → ready;
+ *                                 row 2 "A missing role …" → planning;
+ *                                 row 3 "no eligible runtime currently available"
+ *                                 → still ready, capability blocker recorded.
+ *   d. planning + unmet deps    — the planner can plan while deps run; no action.
+ *   e. verified → presentation  — principle 7: presentation is its own recorded
+ *                                 event; auto-closes unless the task requires ack.
+ *   f. worker liveness          — workers whose heartbeat went stale are marked
+ *                                 offline so routing sees real availability.
+ *   g. blocked revisits         — deliberately out of v0.1.
+ */
+import { serve } from '@hono/node-server'
+import type { Catalog } from '@maop/catalog'
+import type { MaopConfig, Store, Task } from '@maop/core'
+import { createApp } from './api.ts'
+
+const WORKER_OFFLINE_MS = 30_000
+const ACTOR = 'orchestrator'
+
+export interface OrchestratorOptions {
+  config: MaopConfig
+  store: Store
+  catalog: Catalog
+}
+
+export class Orchestrator {
+  private readonly config: MaopConfig
+  private readonly store: Store
+  private readonly catalog: Catalog
+
+  // Advisory de-duplication only: correctness never depends on these sets.
+  // After a restart the worst case is one repeated 'note' event.
+  private readonly notedIntake = new Set<string>()
+  private readonly notedCapability = new Set<string>()
+  private readonly notedPinMismatch = new Set<string>()
+
+  constructor(opts: OrchestratorOptions) {
+    this.config = opts.config
+    this.store = opts.store
+    this.catalog = opts.catalog
+  }
+
+  /** One deterministic, idempotent pass over the shared record. */
+  tick(): void {
+    const store = this.store
+
+    // a. expire stale claims; tasks requeue with their checkpoints preserved
+    store.reapExpiredClaims(ACTOR)
+
+    // b. intake: tasks only leave via revise; record once what is missing
+    for (const task of store.listTasks({ state: 'intake' })) {
+      if (this.notedIntake.has(task.id)) continue
+      this.notedIntake.add(task.id)
+      const missing: string[] = []
+      if (task.title.trim() === '') missing.push('title')
+      if (task.outcome.trim() === '') missing.push('outcome')
+      if (task.owner.trim() === '') missing.push('owner')
+      store.appendNote(
+        task.id,
+        ACTOR,
+        `In intake: missing ${missing.join(', ') || 'required fields'}. Revise the task to make it dispatchable.`
+      )
+    }
+
+    // c. route 'tasked' work per the routing table
+    for (const task of store.listTasks({ state: 'tasked' })) {
+      const role = task.role ? this.catalog.getRole(task.role) : undefined
+      // Deps gate only the tasked→ready path: a task without a valid role goes
+      // to planning immediately — the planner can plan while deps run.
+      if (task.role && role && !store.depsSatisfied(task)) continue
+      if (task.role && role) {
+        // Principle 5: a pinned role gates dispatch on the approved version.
+        // A pin that exists but no longer matches the catalog's current
+        // content-hash version means the role was edited after approval —
+        // hold the task in 'tasked' until someone re-approves with
+        // `maop roles pin <name>`. No pin = unpinned = unrestricted.
+        const pin = store.getRolePin(task.role)
+        if (pin && pin.version !== role.version) {
+          this.notePinMismatch(task, task.role, role.version, pin.version)
+          continue
+        }
+        if (store.transition(task.id, ['tasked'], 'ready', ACTOR, { data: { role: task.role, roleVersion: role.version } })) {
+          this.noteCapabilityBlocker(task, task.role)
+        }
+      } else {
+        const reason = task.role ? `unknown role: ${task.role}` : 'missing role'
+        store.transition(task.id, ['tasked'], 'planning', ACTOR, { data: { reason } })
+      }
+    }
+
+    // d. 'planning' with unmet deps: the planner can plan while deps run — no action
+
+    // e. verified → presented (auto-closes to done unless requiresAck)
+    for (const task of store.listTasks({ state: 'verified' })) {
+      store.recordPresentation(task.id, ACTOR)
+    }
+
+    // f. mark workers with stale heartbeats offline
+    const cutoff = Date.now() - WORKER_OFFLINE_MS
+    for (const worker of store.listWorkers()) {
+      if (worker.status === 'online' && Date.parse(worker.heartbeatAt) < cutoff) {
+        store.markWorkerOffline(worker.id, ACTOR)
+      }
+    }
+
+    // g. blocked tasks with a recorded revisitAt: deliberately out of v0.1
+  }
+
+  /** Pin gate: the role was edited after its version was approved — record why dispatch is held. */
+  private notePinMismatch(task: Task, roleName: string, current: string, pinned: string): void {
+    const key = `${task.id}:${roleName}`
+    if (this.notedPinMismatch.has(key)) return
+    this.notedPinMismatch.add(key)
+    this.store.appendNote(
+      task.id,
+      ACTOR,
+      `role ${roleName} version ${current} is not the approved pinned version ${pinned}. ` +
+        `The task stays in 'tasked' until the current version is re-approved with 'maop roles pin ${roleName}'.`
+    )
+  }
+
+  /** Routing table row 3: valid assignment, no eligible runtime — record the blocker, keep it queued. */
+  private noteCapabilityBlocker(task: Task, roleName: string): void {
+    const key = `${task.id}:${roleName}`
+    if (this.notedCapability.has(key)) return
+    const online = this.store
+      .listWorkers()
+      .some((w) => w.status === 'online' && w.roles.includes(roleName))
+    if (online) return
+    this.notedCapability.add(key)
+    this.store.appendNote(
+      task.id,
+      ACTOR,
+      `Capability blocker: no online worker for role ${roleName}. The task stays queued in ready.`
+    )
+  }
+
+  /**
+   * Start the watcher interval and the HTTP server (API, SSE, dashboard).
+   * `ready` resolves once the server is actually listening; a bind failure
+   * (e.g. the port is busy) prints a one-line message and exits instead.
+   */
+  start(): { stop(): void; ready: Promise<void> } {
+    const runTick = (): void => {
+      try {
+        this.tick()
+      } catch (err) {
+        console.error('[maop] tick failed:', err instanceof Error ? err.message : err)
+      }
+    }
+    runTick()
+    const timer = setInterval(runTick, this.config.pollMs)
+    const app = createApp({ config: this.config, store: this.store, catalog: this.catalog })
+    const server = serve({ fetch: app.fetch, port: this.config.port, hostname: '127.0.0.1' })
+    // listen() fails asynchronously, so without a handler a busy port becomes
+    // an unhandled 'error' event and a raw stack trace — against the CLI
+    // contract ("expected failures ... never a stack trace").
+    const ready = new Promise<void>((resolve) => {
+      server.on('listening', resolve)
+    })
+    server.on('error', (err: NodeJS.ErrnoException) => {
+      clearInterval(timer)
+      if (err.code === 'EADDRINUSE') {
+        console.error(
+          `maop: port ${this.config.port} is already in use (is another orchestrator running?). ` +
+            `Stop it, or change "port" in maop.config.json.`
+        )
+      } else {
+        console.error(`maop: orchestrator server failed: ${err.message}`)
+      }
+      process.exit(1)
+    })
+    return {
+      stop: () => {
+        clearInterval(timer)
+        server.close()
+      },
+      ready,
+    }
+  }
+}

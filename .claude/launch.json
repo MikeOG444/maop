@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "maop-orchestrator",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["run", "orchestrator"],
+      "port": 4100
+    }
+  ]
+}

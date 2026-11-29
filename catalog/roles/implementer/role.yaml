@@ -1,0 +1,34 @@
+name: implementer
+description: Implements scoped code changes on the task branch, runs tests, and delivers a commit SHA
+owns: [code-changes]
+contributes: [tests, documentation-updates]
+hands_off: [verification, deployment, planning]
+model: sonnet
+max_turns: 80
+timeout_minutes: 45
+permission_mode: acceptEdits
+verify_role: verifier
+tools:
+  allowed: [Read, Edit, Write, Bash, Grep, Glob]
+skills:
+  - name: test-driven-development
+    source: https://github.com/obra/superpowers
+    path: skills/test-driven-development
+    trust: community
+    note: Red-green-refactor for every feature and bugfix
+  - name: systematic-debugging
+    source: https://github.com/obra/superpowers
+    path: skills/systematic-debugging
+    trust: community
+    note: Root-cause before fixing
+  - name: verification-before-completion
+    source: https://github.com/obra/superpowers
+    path: skills/verification-before-completion
+    trust: community
+    note: Run the checks before claiming delivered
+  - name: receiving-code-review
+    source: https://github.com/obra/superpowers
+    path: skills/receiving-code-review
+    trust: community
+    note: Handle verifier rework feedback with rigor, not compliance
+mcp: []

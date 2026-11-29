@@ -1,0 +1,1542 @@
+import Database from 'better-sqlite3'
+import { createHash, randomBytes } from 'node:crypto'
+import { mkdirSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { newId, nowIso } from './ids.ts'
+import { SCHEMA_SQL, SCHEMA_VERSION } from './schema.ts'
+import {
+  type Assignment,
+  type Claim,
+  type Decision,
+  type Delivery,
+  DEP_SATISFIED_STATES,
+  EVENT,
+  type EventRecord,
+  type ExternalAction,
+  type ParsedWorkerOutcome,
+  PLANNER_ROLE,
+  type PurgeResult,
+  type RoleStats,
+  type RunRecord,
+  type Step,
+  type Task,
+  type TaskCost,
+  type TaskSpecInput,
+  TaskSpecInputSchema,
+  type TaskState,
+  TERMINAL_STATES,
+  type VerificationRecord,
+  type WorkerInfo,
+  type WorkerOutcome,
+  WorkerOutcomeSchema,
+} from './types.ts'
+
+// -- helpers ----------------------------------------------------------------
+
+const J = {
+  parse<T>(text: string | null | undefined, fallback: T): T {
+    if (text == null) return fallback
+    try {
+      return JSON.parse(text) as T
+    } catch {
+      return fallback
+    }
+  },
+  str(value: unknown): string {
+    return JSON.stringify(value ?? null)
+  },
+}
+
+export function payloadHash(payload: unknown): string {
+  return createHash('sha256').update(JSON.stringify(payload ?? null)).digest('hex')
+}
+
+/**
+ * Split a list into batches of at most `size` items. Used to keep IN (?,...)
+ * expansions below SQLite's bound-variable cap (~32k) on large purges.
+ */
+export function chunk<T>(items: readonly T[], size: number): T[][] {
+  if (!Number.isInteger(size) || size < 1) throw new Error(`chunk: size must be a positive integer, got ${size}`)
+  const out: T[][] = []
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size))
+  return out
+}
+
+const PURGE_CHUNK_SIZE = 500
+
+function rowToTask(r: Record<string, unknown>): Task {
+  return {
+    id: r.id as string,
+    project: r.project as string,
+    parentId: (r.parent_id as string | null) ?? undefined,
+    revision: r.revision as number,
+    title: r.title as string,
+    outcome: r.outcome as string,
+    owner: r.owner as string,
+    role: (r.role as string | null) ?? undefined,
+    verifyRole: r.verify_role as string,
+    acceptanceCriteria: J.parse(r.acceptance_criteria as string, []),
+    scope: J.parse(r.scope as string, {}),
+    deps: J.parse(r.deps as string, []),
+    context: J.parse(r.context as string, []),
+    priority: r.priority as number,
+    maxAttempts: r.max_attempts as number,
+    attempts: r.attempts as number,
+    verifyAttempts: (r.verify_attempts as number) ?? 0,
+    requiresAck: Boolean(r.requires_ack),
+    state: r.state as TaskState,
+    runAfter: (r.run_after as string | null) ?? null,
+    blockedReason: (r.blocked_reason as string | null) ?? null,
+    supersededBy: (r.superseded_by as string | null) ?? null,
+    createdAt: r.created_at as string,
+    updatedAt: r.updated_at as string,
+  }
+}
+
+function rowToClaim(r: Record<string, unknown>): Claim {
+  return {
+    id: r.id as string,
+    taskId: r.task_id as string,
+    revision: r.revision as number,
+    step: r.step as Step,
+    attempt: r.attempt as number,
+    agentId: r.agent_id as string,
+    role: r.role as string,
+    roleVersion: (r.role_version as string | null) ?? null,
+    token: r.token as string,
+    status: r.status as Claim['status'],
+    sessionId: (r.session_id as string | null) ?? null,
+    claimedAt: r.claimed_at as string,
+    expiresAt: r.expires_at as string,
+    heartbeatAt: r.heartbeat_at as string,
+  }
+}
+
+function rowToRun(r: Record<string, unknown>): RunRecord {
+  return {
+    id: r.id as string,
+    taskId: r.task_id as string,
+    claimId: r.claim_id as string,
+    step: r.step as Step,
+    role: r.role as string,
+    roleVersion: (r.role_version as string | null) ?? null,
+    agentId: r.agent_id as string,
+    runner: (r.runner as string | null) ?? null,
+    model: (r.model as string | null) ?? null,
+    inputTokens: (r.input_tokens as number | null) ?? null,
+    outputTokens: (r.output_tokens as number | null) ?? null,
+    costUsd: (r.cost_usd as number | null) ?? null,
+    turns: (r.turns as number | null) ?? null,
+    durationMs: (r.duration_ms as number | null) ?? null,
+    outcomeStatus: r.outcome_status as string,
+    transition: (r.transition as string | null) ?? null,
+    sessionId: (r.session_id as string | null) ?? null,
+    createdAt: r.created_at as string,
+  }
+}
+
+const PURGE_DEFAULT_STATES: TaskState[] = ['done', 'canceled', 'superseded']
+const PURGEABLE_STATES: readonly TaskState[] = ['done', 'canceled', 'superseded', 'failed']
+
+function rowToDecision(r: Record<string, unknown>): Decision {
+  return {
+    id: r.id as string,
+    taskId: (r.task_id as string | null) ?? null,
+    kind: r.kind as Decision['kind'],
+    title: r.title as string,
+    description: r.description as string,
+    payload: J.parse(r.payload as string, null),
+    payloadHash: r.payload_hash as string,
+    requestedBy: r.requested_by as string,
+    status: r.status as Decision['status'],
+    decidedBy: (r.decided_by as string | null) ?? null,
+    decidedAt: (r.decided_at as string | null) ?? null,
+    note: (r.note as string | null) ?? null,
+    createdAt: r.created_at as string,
+  }
+}
+
+export interface ClaimRequest {
+  agentId: string
+  /** Roles this worker can run. */
+  roles: string[]
+  /** Role name → role content-hash version (recorded on the claim, principle 5). */
+  roleVersions?: Record<string, string>
+  leaseMs?: number
+  project?: string
+  /** Restrict to a specific task (used by tests and targeted re-runs). */
+  taskId?: string
+}
+
+export type CompleteResult =
+  | { ok: true; task: Task; transition: string }
+  | { ok: false; reason: 'stale_token' | 'lease_expired' | 'bad_state' | 'invalid_outcome'; detail?: string }
+
+const DEFAULT_LEASE_MS = 5 * 60_000
+const BACKOFF_BASE_MS = 30_000
+const BACKOFF_CAP_MS = 15 * 60_000
+
+/**
+ * The shared task record. Single SQLite file; every mutation appends an event.
+ * All step-finishing writes are fenced by claim tokens (guiding principle 8).
+ *
+ * Every read-then-write transaction runs as BEGIN IMMEDIATE: with the default
+ * deferred mode, a commit by another process (orchestrator, worker, CLI all
+ * open the same file) between a transaction's first read and first write fails
+ * instantly with SQLITE_BUSY_SNAPSHOT — a stale snapshot can never be upgraded,
+ * so busy_timeout does not apply. Taking the write lock up front serializes
+ * writers cleanly; busy_timeout does apply to BEGIN IMMEDIATE.
+ */
+export class Store {
+  readonly db: Database.Database
+
+  constructor(dbPath: string) {
+    if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true })
+    this.db = new Database(dbPath)
+    this.db.pragma('journal_mode = WAL')
+    this.db.pragma('synchronous = NORMAL')
+    this.db.pragma('busy_timeout = 5000')
+    this.db.pragma('foreign_keys = ON')
+    // Read the stored version BEFORE running any DDL: a newer-versioned
+    // database must be refused with its file untouched. On a fresh db the meta
+    // table does not exist yet, so probe sqlite_master first.
+    let stored: string | null = null
+    const hasMeta = this.db
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'meta'`)
+      .get() as { name: string } | undefined
+    if (hasMeta) {
+      const row = this.db.prepare(`SELECT value FROM meta WHERE key = 'schema_version'`).get() as
+        | { value: string }
+        | undefined
+      stored = row?.value ?? null
+    }
+    if (stored != null && Number(stored) > SCHEMA_VERSION) {
+      this.db.close()
+      throw new Error(
+        `database schema version ${stored} is newer than this code's ${SCHEMA_VERSION}; refusing to open`
+      )
+    }
+    this.db.exec(SCHEMA_SQL)
+    this.db
+      .prepare(`INSERT INTO meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO NOTHING`)
+      .run(String(SCHEMA_VERSION))
+    // v1 -> v2 adds only the runs table, created additively by IF NOT EXISTS above.
+    if (stored === '1') {
+      this.db.prepare(`UPDATE meta SET value = ? WHERE key = 'schema_version'`).run(String(SCHEMA_VERSION))
+    }
+  }
+
+  close(): void {
+    this.db.close()
+  }
+
+  // -- events ---------------------------------------------------------------
+
+  private event(taskId: string | null, type: string, actor: string, data: Record<string, unknown> = {}): void {
+    this.db
+      .prepare(`INSERT INTO events(id, task_id, type, actor, data, created_at) VALUES(?,?,?,?,?,?)`)
+      .run(newId('ev'), taskId, type, actor, J.str(data), nowIso())
+  }
+
+  appendNote(taskId: string | null, actor: string, text: string): void {
+    this.event(taskId, EVENT.NOTE, actor, { text })
+  }
+
+  listEvents(opts: { taskId?: string; afterSeq?: number; limit?: number } = {}): EventRecord[] {
+    const limit = Math.min(opts.limit ?? 200, 1000)
+    const where: string[] = []
+    const params: unknown[] = []
+    if (opts.taskId) {
+      where.push('task_id = ?')
+      params.push(opts.taskId)
+    }
+    if (opts.afterSeq != null) {
+      where.push('seq > ?')
+      params.push(opts.afterSeq)
+    }
+    const sql = `SELECT * FROM events ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY seq ${
+      opts.afterSeq != null ? 'ASC' : 'DESC'
+    } LIMIT ?`
+    params.push(limit)
+    const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[]
+    const out = rows.map((r) => ({
+      seq: r.seq as number,
+      id: r.id as string,
+      taskId: (r.task_id as string | null) ?? null,
+      type: r.type as string,
+      actor: r.actor as string,
+      data: J.parse(r.data as string, {}),
+      createdAt: r.created_at as string,
+    }))
+    return opts.afterSeq != null ? out : out.reverse()
+  }
+
+  // -- tasks ----------------------------------------------------------------
+
+  createTask(input: TaskSpecInput, actor = 'system', opts: { hold?: boolean } = {}): Task {
+    const spec = TaskSpecInputSchema.parse(input)
+    const id = newId('t')
+    const now = nowIso()
+    const complete = spec.title.trim() !== '' && spec.outcome.trim() !== '' && spec.owner.trim() !== ''
+    // opts.hold parks the task in 'intake' regardless of completeness: intake parking for the CLI's no-dispatch path.
+    const state: TaskState = opts.hold ? 'intake' : complete ? 'tasked' : 'intake'
+    this.db.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO tasks(id, project, parent_id, title, outcome, owner, role, verify_role,
+             acceptance_criteria, scope, deps, context, priority, max_attempts, requires_ack,
+             state, created_at, updated_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+        )
+        .run(
+          id,
+          spec.project,
+          spec.parentId ?? null,
+          spec.title,
+          spec.outcome,
+          spec.owner,
+          spec.role ?? null,
+          spec.verifyRole,
+          J.str(spec.acceptanceCriteria),
+          J.str(spec.scope),
+          J.str(spec.deps),
+          J.str(spec.context),
+          spec.priority,
+          spec.maxAttempts,
+          spec.requiresAck ? 1 : 0,
+          state,
+          now,
+          now
+        )
+      this.db
+        .prepare(`INSERT INTO task_revisions(task_id, revision, spec, reason, created_at) VALUES(?,?,?,?,?)`)
+        .run(id, 1, J.str(spec), 'created', now)
+      this.event(id, EVENT.TASK_CREATED, actor, {
+        title: spec.title,
+        state,
+        role: spec.role ?? null,
+        ...(opts.hold ? { hold: true } : {}),
+      })
+    }).immediate()
+    return this.getTask(id)!
+  }
+
+  getTask(id: string): Task | undefined {
+    const r = this.db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(id) as Record<string, unknown> | undefined
+    return r ? rowToTask(r) : undefined
+  }
+
+  listTasks(filter: { state?: TaskState | TaskState[]; project?: string; parentId?: string; limit?: number } = {}): Task[] {
+    const where: string[] = []
+    const params: unknown[] = []
+    if (filter.state) {
+      const states = Array.isArray(filter.state) ? filter.state : [filter.state]
+      where.push(`state IN (${states.map(() => '?').join(',')})`)
+      params.push(...states)
+    }
+    if (filter.project) {
+      where.push('project = ?')
+      params.push(filter.project)
+    }
+    if (filter.parentId) {
+      where.push('parent_id = ?')
+      params.push(filter.parentId)
+    }
+    const sql = `SELECT * FROM tasks ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+      ORDER BY priority DESC, created_at ASC LIMIT ?`
+    params.push(Math.min(filter.limit ?? 500, 2000))
+    return (this.db.prepare(sql).all(...params) as Record<string, unknown>[]).map(rowToTask)
+  }
+
+  /**
+   * Guarded state transition: succeeds only when the task is currently in one
+   * of `from`. Returns the updated task or null when the guard failed.
+   */
+  transition(
+    id: string,
+    from: TaskState[],
+    to: TaskState,
+    actor: string,
+    extra: { blockedReason?: string | null; runAfter?: string | null; data?: Record<string, unknown> } = {}
+  ): Task | null {
+    const placeholders = from.map(() => '?').join(',')
+    let changed = 0
+    this.db.transaction(() => {
+      const res = this.db
+        .prepare(
+          `UPDATE tasks SET state = ?, blocked_reason = ?, run_after = ?, updated_at = ?
+           WHERE id = ? AND state IN (${placeholders})`
+        )
+        .run(to, extra.blockedReason ?? null, extra.runAfter ?? null, nowIso(), id, ...from)
+      changed = res.changes
+      if (changed > 0) this.event(id, EVENT.TASK_STATE, actor, { to, from, ...(extra.data ?? {}) })
+    }).immediate()
+    return changed > 0 ? this.getTask(id)! : null
+  }
+
+  /** Amend the spec: bumps revision, snapshots it, and re-routes via `tasked`. */
+  reviseTask(id: string, patch: Partial<TaskSpecInput>, reason: string, actor: string): Task | null {
+    const task = this.getTask(id)
+    if (!task || TERMINAL_STATES.includes(task.state)) return null
+    const merged = TaskSpecInputSchema.parse({
+      project: task.project,
+      parentId: task.parentId,
+      title: task.title,
+      outcome: task.outcome,
+      owner: task.owner,
+      role: task.role,
+      verifyRole: task.verifyRole,
+      acceptanceCriteria: task.acceptanceCriteria,
+      scope: task.scope,
+      deps: task.deps,
+      context: task.context,
+      priority: task.priority,
+      maxAttempts: task.maxAttempts,
+      requiresAck: task.requiresAck,
+      ...patch,
+    })
+    const now = nowIso()
+    const revision = task.revision + 1
+    // Same completeness gate as createTask: a partial revision of an intake
+    // task must not let it escape intake with an empty outcome/owner.
+    const complete = merged.title.trim() !== '' && merged.outcome.trim() !== '' && merged.owner.trim() !== ''
+    const state: TaskState = complete ? 'tasked' : 'intake'
+    this.db.transaction(() => {
+      // Retire any active claims first: the work they fence belongs to a dead
+      // revision. Mirrors releaseClaim, including the execute-attempt refund,
+      // so the active-claim unique index can never block re-claiming the
+      // revised task and the stale worker's token is dead.
+      this.retireActiveClaims(id, 'task revised', 'task_revised', actor)
+      // Checkpoints were recorded against the superseded spec: never resume from them.
+      this.db.prepare(`DELETE FROM checkpoints WHERE task_id = ?`).run(id)
+      this.db
+        .prepare(
+          `UPDATE tasks SET revision = ?, title = ?, outcome = ?, owner = ?, role = ?, verify_role = ?,
+             acceptance_criteria = ?, scope = ?, deps = ?, context = ?, priority = ?, max_attempts = ?,
+             requires_ack = ?, state = ?, verify_attempts = 0, blocked_reason = NULL, run_after = NULL, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(
+          revision,
+          merged.title,
+          merged.outcome,
+          merged.owner,
+          merged.role ?? null,
+          merged.verifyRole,
+          J.str(merged.acceptanceCriteria),
+          J.str(merged.scope),
+          J.str(merged.deps),
+          J.str(merged.context),
+          merged.priority,
+          merged.maxAttempts,
+          merged.requiresAck ? 1 : 0,
+          state,
+          now,
+          id
+        )
+      this.db
+        .prepare(`INSERT INTO task_revisions(task_id, revision, spec, reason, created_at) VALUES(?,?,?,?,?)`)
+        .run(id, revision, J.str(merged), reason, now)
+      this.event(id, EVENT.TASK_REVISED, actor, { revision, reason, state })
+    }).immediate()
+    return this.getTask(id)!
+  }
+
+  /**
+   * Retire every active claim on a task the way releaseClaim does: release the
+   * claim, refund the execute attempt, append CLAIM_RELEASED, and record the
+   * run. Shared by reviseTask / cancelTask / supersedeTask so a task can never
+   * go terminal (or be re-specced) while leaving an active claim — and a live
+   * worker's run — behind.
+   */
+  private retireActiveClaims(taskId: string, eventReason: string, runTransition: string, actor: string): void {
+    const activeClaims = (
+      this.db.prepare(`SELECT * FROM claims WHERE task_id = ? AND status = 'active'`).all(taskId) as Record<
+        string,
+        unknown
+      >[]
+    ).map(rowToClaim)
+    for (const claim of activeClaims) {
+      this.db.prepare(`UPDATE claims SET status = 'released' WHERE id = ?`).run(claim.id)
+      if (claim.step === 'execute') {
+        // a released execute attempt should not count against max_attempts
+        this.db.prepare(`UPDATE tasks SET attempts = ? WHERE id = ?`).run(claim.attempt - 1, taskId)
+      }
+      this.event(taskId, EVENT.CLAIM_RELEASED, actor, { claimId: claim.id, reason: eventReason })
+      this.recordRun(claim, null, 'released', runTransition, actor)
+    }
+  }
+
+  cancelTask(id: string, actor: string, reason: string): Task | null {
+    // One transaction: the transition to a terminal state and the retirement of
+    // any active claims must be atomic, or purge could delete an active claim
+    // out from under a live worker.
+    let changed = false
+    this.db.transaction(() => {
+      const t = this.transition(id, TASK_LIVE_STATES, 'canceled', actor, { blockedReason: reason, data: { reason } })
+      if (t) {
+        this.retireActiveClaims(id, 'task canceled', 'task_canceled', actor)
+        changed = true
+      }
+    }).immediate()
+    return changed ? this.getTask(id)! : null
+  }
+
+  supersedeTask(id: string, byTaskId: string, actor: string): Task | null {
+    // One transaction for the transition, its event, claim retirement, and the
+    // pointer: a crash between them must never leave a terminal task without
+    // superseded_by (or with an active claim).
+    let changed = false
+    this.db.transaction(() => {
+      const t = this.transition(id, TASK_LIVE_STATES, 'superseded', actor, { data: { byTaskId } })
+      if (t) {
+        this.retireActiveClaims(id, 'task superseded', 'task_superseded', actor)
+        this.db.prepare(`UPDATE tasks SET superseded_by = ? WHERE id = ?`).run(byTaskId, id)
+        changed = true
+      }
+    }).immediate()
+    return changed ? this.getTask(id)! : null
+  }
+
+  /** True when every dependency of the task has reached a satisfied state. */
+  depsSatisfied(task: Task): boolean {
+    for (const depId of task.deps) {
+      const dep = this.getTask(depId)
+      if (!dep || !DEP_SATISFIED_STATES.includes(dep.state)) return false
+    }
+    return true
+  }
+
+  // -- claims ---------------------------------------------------------------
+
+  /**
+   * Atomically claim the next eligible step for one of the worker's roles.
+   * Eligibility by state: ready→execute, planning→execute (planner role),
+   * delivered→verify. All inside one transaction; the partial unique index on
+   * active claims makes double-claims impossible.
+   */
+  claimNext(req: ClaimRequest): Assignment | null {
+    const leaseMs = req.leaseMs ?? DEFAULT_LEASE_MS
+    const now = nowIso()
+    const roles = req.roles
+    if (roles.length === 0) return null
+
+    const claim = this.db.transaction((): Claim | null => {
+      const params: unknown[] = []
+      const rolePh = roles.map(() => '?').join(',')
+      const conds: string[] = []
+      // execute: task routed to one of our roles
+      conds.push(`(state = 'ready' AND role IN (${rolePh}))`)
+      params.push(...roles)
+      // planning: handled by the planner role
+      if (roles.includes(PLANNER_ROLE)) conds.push(`(state = 'planning')`)
+      // verify: delivered tasks whose verify_role is ours
+      conds.push(`(state = 'delivered' AND verify_role IN (${rolePh}))`)
+      params.push(...roles)
+
+      let sql = `SELECT * FROM tasks WHERE (${conds.join(' OR ')})
+        AND (run_after IS NULL OR run_after <= ?)`
+      params.push(now)
+      if (req.project) {
+        sql += ` AND project = ?`
+        params.push(req.project)
+      }
+      if (req.taskId) {
+        sql += ` AND id = ?`
+        params.push(req.taskId)
+      }
+      sql += ` ORDER BY priority DESC, created_at ASC`
+
+      const candidates = (this.db.prepare(sql).all(...params) as Record<string, unknown>[]).map(rowToTask)
+      for (const task of candidates) {
+        const step: Step = task.state === 'delivered' ? 'verify' : 'execute'
+        // deps gate real execution only: the planner can plan while deps run
+        if (step === 'execute' && task.state !== 'planning' && !this.depsSatisfied(task)) continue
+        const role =
+          task.state === 'planning' ? PLANNER_ROLE : step === 'verify' ? task.verifyRole : (task.role as string)
+        if (!roles.includes(role)) continue
+
+        // execute claims count against attempts; verify claims against the
+        // task's own verify counter (so a failing verifier cannot loop forever)
+        const attempt = step === 'execute' ? task.attempts + 1 : task.verifyAttempts + 1
+        const attempts = step === 'execute' ? attempt : task.attempts
+        const verifyAttempts = step === 'verify' ? attempt : task.verifyAttempts
+        const toState: TaskState = step === 'verify' ? 'verifying' : 'executing'
+        const fromState = task.state
+        const moved = this.db
+          .prepare(
+            `UPDATE tasks SET state = ?, attempts = ?, verify_attempts = ?, updated_at = ? WHERE id = ? AND state = ?`
+          )
+          .run(toState, attempts, verifyAttempts, now, task.id, fromState)
+        if (moved.changes === 0) continue
+
+        const id = newId('c')
+        const token = randomBytes(16).toString('hex')
+        const expiresAt = new Date(Date.now() + leaseMs).toISOString()
+        this.db
+          .prepare(
+            `INSERT INTO claims(id, task_id, revision, step, attempt, agent_id, role, role_version,
+               token, status, claimed_at, expires_at, heartbeat_at)
+             VALUES(?,?,?,?,?,?,?,?,?,'active',?,?,?)`
+          )
+          .run(id, task.id, task.revision, step, attempt, req.agentId, role, req.roleVersions?.[role] ?? null, token, now, expiresAt, now)
+        this.event(task.id, EVENT.CLAIM_CREATED, req.agentId, { step, role, attempt, claimId: id })
+        this.event(task.id, EVENT.TASK_STATE, req.agentId, { to: toState, from: [fromState] })
+        return rowToClaim(
+          this.db.prepare(`SELECT * FROM claims WHERE id = ?`).get(id) as Record<string, unknown>
+        )
+      }
+      return null
+    }).immediate()
+
+    if (!claim) return null
+    const task = this.getTask(claim.taskId)!
+    return {
+      claim,
+      task,
+      checkpoint: this.getCheckpoint(claim.taskId, claim.step),
+      approvals: this.listDecisions({ taskId: claim.taskId, status: 'approved' }),
+    }
+  }
+
+  private activeClaimByToken(token: string): Claim | null {
+    const r = this.db.prepare(`SELECT * FROM claims WHERE token = ? AND status = 'active'`).get(token) as
+      | Record<string, unknown>
+      | undefined
+    return r ? rowToClaim(r) : null
+  }
+
+  /** Renew the lease. Returns false when the claim is no longer active (stop working!). */
+  heartbeatClaim(token: string, leaseMs = DEFAULT_LEASE_MS): boolean {
+    const res = this.db
+      .prepare(
+        `UPDATE claims SET heartbeat_at = ?, expires_at = ? WHERE token = ? AND status = 'active' AND expires_at > ?`
+      )
+      .run(nowIso(), new Date(Date.now() + leaseMs).toISOString(), token, nowIso())
+    return res.changes > 0
+  }
+
+  /** Record the runner's session id on the claim (for resume/audit). */
+  setClaimSession(token: string, sessionId: string): boolean {
+    return (
+      this.db.prepare(`UPDATE claims SET session_id = ? WHERE token = ? AND status = 'active'`).run(sessionId, token)
+        .changes > 0
+    )
+  }
+
+  /**
+   * Where a requeued execute claim's task goes. Planning work is claimed as an
+   * execute step by the planner, and a planning task has no role — requeueing
+   * it to 'ready' would strand it forever (claimNext's ready branch requires a
+   * worker role, and the orchestrator tick never re-routes 'ready'). Send it
+   * back to 'planning' instead.
+   */
+  private executeRequeueState(task: Task | undefined, claim: Claim): TaskState {
+    return claim.role === PLANNER_ROLE || !task?.role ? 'planning' : 'ready'
+  }
+
+  /** Voluntarily release a claim (missing capability, shutdown). Task returns to its pre-claim state. */
+  releaseClaim(token: string, actor: string, reason: string): boolean {
+    let ok = false
+    this.db.transaction(() => {
+      const claim = this.activeClaimByToken(token)
+      if (!claim) return
+      this.db.prepare(`UPDATE claims SET status = 'released' WHERE id = ?`).run(claim.id)
+      const task = this.getTask(claim.taskId)
+      const back: TaskState =
+        claim.step === 'verify' ? 'delivered' : claim.step === 'execute' ? this.executeRequeueState(task, claim) : 'verified'
+      const from: TaskState = claim.step === 'verify' ? 'verifying' : 'executing'
+      // a released attempt should not count against max_attempts
+      this.db
+        .prepare(`UPDATE tasks SET state = ?, attempts = ?, verify_attempts = ?, updated_at = ? WHERE id = ? AND state = ?`)
+        .run(
+          back,
+          claim.step === 'execute' ? claim.attempt - 1 : (task?.attempts ?? claim.attempt),
+          claim.step === 'verify' ? claim.attempt - 1 : (task?.verifyAttempts ?? 0),
+          nowIso(),
+          claim.taskId,
+          from
+        )
+      this.event(claim.taskId, EVENT.CLAIM_RELEASED, actor, { claimId: claim.id, reason })
+      this.recordRun(claim, null, 'released', reason, actor)
+      ok = true
+    }).immediate()
+    return ok
+  }
+
+  /** Expire stale claims and requeue their tasks with checkpoints preserved. */
+  reapExpiredClaims(actor = 'orchestrator'): number {
+    const now = nowIso()
+    let count = 0
+    this.db.transaction(() => {
+      const rows = (
+        this.db.prepare(`SELECT * FROM claims WHERE status = 'active' AND expires_at <= ?`).all(now) as Record<
+          string,
+          unknown
+        >[]
+      ).map(rowToClaim)
+      for (const claim of rows) {
+        this.expireClaimAndRequeue(claim, actor)
+        this.recordRun(claim, null, 'expired', 'lease_expired', actor)
+        count += 1
+      }
+    }).immediate()
+    return count
+  }
+
+  /**
+   * Expire a claim and return its task to a claimable state (or fail it on the
+   * final attempt). Shared by the reaper and by completeStep's fencing path so
+   * a stale worker's late write can never orphan a task in executing/verifying.
+   */
+  private expireClaimAndRequeue(claim: Claim, actor: string): void {
+    const now = nowIso()
+    this.db.prepare(`UPDATE claims SET status = 'expired' WHERE id = ? AND status = 'active'`).run(claim.id)
+    const task = this.getTask(claim.taskId)
+    if (task) {
+      if (claim.step === 'execute' && task.state === 'executing') {
+        if (claim.attempt >= task.maxAttempts) {
+          this.db
+            .prepare(`UPDATE tasks SET state = 'failed', blocked_reason = ?, updated_at = ? WHERE id = ?`)
+            .run(`lease expired on final attempt ${claim.attempt}`, now, task.id)
+          this.event(task.id, EVENT.TASK_STATE, actor, { to: 'failed', from: ['executing'], reason: 'lease_expired' })
+        } else {
+          const backoff = this.backoffFor(claim.attempt)
+          const back = this.executeRequeueState(task, claim)
+          this.db
+            .prepare(`UPDATE tasks SET state = ?, run_after = ?, updated_at = ? WHERE id = ?`)
+            .run(back, backoff, now, task.id)
+          this.event(task.id, EVENT.TASK_STATE, actor, { to: back, from: ['executing'], reason: 'lease_expired' })
+        }
+      } else if (claim.step === 'verify' && task.state === 'verifying') {
+        if (claim.attempt >= task.maxAttempts) {
+          // verification could not complete within the budget: a human decides
+          this.db
+            .prepare(`UPDATE tasks SET state = 'blocked', blocked_reason = ?, updated_at = ? WHERE id = ?`)
+            .run(`verification could not complete after ${claim.attempt} attempts`, now, task.id)
+          this.event(task.id, EVENT.TASK_STATE, actor, {
+            to: 'blocked',
+            from: ['verifying'],
+            reason: 'verify_incomplete_final',
+          })
+        } else {
+          this.db
+            .prepare(`UPDATE tasks SET state = 'delivered', run_after = ?, updated_at = ? WHERE id = ?`)
+            .run(this.backoffFor(claim.attempt), now, task.id)
+          this.event(task.id, EVENT.TASK_STATE, actor, { to: 'delivered', from: ['verifying'], reason: 'lease_expired' })
+        }
+      }
+    }
+    this.event(claim.taskId, EVENT.CLAIM_EXPIRED, actor, { claimId: claim.id, agentId: claim.agentId })
+  }
+
+  listClaims(taskId: string): Claim[] {
+    return (
+      this.db.prepare(`SELECT * FROM claims WHERE task_id = ? ORDER BY claimed_at ASC`).all(taskId) as Record<
+        string,
+        unknown
+      >[]
+    ).map(rowToClaim)
+  }
+
+  private backoffFor(attempt: number): string {
+    const base = Math.min(BACKOFF_BASE_MS * 2 ** Math.max(attempt - 1, 0), BACKOFF_CAP_MS)
+    const jitter = Math.floor(Math.random() * base * 0.2)
+    return new Date(Date.now() + base + jitter).toISOString()
+  }
+
+  // -- checkpoints ------------------------------------------------------------
+
+  /** Fenced: only the current claim holder may write a checkpoint. */
+  saveCheckpoint(token: string, data: unknown): boolean {
+    let ok = false
+    this.db.transaction(() => {
+      const claim = this.activeClaimByToken(token)
+      if (!claim || claim.expiresAt <= nowIso()) return
+      this.db
+        .prepare(
+          `INSERT INTO checkpoints(task_id, step, data, claim_token, updated_at) VALUES(?,?,?,?,?)
+           ON CONFLICT(task_id, step) DO UPDATE SET data = excluded.data, claim_token = excluded.claim_token, updated_at = excluded.updated_at`
+        )
+        .run(claim.taskId, claim.step, J.str(data), token, nowIso())
+      this.event(claim.taskId, EVENT.CHECKPOINT_SAVED, claim.agentId, { step: claim.step })
+      ok = true
+    }).immediate()
+    return ok
+  }
+
+  getCheckpoint(taskId: string, step: Step): unknown | null {
+    const r = this.db.prepare(`SELECT data FROM checkpoints WHERE task_id = ? AND step = ?`).get(taskId, step) as
+      | { data: string }
+      | undefined
+    return r ? J.parse(r.data, null) : null
+  }
+
+  // -- step completion (the fenced write that advances the lifecycle) ----------
+
+  completeStep(token: string, outcomeInput: WorkerOutcome, actor?: string): CompleteResult {
+    const parsed = WorkerOutcomeSchema.safeParse(outcomeInput)
+    if (!parsed.success) return { ok: false, reason: 'invalid_outcome', detail: parsed.error.message }
+    const outcome = parsed.data
+
+    return this.db.transaction((): CompleteResult => {
+      const claim = this.activeClaimByToken(token)
+      if (!claim) return { ok: false, reason: 'stale_token' }
+      if (claim.expiresAt <= nowIso()) {
+        // fencing: this lease is dead. Expire AND requeue here — the reaper only
+        // sees active claims, so leaving the task behind would orphan it.
+        this.expireClaimAndRequeue(claim, claim.agentId)
+        this.recordRun(claim, outcome, 'stale', 'stale_discarded', claim.agentId)
+        return { ok: false, reason: 'lease_expired' }
+      }
+      const task = this.getTask(claim.taskId)
+      const who = actor ?? claim.agentId
+      if (!task) {
+        // retire the claim: an active claim for a missing task can only block
+        this.db.prepare(`UPDATE claims SET status = 'released' WHERE id = ?`).run(claim.id)
+        this.event(claim.taskId, EVENT.CLAIM_RELEASED, who, { claimId: claim.id, reason: 'task missing' })
+        this.recordRun(claim, outcome, 'stale', 'bad_state', who)
+        return { ok: false, reason: 'bad_state', detail: 'task missing' }
+      }
+      const expectedState: TaskState = claim.step === 'verify' ? 'verifying' : 'executing'
+      if (task.state !== expectedState) {
+        // The task moved on without this claim (canceled, revised, …). Retire
+        // the claim here: leaving it 'active' would block every future claim
+        // on this task+step via the active-claim unique index until the reaper
+        // happens to expire it.
+        this.db.prepare(`UPDATE claims SET status = 'released' WHERE id = ?`).run(claim.id)
+        this.event(claim.taskId, EVENT.CLAIM_RELEASED, who, { claimId: claim.id, reason: `task is ${task.state}` })
+        this.recordRun(claim, outcome, 'stale', 'bad_state', who)
+        return { ok: false, reason: 'bad_state', detail: `task is ${task.state}` }
+      }
+
+      this.db.prepare(`UPDATE claims SET status = 'completed' WHERE id = ?`).run(claim.id)
+      if (outcome.usage?.sessionId) {
+        this.db.prepare(`UPDATE claims SET session_id = ? WHERE id = ?`).run(outcome.usage.sessionId, claim.id)
+      }
+
+      const transition = claim.step === 'verify'
+        ? this.completeVerify(claim, task, outcome, who)
+        : this.completeExecute(claim, task, outcome, who)
+      this.recordRun(claim, outcome, outcome.status, transition, who)
+      return { ok: true, task: this.getTask(task.id)!, transition }
+    }).immediate()
+  }
+
+  private setState(taskId: string, to: TaskState, who: string, from: TaskState, extra: Record<string, unknown> = {}, cols: { blockedReason?: string | null; runAfter?: string | null } = {}): void {
+    this.db
+      .prepare(`UPDATE tasks SET state = ?, blocked_reason = ?, run_after = ?, updated_at = ? WHERE id = ?`)
+      .run(to, cols.blockedReason ?? null, cols.runAfter ?? null, nowIso(), taskId)
+    this.event(taskId, EVENT.TASK_STATE, who, { to, from: [from], ...extra })
+  }
+
+  private completeExecute(claim: Claim, task: Task, outcome: ParsedWorkerOutcome, who: string): string {
+    const from: TaskState = 'executing'
+    switch (outcome.status) {
+      case 'delivered': {
+        const isPlanning = claim.role === PLANNER_ROLE && outcome.plan
+        if (isPlanning && outcome.plan) {
+          const childIds: string[] = []
+          for (const childSpec of outcome.plan.children) {
+            const child = this.createTask({ ...childSpec, parentId: task.id, project: childSpec.project ?? task.project }, who)
+            childIds.push(child.id)
+          }
+          const newDeps = [...new Set([...task.deps, ...childIds])]
+          // refund the execute attempt: planning rounds must not consume the
+          // execution retry budget (mirrors releaseClaim and scope_mismatch)
+          this.db
+            .prepare(`UPDATE tasks SET deps = ?, role = ?, state = 'tasked', attempts = ?, run_after = NULL, blocked_reason = NULL, updated_at = ? WHERE id = ?`)
+            .run(J.str(newDeps), outcome.plan.role ?? task.role ?? null, claim.attempt - 1, nowIso(), task.id)
+          this.db.prepare(`DELETE FROM checkpoints WHERE task_id = ? AND step = 'execute'`).run(task.id)
+          this.event(task.id, EVENT.TASK_STATE, who, { to: 'tasked', from: [from], plan: true, children: childIds })
+          if (outcome.artifact) this.recordDelivery(claim, outcome, who)
+          return 'planned'
+        }
+        this.recordDelivery(claim, outcome, who)
+        // the step completed: its resume checkpoint is obsolete, and the new
+        // delivery gets a fresh verification budget
+        this.db.prepare(`DELETE FROM checkpoints WHERE task_id = ? AND step = 'execute'`).run(task.id)
+        this.db.prepare(`UPDATE tasks SET verify_attempts = 0 WHERE id = ?`).run(task.id)
+        this.setState(task.id, 'delivered', who, from)
+        return 'delivered'
+      }
+      case 'blocked': {
+        this.setState(task.id, 'blocked', who, from, { blocker: outcome.blocker ?? null }, { blockedReason: outcome.blocker?.reason ?? outcome.notes ?? 'blocked' })
+        return 'blocked'
+      }
+      case 'awaiting_approval': {
+        const req = outcome.approval ?? { title: `Approval needed: ${task.title}`, description: outcome.notes ?? '', kind: 'decision' as const, payload: null }
+        this.createDecision({ taskId: task.id, kind: req.kind, title: req.title, description: req.description, payload: req.payload, requestedBy: who })
+        this.setState(task.id, 'awaiting_approval', who, from)
+        return 'awaiting_approval'
+      }
+      case 'scope_mismatch': {
+        // preserve the original assignment; return the work for routing (principle 6)
+        this.db
+          .prepare(`UPDATE tasks SET state = 'planning', attempts = ?, updated_at = ? WHERE id = ?`)
+          .run(claim.attempt - 1, nowIso(), task.id)
+        this.event(task.id, EVENT.TASK_STATE, who, { to: 'planning', from: [from], reason: 'scope_mismatch', detail: outcome.notes ?? null })
+        return 'scope_mismatch'
+      }
+      case 'failed': {
+        if (claim.attempt >= task.maxAttempts) {
+          this.setState(task.id, 'failed', who, from, { attempts: claim.attempt }, { blockedReason: outcome.notes ?? 'failed' })
+          return 'failed'
+        }
+        const back = this.executeRequeueState(task, claim)
+        this.setState(task.id, back, who, from, { retry: true, attempt: claim.attempt }, { runAfter: this.backoffFor(claim.attempt) })
+        return 'retry'
+      }
+    }
+  }
+
+  private completeVerify(claim: Claim, task: Task, outcome: ParsedWorkerOutcome, who: string): string {
+    const from: TaskState = 'verifying'
+    const verification = outcome.verification
+    if (outcome.status === 'delivered' && verification) {
+      const delivery = this.latestDelivery(task.id)
+      this.db
+        .prepare(`INSERT INTO verifications(id, task_id, delivery_id, verdict, criteria, evidence, created_by, created_at) VALUES(?,?,?,?,?,?,?,?)`)
+        .run(newId('v'), task.id, delivery?.id ?? null, verification.verdict, J.str(verification.criteria), verification.evidence ?? null, who, nowIso())
+      this.event(task.id, EVENT.VERIFICATION_RECORDED, who, { verdict: verification.verdict })
+      if (verification.verdict === 'pass') {
+        this.db.prepare(`DELETE FROM checkpoints WHERE task_id = ? AND step = 'verify'`).run(task.id)
+        this.setState(task.id, 'verified', who, from)
+        return 'verified'
+      }
+      if (task.attempts >= task.maxAttempts) {
+        this.setState(task.id, 'failed', who, from, { reason: 'verification_failed_final' }, { blockedReason: 'verification failed on final attempt' })
+        return 'failed'
+      }
+      this.setState(task.id, 'ready', who, from, { reason: 'verification_failed' }, { runAfter: this.backoffFor(task.attempts) })
+      return 'rework'
+    }
+    if (outcome.status === 'blocked') {
+      this.setState(task.id, 'blocked', who, from, {}, { blockedReason: outcome.blocker?.reason ?? 'verification blocked' })
+      return 'blocked'
+    }
+    // failed / anything else: the verification attempt did not conclude.
+    // Capped and backed off like execute retries — without a cap, a verifier
+    // whose runner deterministically errors would hot-loop the task forever.
+    if (task.verifyAttempts >= task.maxAttempts) {
+      this.setState(
+        task.id,
+        'blocked',
+        who,
+        from,
+        { reason: 'verify_incomplete_final' },
+        { blockedReason: `verification could not complete after ${task.verifyAttempts} attempts` }
+      )
+      return 'verify_blocked'
+    }
+    this.setState(task.id, 'delivered', who, from, { reason: 'verify_incomplete' }, { runAfter: this.backoffFor(task.verifyAttempts) })
+    return 'verify_retry'
+  }
+
+  /**
+   * One runs row per finished agent run (completed, stale, released, expired).
+   * Called inside the surrounding transaction at every point a claim ends.
+   */
+  private recordRun(
+    claim: Claim,
+    outcome: ParsedWorkerOutcome | null,
+    outcomeStatus: string,
+    transition: string | null,
+    who: string
+  ): void {
+    const usage = outcome?.usage
+    const durationMs = Math.max(0, Date.now() - Date.parse(claim.claimedAt))
+    this.db
+      .prepare(
+        `INSERT INTO runs(id, task_id, claim_id, step, role, role_version, agent_id, runner, model,
+           input_tokens, output_tokens, cost_usd, turns, duration_ms, outcome_status, transition, session_id, created_at)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+      )
+      .run(
+        newId('r'),
+        claim.taskId,
+        claim.id,
+        claim.step,
+        claim.role,
+        claim.roleVersion,
+        claim.agentId,
+        usage?.runner ?? null,
+        usage?.model ?? null,
+        usage?.inputTokens ?? null,
+        usage?.outputTokens ?? null,
+        usage?.costUsd ?? null,
+        usage?.numTurns ?? null,
+        durationMs,
+        outcomeStatus,
+        transition,
+        usage?.sessionId ?? claim.sessionId,
+        nowIso()
+      )
+    this.event(claim.taskId, EVENT.RUN_RECORDED, who, {
+      role: claim.role,
+      step: claim.step,
+      outcomeStatus,
+      transition,
+      costUsd: usage?.costUsd ?? null,
+      model: usage?.model ?? null,
+    })
+  }
+
+  private recordDelivery(claim: Claim, outcome: ParsedWorkerOutcome, who: string): void {
+    const artifact = outcome.artifact ?? { kind: 'none' as const, summary: outcome.notes ?? 'no artifact reported' }
+    this.db
+      .prepare(`INSERT INTO deliveries(id, task_id, revision, attempt, artifact, checks, unresolved, evidence, created_by, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`)
+      .run(newId('d'), claim.taskId, claim.revision, claim.attempt, J.str(artifact), J.str(outcome.checks), J.str(outcome.unresolved), outcome.evidence ?? null, who, nowIso())
+    this.event(claim.taskId, EVENT.DELIVERY_RECORDED, who, { attempt: claim.attempt, artifactKind: artifact.kind, summary: artifact.summary })
+  }
+
+  latestDelivery(taskId: string): Delivery | undefined {
+    const r = this.db
+      .prepare(`SELECT * FROM deliveries WHERE task_id = ? ORDER BY created_at DESC LIMIT 1`)
+      .get(taskId) as Record<string, unknown> | undefined
+    return r ? this.rowToDelivery(r) : undefined
+  }
+
+  listDeliveries(taskId: string): Delivery[] {
+    return (
+      this.db.prepare(`SELECT * FROM deliveries WHERE task_id = ? ORDER BY created_at ASC`).all(taskId) as Record<string, unknown>[]
+    ).map((r) => this.rowToDelivery(r))
+  }
+
+  private rowToDelivery(r: Record<string, unknown>): Delivery {
+    return {
+      id: r.id as string,
+      taskId: r.task_id as string,
+      revision: r.revision as number,
+      attempt: r.attempt as number,
+      artifact: J.parse(r.artifact as string, { kind: 'none', summary: '' }),
+      checks: J.parse(r.checks as string, []),
+      unresolved: J.parse(r.unresolved as string, []),
+      evidence: (r.evidence as string | null) ?? null,
+      createdBy: r.created_by as string,
+      createdAt: r.created_at as string,
+    }
+  }
+
+  listVerifications(taskId: string): VerificationRecord[] {
+    return (
+      this.db.prepare(`SELECT * FROM verifications WHERE task_id = ? ORDER BY created_at ASC`).all(taskId) as Record<string, unknown>[]
+    ).map((r) => ({
+      id: r.id as string,
+      taskId: r.task_id as string,
+      deliveryId: (r.delivery_id as string | null) ?? null,
+      verdict: r.verdict as 'pass' | 'fail',
+      criteria: J.parse(r.criteria as string, []),
+      evidence: (r.evidence as string | null) ?? null,
+      createdBy: r.created_by as string,
+      createdAt: r.created_at as string,
+    }))
+  }
+
+  /** Record presentation to the recipient; auto-closes unless the task requires ack. */
+  recordPresentation(taskId: string, actor: string, note?: string): Task | null {
+    const task = this.getTask(taskId)
+    if (!task || task.state !== 'verified') return null
+    this.db.transaction(() => {
+      this.setState(taskId, 'presented', actor, 'verified', { note: note ?? null })
+      this.event(taskId, EVENT.PRESENTATION_RECORDED, actor, { recipient: task.owner, note: note ?? null })
+      if (!task.requiresAck) this.setState(taskId, 'done', actor, 'presented', { autoAck: true })
+    }).immediate()
+    return this.getTask(taskId)!
+  }
+
+  acknowledgeTask(taskId: string, actor: string): Task | null {
+    return this.transition(taskId, ['presented'], 'done', actor, { data: { ackBy: actor } })
+  }
+
+  // -- telemetry ---------------------------------------------------------------
+
+  listRuns(opts: { taskId?: string; limit?: number } = {}): RunRecord[] {
+    const params: unknown[] = []
+    let sql = `SELECT * FROM runs`
+    if (opts.taskId) {
+      sql += ` WHERE task_id = ?`
+      params.push(opts.taskId)
+    }
+    sql += ` ORDER BY created_at DESC, rowid DESC LIMIT ?`
+    // clamp below 1 too: SQLite treats a negative LIMIT as unlimited
+    params.push(Math.min(Math.max(opts.limit ?? 100, 1), 1000))
+    return (this.db.prepare(sql).all(...params) as Record<string, unknown>[]).map(rowToRun)
+  }
+
+  roleStats(opts: { since?: string } = {}): RoleStats[] {
+    const params: unknown[] = []
+    let where = ''
+    if (opts.since) {
+      where = `WHERE created_at >= ?`
+      params.push(opts.since)
+    }
+    // A failed execute outcome lands as 'failed' (final) or 'retry' (requeued):
+    // both count as failed runs. Likewise a fail verdict lands as 'failed' or 'rework'.
+    const rows = this.db
+      .prepare(
+        `SELECT role, role_version,
+           COUNT(*) AS runs,
+           COALESCE(SUM(step = 'execute'), 0) AS execute_runs,
+           COALESCE(SUM(step = 'verify'), 0) AS verify_runs,
+           COALESCE(SUM(step = 'execute' AND transition = 'delivered'), 0) AS delivered,
+           COALESCE(SUM(step = 'execute' AND transition IN ('failed','retry')), 0) AS failed,
+           COALESCE(SUM(step = 'execute' AND transition = 'blocked'), 0) AS blocked,
+           COALESCE(SUM(step = 'execute' AND transition = 'scope_mismatch'), 0) AS scope_mismatch,
+           COALESCE(SUM(step = 'execute' AND transition = 'awaiting_approval'), 0) AS awaiting_approval,
+           COALESCE(SUM(transition = 'planned'), 0) AS planned,
+           COALESCE(SUM(step = 'verify' AND transition = 'verified'), 0) AS verify_pass,
+           COALESCE(SUM(step = 'verify' AND transition IN ('rework','failed')), 0) AS verify_fail,
+           COALESCE(SUM(outcome_status IN ('stale','released','expired')), 0) AS stale_or_released,
+           COALESCE(SUM(cost_usd), 0) AS total_cost_usd,
+           COALESCE(SUM(input_tokens), 0) AS total_input_tokens,
+           COALESCE(SUM(output_tokens), 0) AS total_output_tokens,
+           AVG(duration_ms) AS avg_duration_ms
+         FROM runs ${where}
+         GROUP BY role, role_version
+         ORDER BY total_cost_usd DESC, role ASC, role_version ASC`
+      )
+      .all(...params) as Record<string, unknown>[]
+    return rows.map((r) => {
+      const delivered = r.delivered as number
+      const totalCostUsd = r.total_cost_usd as number
+      return {
+        role: r.role as string,
+        roleVersion: (r.role_version as string | null) ?? null,
+        runs: r.runs as number,
+        executeRuns: r.execute_runs as number,
+        verifyRuns: r.verify_runs as number,
+        delivered,
+        failed: r.failed as number,
+        blocked: r.blocked as number,
+        scopeMismatch: r.scope_mismatch as number,
+        awaitingApproval: r.awaiting_approval as number,
+        planned: r.planned as number,
+        verifyPass: r.verify_pass as number,
+        verifyFail: r.verify_fail as number,
+        staleOrReleased: r.stale_or_released as number,
+        totalCostUsd,
+        totalInputTokens: r.total_input_tokens as number,
+        totalOutputTokens: r.total_output_tokens as number,
+        avgDurationMs: (r.avg_duration_ms as number | null) ?? null,
+        costPerDelivered: delivered > 0 ? totalCostUsd / delivered : null,
+      }
+    })
+  }
+
+  taskCost(taskId: string, opts: { since?: string } = {}): TaskCost | undefined {
+    if (!this.getTask(taskId)) return undefined
+    const AGG = `COUNT(*) AS runs, COALESCE(SUM(cost_usd), 0) AS cost_usd,
+      COALESCE(SUM(input_tokens), 0) AS input_tokens, COALESCE(SUM(output_tokens), 0) AS output_tokens`
+    // opts.since filters the run aggregates (self and subtree alike); the
+    // subtree task count stays unfiltered — it counts tasks, not runs.
+    const sinceSql = opts.since ? ` AND created_at >= ?` : ''
+    const sinceParams: string[] = opts.since ? [opts.since] : []
+    const self = this.db
+      .prepare(`SELECT ${AGG} FROM runs WHERE task_id = ?${sinceSql}`)
+      .get(taskId, ...sinceParams) as Record<string, number>
+    // UNION (not ALL) so a parent_id cycle cannot recurse forever
+    const SUBTREE = `WITH RECURSIVE sub(id) AS (
+      VALUES(?) UNION SELECT t.id FROM tasks t JOIN sub ON t.parent_id = sub.id)`
+    const tasks = (this.db.prepare(`${SUBTREE} SELECT COUNT(*) AS n FROM sub`).get(taskId) as { n: number }).n
+    const sr = this.db
+      .prepare(`${SUBTREE} SELECT ${AGG} FROM runs WHERE task_id IN (SELECT id FROM sub)${sinceSql}`)
+      .get(taskId, ...sinceParams) as Record<string, number>
+    return {
+      taskId,
+      runs: self.runs!,
+      costUsd: self.cost_usd!,
+      inputTokens: self.input_tokens!,
+      outputTokens: self.output_tokens!,
+      subtree: {
+        tasks,
+        runs: sr.runs!,
+        costUsd: sr.cost_usd!,
+        inputTokens: sr.input_tokens!,
+        outputTokens: sr.output_tokens!,
+      },
+    }
+  }
+
+  // -- purge -------------------------------------------------------------------
+
+  purge(opts: { before: string; states?: TaskState[]; dryRun?: boolean }, actor = 'system'): PurgeResult {
+    const states = opts.states ?? PURGE_DEFAULT_STATES
+    if (states.length === 0) throw new Error('purge: states must be non-empty')
+    for (const s of states) {
+      if (!PURGEABLE_STATES.includes(s)) {
+        throw new Error(`purge: state '${s}' is not terminal (allowed: ${PURGEABLE_STATES.join(', ')})`)
+      }
+    }
+    const dryRun = opts.dryRun ?? false
+    return this.db.transaction((): PurgeResult => {
+      const ph = states.map(() => '?').join(',')
+      const candidates = (
+        this.db.prepare(`SELECT id FROM tasks WHERE state IN (${ph}) AND updated_at < ?`).all(...states, opts.before) as {
+          id: string
+        }[]
+      ).map((r) => r.id)
+
+      // deps is a JSON array column, so references are resolved here, not in SQL
+      const allTasks = this.db.prepare(`SELECT id, parent_id, deps, superseded_by FROM tasks`).all() as {
+        id: string
+        parent_id: string | null
+        deps: string
+        superseded_by: string | null
+      }[]
+      const childrenOf = new Map<string, string[]>()
+      const dependentsOf = new Map<string, string[]>()
+      // superseded task id(s) pointing at a replacement: the replacement is
+      // non-purgeable while any of them survives, or the survivor's
+      // superseded_by would dangle.
+      const supersededPointersAt = new Map<string, string[]>()
+      for (const t of allTasks) {
+        if (t.parent_id) (childrenOf.get(t.parent_id) ?? childrenOf.set(t.parent_id, []).get(t.parent_id)!).push(t.id)
+        for (const dep of J.parse<string[]>(t.deps, [])) {
+          ;(dependentsOf.get(dep) ?? dependentsOf.set(dep, []).get(dep)!).push(t.id)
+        }
+        if (t.superseded_by) {
+          ;(
+            supersededPointersAt.get(t.superseded_by) ??
+            supersededPointersAt.set(t.superseded_by, []).get(t.superseded_by)!
+          ).push(t.id)
+        }
+      }
+      const pendingDecisions = new Set(
+        (
+          this.db.prepare(`SELECT DISTINCT task_id FROM decisions WHERE status = 'pending' AND task_id IS NOT NULL`).all() as {
+            task_id: string
+          }[]
+        ).map((r) => r.task_id)
+      )
+      // Defense in depth: a terminal task should never carry an active claim,
+      // but if one somehow does, purging would delete the claim out from under
+      // a live worker.
+      const activeClaimTasks = new Set(
+        (
+          this.db.prepare(`SELECT DISTINCT task_id FROM claims WHERE status = 'active'`).all() as {
+            task_id: string
+          }[]
+        ).map((r) => r.task_id)
+      )
+      // Transactional-outbox safety: a pending/in-flight/unknown external
+      // action must survive (idempotency key included) until it is resolved.
+      const unresolvedActionTasks = new Set(
+        (
+          this.db
+            .prepare(
+              `SELECT DISTINCT task_id FROM external_actions
+               WHERE status IN ('pending','in_flight','unknown') AND task_id IS NOT NULL`
+            )
+            .all() as { task_id: string }[]
+        ).map((r) => r.task_id)
+      )
+
+      // Skips are transitive: a rescued task counts as live for everything it
+      // depends on and for its parent, so iterate until the set is stable.
+      const purgeSet = new Set(candidates)
+      const skipped: { id: string; reason: string }[] = []
+      let changed = true
+      while (changed) {
+        changed = false
+        for (const id of [...purgeSet]) {
+          let reason: string | null = null
+          if (pendingDecisions.has(id)) reason = 'pending decision'
+          if (!reason && activeClaimTasks.has(id)) reason = 'active claim'
+          if (!reason && unresolvedActionTasks.has(id)) reason = 'unresolved external action'
+          if (!reason) {
+            const liveChild = (childrenOf.get(id) ?? []).find((c) => !purgeSet.has(c))
+            if (liveChild) reason = `child ${liveChild} is not purgeable`
+          }
+          if (!reason) {
+            const liveDependent = (dependentsOf.get(id) ?? []).find((d) => !purgeSet.has(d))
+            if (liveDependent) reason = `dependency of surviving task ${liveDependent}`
+          }
+          if (!reason) {
+            const liveSuperseded = (supersededPointersAt.get(id) ?? []).find((s) => !purgeSet.has(s))
+            if (liveSuperseded) reason = `superseded_by target of surviving task ${liveSuperseded}`
+          }
+          if (reason) {
+            purgeSet.delete(id)
+            skipped.push({ id, reason })
+            changed = true
+          }
+        }
+      }
+
+      const taskIds = [...purgeSet].sort()
+      const tables: { name: string; col: string }[] = [
+        { name: 'tasks', col: 'id' },
+        { name: 'task_revisions', col: 'task_id' },
+        { name: 'claims', col: 'task_id' },
+        { name: 'events', col: 'task_id' },
+        { name: 'deliveries', col: 'task_id' },
+        { name: 'verifications', col: 'task_id' },
+        { name: 'checkpoints', col: 'task_id' },
+        { name: 'runs', col: 'task_id' },
+        { name: 'decisions', col: 'task_id' },
+        { name: 'external_actions', col: 'task_id' },
+      ]
+      // Chunked so a large purge never expands past SQLite's bound-variable
+      // cap; every batch runs inside this same transaction, so counts and
+      // atomicity are unchanged.
+      const counts: Record<string, number> = {}
+      const batches = chunk(taskIds, PURGE_CHUNK_SIZE)
+      for (const t of tables) {
+        let n = 0
+        for (const batch of batches) {
+          const idPh = batch.map(() => '?').join(',')
+          if (dryRun) {
+            n += (
+              this.db.prepare(`SELECT COUNT(*) AS n FROM ${t.name} WHERE ${t.col} IN (${idPh})`).get(...batch) as {
+                n: number
+              }
+            ).n
+          } else {
+            n += this.db.prepare(`DELETE FROM ${t.name} WHERE ${t.col} IN (${idPh})`).run(...batch).changes
+          }
+        }
+        counts[t.name] = n
+      }
+      if (!dryRun) {
+        this.event(null, EVENT.PURGE, actor, { tasks: taskIds.length, cutoff: opts.before, states: [...states], counts })
+      }
+      return { dryRun, cutoff: opts.before, states: [...states], taskIds, counts, skipped }
+    }).immediate()
+  }
+
+  // -- decisions ---------------------------------------------------------------
+
+  createDecision(input: {
+    taskId?: string | null
+    kind?: 'external_action' | 'decision'
+    title: string
+    description?: string
+    payload?: unknown
+    requestedBy: string
+  }): Decision {
+    const id = newId('dec')
+    const payload = input.payload ?? null
+    this.db
+      .prepare(
+        `INSERT INTO decisions(id, task_id, kind, title, description, payload, payload_hash, requested_by, status, created_at)
+         VALUES(?,?,?,?,?,?,?,?, 'pending', ?)`
+      )
+      .run(id, input.taskId ?? null, input.kind ?? 'decision', input.title, input.description ?? '', J.str(payload), payloadHash(payload), input.requestedBy, nowIso())
+    this.event(input.taskId ?? null, EVENT.DECISION_REQUESTED, input.requestedBy, { decisionId: id, title: input.title })
+    return this.getDecision(id)!
+  }
+
+  getDecision(id: string): Decision | undefined {
+    const r = this.db.prepare(`SELECT * FROM decisions WHERE id = ?`).get(id) as Record<string, unknown> | undefined
+    return r ? rowToDecision(r) : undefined
+  }
+
+  listDecisions(filter: { status?: Decision['status']; taskId?: string; limit?: number } = {}): Decision[] {
+    const where: string[] = []
+    const params: unknown[] = []
+    if (filter.status) {
+      where.push('status = ?')
+      params.push(filter.status)
+    }
+    if (filter.taskId) {
+      where.push('task_id = ?')
+      params.push(filter.taskId)
+    }
+    const sql = `SELECT * FROM decisions ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY created_at DESC LIMIT ?`
+    // clamp below 1 too: SQLite treats a negative LIMIT as unlimited
+    params.push(Math.min(Math.max(filter.limit ?? 200, 1), 1000))
+    return (this.db.prepare(sql).all(...params) as Record<string, unknown>[]).map(rowToDecision)
+  }
+
+  /** Record a human decision. Approving resumes an awaiting task to `ready`. */
+  resolveDecision(id: string, status: 'approved' | 'denied', decidedBy: string, note?: string): Decision | null {
+    let out: Decision | null = null
+    this.db.transaction(() => {
+      const res = this.db
+        .prepare(`UPDATE decisions SET status = ?, decided_by = ?, decided_at = ?, note = ? WHERE id = ? AND status = 'pending'`)
+        .run(status, decidedBy, nowIso(), note ?? null, id)
+      if (res.changes === 0) return
+      const decision = this.getDecision(id)!
+      this.event(decision.taskId, EVENT.DECISION_RESOLVED, decidedBy, { decisionId: id, status, note: note ?? null })
+      if (decision.taskId) {
+        const task = this.getTask(decision.taskId)
+        if (task && task.state === 'awaiting_approval') {
+          if (status === 'approved') {
+            // A role-less task was held by the planner: resume it to planning,
+            // not 'ready', where no worker role could ever claim it.
+            const resume: TaskState = task.role ? 'ready' : 'planning'
+            this.setState(task.id, resume, decidedBy, 'awaiting_approval', { decisionId: id })
+          } else {
+            this.setState(task.id, 'blocked', decidedBy, 'awaiting_approval', { decisionId: id }, { blockedReason: `denied: ${note ?? decision.title}` })
+          }
+        }
+      }
+      out = decision
+    }).immediate()
+    return out ? this.getDecision(id)! : null
+  }
+
+  // -- workers -------------------------------------------------------------
+
+  upsertWorker(info: { id: string; name: string; roles: string[]; runner: string; meta?: Record<string, unknown> }): void {
+    const now = nowIso()
+    this.db
+      .prepare(
+        `INSERT INTO workers(id, name, roles, runner, status, started_at, heartbeat_at, meta)
+         VALUES(?,?,?,?,'online',?,?,?)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, roles = excluded.roles, runner = excluded.runner,
+           status = 'online', heartbeat_at = excluded.heartbeat_at, meta = excluded.meta`
+      )
+      .run(info.id, info.name, J.str(info.roles), info.runner, now, now, J.str(info.meta ?? {}))
+    this.event(null, EVENT.WORKER_ONLINE, info.id, { name: info.name, roles: info.roles, runner: info.runner })
+  }
+
+  heartbeatWorker(id: string): void {
+    this.db.prepare(`UPDATE workers SET heartbeat_at = ?, status = 'online' WHERE id = ?`).run(nowIso(), id)
+  }
+
+  markWorkerOffline(id: string, actor = 'orchestrator'): void {
+    const res = this.db.prepare(`UPDATE workers SET status = 'offline' WHERE id = ? AND status = 'online'`).run(id)
+    if (res.changes > 0) this.event(null, EVENT.WORKER_OFFLINE, actor, { workerId: id })
+  }
+
+  listWorkers(): WorkerInfo[] {
+    return (this.db.prepare(`SELECT * FROM workers ORDER BY started_at ASC`).all() as Record<string, unknown>[]).map((r) => ({
+      id: r.id as string,
+      name: r.name as string,
+      roles: J.parse(r.roles as string, []),
+      runner: r.runner as string,
+      status: r.status as 'online' | 'offline',
+      startedAt: r.started_at as string,
+      heartbeatAt: r.heartbeat_at as string,
+      meta: J.parse(r.meta as string, {}),
+    }))
+  }
+
+  // -- external actions (transactional outbox) --------------------------------
+
+  enqueueExternalAction(input: {
+    kind: string
+    payload: unknown
+    idempotencyKey: string
+    taskId?: string
+    decisionId?: string
+  }): ExternalAction | null {
+    const now = nowIso()
+    this.db.transaction(() => {
+      try {
+        this.db
+          .prepare(
+            `INSERT INTO external_actions(id, task_id, idempotency_key, kind, payload, status, decision_id, created_at, updated_at)
+             VALUES(?,?,?,?,?,'pending',?,?,?)`
+          )
+          .run(newId('x'), input.taskId ?? null, input.idempotencyKey, input.kind, J.str(input.payload), input.decisionId ?? null, now, now)
+      } catch (err) {
+        if (err instanceof Error && /UNIQUE/.test(err.message)) {
+          return // already enqueued: idempotent
+        }
+        throw err
+      }
+      this.event(input.taskId ?? null, EVENT.ACTION_ENQUEUED, 'system', { kind: input.kind, idempotencyKey: input.idempotencyKey })
+    }).immediate()
+    return this.getExternalActionByKey(input.idempotencyKey)
+  }
+
+  getExternalActionByKey(key: string): ExternalAction | null {
+    const r = this.db.prepare(`SELECT * FROM external_actions WHERE idempotency_key = ?`).get(key) as
+      | Record<string, unknown>
+      | undefined
+    return r ? this.rowToAction(r) : null
+  }
+
+  /** Claim the next pending action for delivery; marks it in_flight. */
+  claimNextExternalAction(kinds?: string[]): ExternalAction | null {
+    return this.db.transaction((): ExternalAction | null => {
+      let sql = `SELECT * FROM external_actions WHERE status = 'pending'`
+      const params: unknown[] = []
+      if (kinds && kinds.length > 0) {
+        sql += ` AND kind IN (${kinds.map(() => '?').join(',')})`
+        params.push(...kinds)
+      }
+      sql += ` ORDER BY created_at ASC LIMIT 1`
+      const r = this.db.prepare(sql).get(...params) as Record<string, unknown> | undefined
+      if (!r) return null
+      this.db.prepare(`UPDATE external_actions SET status = 'in_flight', updated_at = ? WHERE id = ?`).run(nowIso(), r.id)
+      return this.rowToAction({ ...r, status: 'in_flight' })
+    }).immediate()
+  }
+
+  resolveExternalAction(id: string, status: 'succeeded' | 'failed' | 'unknown', result?: unknown): void {
+    this.db
+      .prepare(`UPDATE external_actions SET status = ?, result = ?, updated_at = ? WHERE id = ?`)
+      .run(status, J.str(result ?? null), nowIso(), id)
+    const r = this.db.prepare(`SELECT task_id, kind FROM external_actions WHERE id = ?`).get(id) as
+      | { task_id: string | null; kind: string }
+      | undefined
+    this.event(r?.task_id ?? null, EVENT.ACTION_RESOLVED, 'system', { actionId: id, status, kind: r?.kind })
+  }
+
+  /** Actions needing reconciliation after a crash: in_flight or unknown. */
+  listUnreconciledActions(): ExternalAction[] {
+    return (
+      this.db.prepare(`SELECT * FROM external_actions WHERE status IN ('in_flight','unknown') ORDER BY created_at ASC`).all() as Record<string, unknown>[]
+    ).map((r) => this.rowToAction(r))
+  }
+
+  private rowToAction(r: Record<string, unknown>): ExternalAction {
+    return {
+      id: r.id as string,
+      taskId: (r.task_id as string | null) ?? null,
+      idempotencyKey: r.idempotency_key as string,
+      kind: r.kind as string,
+      payload: J.parse(r.payload as string, null),
+      status: r.status as ExternalAction['status'],
+      result: J.parse(r.result as string | null, null),
+      decisionId: (r.decision_id as string | null) ?? null,
+      createdAt: r.created_at as string,
+      updatedAt: r.updated_at as string,
+    }
+  }
+
+  // -- role pins -------------------------------------------------------------
+
+  pinRole(name: string, version: string, approvedBy: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO role_pins(name, version, approved_by, approved_at) VALUES(?,?,?,?)
+         ON CONFLICT(name) DO UPDATE SET version = excluded.version, approved_by = excluded.approved_by, approved_at = excluded.approved_at`
+      )
+      .run(name, version, approvedBy, nowIso())
+  }
+
+  getRolePin(name: string): { name: string; version: string; approvedBy: string | null; approvedAt: string | null } | null {
+    const r = this.db.prepare(`SELECT * FROM role_pins WHERE name = ?`).get(name) as Record<string, unknown> | undefined
+    return r
+      ? {
+          name: r.name as string,
+          version: r.version as string,
+          approvedBy: (r.approved_by as string | null) ?? null,
+          approvedAt: (r.approved_at as string | null) ?? null,
+        }
+      : null
+  }
+
+  listRolePins(): { name: string; version: string }[] {
+    return this.db.prepare(`SELECT name, version FROM role_pins ORDER BY name`).all() as { name: string; version: string }[]
+  }
+}
+
+const TASK_LIVE_STATES: TaskState[] = [
+  'intake',
+  'tasked',
+  'planning',
+  'ready',
+  'executing',
+  'delivered',
+  'verifying',
+  'verified',
+  'presented',
+  'blocked',
+  'awaiting_approval',
+]

@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import type { ClaimCandidate } from './eligibility.ts'
 
 // ---------------------------------------------------------------------------
 // Task lifecycle
@@ -96,6 +97,24 @@ export interface Task extends TaskSpec {
 // Artifacts, checks, verification
 // ---------------------------------------------------------------------------
 
+/**
+ * A link from a parent's delivery to the exact verified version of one of its
+ * planned children. Written by the store only; agent-supplied links are dropped.
+ */
+export const ArtifactLinkSchema = z.object({
+  taskId: z.string(),
+  title: z.string(),
+  /** The delivery the child's latest passing verification checked. */
+  deliveryId: z.string(),
+  verificationId: z.string(),
+  revision: z.number().int(),
+  attempt: z.number().int(),
+  summary: z.string(),
+  /** API path that resolves to exactly this delivery: /api/deliveries/<deliveryId>. */
+  href: z.string(),
+})
+export type ArtifactLink = z.infer<typeof ArtifactLinkSchema>
+
 export const ArtifactRefSchema = z.object({
   kind: z.enum(['git', 'files', 'text', 'none']),
   repo: z.string().optional(),
@@ -106,6 +125,8 @@ export const ArtifactRefSchema = z.object({
   summary: z.string(),
   /** Inline content for kind=text. */
   content: z.string().optional(),
+  /** Parent tasks only: the verified versions of the planned children this delivery rolls up. */
+  links: z.array(ArtifactLinkSchema).optional(),
 })
 export type ArtifactRef = z.infer<typeof ArtifactRefSchema>
 
@@ -153,10 +174,66 @@ export const ApprovalRequestSchema = z.object({
 })
 export type ApprovalRequest = z.infer<typeof ApprovalRequestSchema>
 
+/**
+ * A child spec inside a plan. Task ids do not exist until the store applies the
+ * plan, so siblings refer to each other by plan-local keys.
+ */
+export const PlanChildSchema = TaskSpecInputSchema.extend({
+  /**
+   * No default here: a child that names no project inherits its parent's when
+   * the store applies the plan. TaskSpecInputSchema's 'default' would
+   * otherwise strand the children of a named project where its pool never looks.
+   */
+  project: z.string().min(1).optional(),
+  /** Plan-local name other children can depend on. */
+  key: z.string().min(1).optional(),
+  /** Keys of siblings that must be verified before this child may execute. */
+  dependsOn: z.array(z.string()).default([]),
+})
+export type PlanChild = z.output<typeof PlanChildSchema>
+
+/**
+ * Child indices in an order where every child follows the siblings it depends
+ * on. Throws on duplicate keys, unknown keys, and cycles.
+ */
+export function orderPlanChildren(children: readonly { key?: string; dependsOn: readonly string[] }[]): number[] {
+  const byKey = new Map<string, number>()
+  children.forEach((c, i) => {
+    if (c.key === undefined) return
+    if (byKey.has(c.key)) throw new Error(`plan has duplicate key "${c.key}"`)
+    byKey.set(c.key, i)
+  })
+  const order: number[] = []
+  const state = new Map<number, 'visiting' | 'done'>()
+  const visit = (i: number): void => {
+    if (state.get(i) === 'done') return
+    if (state.get(i) === 'visiting') throw new Error(`plan dependsOn has a cycle through "${children[i]!.key}"`)
+    state.set(i, 'visiting')
+    for (const key of children[i]!.dependsOn) {
+      const dep = byKey.get(key)
+      if (dep === undefined) throw new Error(`plan dependsOn names unknown key "${key}"`)
+      visit(dep)
+    }
+    state.set(i, 'done')
+    order.push(i)
+  }
+  children.forEach((_, i) => visit(i))
+  return order
+}
+
 /** Planner output: decomposition applied by the store when a planning task delivers. */
 export const PlanOutputSchema = z.object({
   /** Child tasks to create; the parent becomes dependent on all of them. */
-  children: z.array(TaskSpecInputSchema).default([]),
+  children: z
+    .array(PlanChildSchema)
+    .default([])
+    .superRefine((children, ctx) => {
+      try {
+        orderPlanChildren(children)
+      } catch (err) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: (err as Error).message })
+      }
+    }),
   /** Role to assign to the parent task itself (resolves a missing/invalid role). */
   role: z.string().optional(),
   notes: z.string().optional(),
@@ -380,6 +457,13 @@ export interface DemandSummary {
   rolesNeeded: string[]
   /** verify-claimable task id -> latest delivery's createdBy ('' when none). */
   verifyDeliverers: Record<string, string>
+  /**
+   * Agents holding an active claim, across all projects. Their work is already
+   * excluded from the claimable counts, so they must not count as capacity too.
+   */
+  busyAgents: string[]
+  /** Every claim counted above, with what the claim-time guards need to judge a worker against it. */
+  items: ClaimCandidate[]
 }
 
 export interface ExternalAction {

@@ -36,6 +36,6 @@ ${bold('Observability')}
   events [--task id] [--follow]        Append-only audit log (--follow polls every 1s)
   report [--since 7d]                  Telemetry: totals, per-role stats, top costs, signals
   purge [--older-than 30d] [--yes]     Delete old terminal tasks (dry run unless --yes)
-  demo [--pool]                        End-to-end proof with the mock runner (--pool: zero hand-started workers)
+  demo [--pool | --live]               End-to-end proof: mock runner (--pool: zero hand-started workers) or live agents (--live)
 
 ${dim("Run 'maop <command> --help' for details on any command.")}`

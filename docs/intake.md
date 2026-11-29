@@ -87,7 +87,9 @@ planner's job. Once the task is complete and dispatched:
 1. **Planning** — with the pool enabled, MAOP starts (or reuses) a worker and
    hands it the planner role; the planner reads the attached document and
    returns `plan.children`; the store creates the child tasks and makes the
-   parent depend on them.
+   parent depend on them. Children order themselves with plan-local names
+   (`key` upstream, `dependsOn` downstream), so each child is created with its
+   dependencies already in place.
 2. **Parallel execution** — workers pull eligible children by role, each under
    a lease-based claim with fencing tokens. The pool adds workers as jobs
    become ready, up to `pool.maxWorkers`; jobs whose dependencies are not yet
@@ -97,7 +99,9 @@ planner's job. Once the task is complete and dispatched:
    the pool starts another worker if everyone online delivered the work
    themselves — so the checker is always a different worker.
 4. **Present** — verified work is presented to the owner (and waits for an ack
-   when the task requires one), then closes.
+   when the task requires one), then closes. The PRD task's own delivery links
+   the exact verified version of every planned job, so opening the PRD shows
+   the finished work.
 
 Watch any of it with `maop task show <id>`, the events log, or the dashboard —
 which shows the result, a named blocker (a `pool.blocked` row says what will

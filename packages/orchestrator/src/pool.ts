@@ -18,10 +18,14 @@ import { randomBytes } from 'node:crypto'
 import { accessSync, constants, existsSync, statSync } from 'node:fs'
 import { delimiter, join } from 'node:path'
 import {
+  claimEligibility,
   EVENT,
   newId,
   nowIso,
-  type DemandSummary,
+  PLANNER_ROLE,
+  type ClaimCandidate,
+  type Claimant,
+  type Eligibility,
   type MaopConfig,
   type Store,
 } from '@maop/core'
@@ -69,57 +73,99 @@ export interface PoolStatus {
   blockedKind: 'static' | 'crash' | null
   /** ISO time the next probe worker may spawn (crash blocks only), else null. */
   nextProbeAt: string | null
+  /** Waiting work no worker can take, with what is missing in words a person can act on. */
+  unservable: { taskId: string; title: string; step: string; role: string; missing: string }[]
 }
 
 export type PoolDecision = 'spawn' | 'probe' | 'wait' | `blocked-${string}`
 
+/** Everything one spawn decision reads, as plain data. */
+export interface PoolView {
+  /** Claims claimNext could hand out right now (DemandSummary.items). */
+  items: readonly ClaimCandidate[]
+  /** Online workers, as the claim-time guards see them. */
+  online: readonly Claimant[]
+  /** Agents holding an active claim. */
+  busyAgents: readonly string[]
+  managedAlive: number
+  maxWorkers: number
+  /** The worker a spawn would start: pool.roles in this catalog, current versions, this project. */
+  spawn: Claimant
+}
+
+export interface PoolPlan {
+  action: PoolDecision
+  /** Waiting work that no online worker and no worker the pool could start can take, and why. */
+  unservable: { item: ClaimCandidate; why: Extract<Eligibility, { ok: false }> }[]
+}
+
 /**
  * Pure per-tick spawn decision (exported so the policy is testable without
- * processes). Spawn one worker this tick when under the managed-worker cap AND
- * either
- *   (a) claimable demand exceeds online capacity, or
- *   (b) there is verify-claimable work but every online worker is the
- *       deliverer of every verify-claimable task — claimNext refuses
- *       self-verification, so only a NEW worker can unblock it.
+ * processes).
  *
- * Capacity counts hand-started and pool-managed workers alike. A managed
- * child that is alive but has not yet written its workers row (no first
- * heartbeat yet) still counts as capacity — otherwise every tick between
- * spawn and first heartbeat would double-spawn. For the same reason such a
- * pending child suppresses clause (b): it has delivered nothing, so it IS the
- * independent verifier already on its way.
+ * A worker is capacity for a job only if it is idle and claimNext would hand
+ * it that job: the same role, pin, project and self-verification rules
+ * (claimEligibility). Busy workers are not capacity: demand counts unclaimed
+ * work only, so a busy worker's own job has already left it.
  *
- * While blocked, the decision is 'blocked-<reason>' — except that a crash-kind
+ * Idle workers are matched to jobs one-to-one (maximum bipartite matching),
+ * first to the jobs a newly spawned worker could NOT take, so a worker that is
+ * the only fit for a job is kept for it. Every job left over that a spawned
+ * worker could take needs one: pending children (alive, not yet online or
+ * claiming) cover those first, then the pool spawns one worker, under the cap.
+ * A pending child has delivered nothing, so it is an independent verifier.
+ *
+ * Leftover jobs no spawned worker could take, and that no online worker (idle
+ * or busy) could ever take, are returned as unservable: spawning would not help.
+ *
+ * While blocked, the action is 'blocked-<reason>' — except that a crash-kind
  * block whose probe cooldown has elapsed (`probeDue`) returns 'probe' when an
  * unblocked pool would spawn: one trial worker whose survival clears the block.
  */
-export function decidePoolAction(
-  demand: DemandSummary,
-  onlineWorkers: readonly { id: string }[],
-  managedAlive: number,
-  maxWorkers: number,
-  blocked: string | null,
-  probeDue = false
-): PoolDecision {
-  if (blocked !== null) {
-    if (probeDue && decidePoolAction(demand, onlineWorkers, managedAlive, maxWorkers, null) === 'spawn') {
-      return 'probe'
+export function decidePoolAction(view: PoolView, blocked: string | null, probeDue = false): PoolPlan {
+  const { items, online, managedAlive, maxWorkers, spawn } = view
+  const busy = new Set(view.busyAgents)
+  const idle = online.filter((w) => !busy.has(w.agentId))
+  const fits = (w: Claimant, i: ClaimCandidate) => claimEligibility(i, w).ok
+  const spawnable = items.map((i) => fits(spawn, i))
+
+  // Kuhn's augmenting paths; augmenting never unmatches a matched job, so the
+  // jobs claimed in the first pass stay claimed in the second.
+  const jobOf = new Map<number, number>() // worker index -> job index
+  const workerOf = new Map<number, number>() // job index -> worker index
+  const augment = (w: number, seen: Set<number>, allowed: (j: number) => boolean): boolean => {
+    for (let j = 0; j < items.length; j++) {
+      if (seen.has(j) || !allowed(j) || !fits(idle[w]!, items[j]!)) continue
+      seen.add(j)
+      const holder = workerOf.get(j)
+      if (holder === undefined || augment(holder, seen, allowed)) {
+        jobOf.set(w, j)
+        workerOf.set(j, w)
+        return true
+      }
     }
-    return `blocked-${blocked}`
+    return false
   }
-  if (managedAlive >= maxWorkers) return 'wait'
-  // Managed children register as 'agent:pool-<n>-<hex>'; the ones not yet
-  // online are extra capacity on top of the workers table.
-  const managedOnline = onlineWorkers.filter((w) => w.id.startsWith('agent:pool-')).length
-  const pendingManaged = Math.max(0, managedAlive - managedOnline)
-  const capacity = onlineWorkers.length + pendingManaged
-  if (demand.executeClaimable + demand.verifyClaimable > capacity) return 'spawn'
-  const verifyTaskIds = Object.keys(demand.verifyDeliverers)
-  const verifyStalledOnSelf =
-    demand.verifyClaimable > 0 &&
-    pendingManaged === 0 &&
-    onlineWorkers.every((w) => verifyTaskIds.every((t) => demand.verifyDeliverers[t] === w.id))
-  return verifyStalledOnSelf ? 'spawn' : 'wait'
+  for (const pass of [(j: number) => !spawnable[j], () => true]) {
+    for (let w = 0; w < idle.length; w++) if (!jobOf.has(w)) augment(w, new Set(), pass)
+  }
+
+  const registered = new Set([...online.map((w) => w.agentId), ...busy].filter((id) => id.startsWith('agent:pool-')))
+  const pending = Math.max(0, managedAlive - registered.size)
+  const leftover = items.map((_, j) => j).filter((j) => !workerOf.has(j))
+  const needed = leftover.filter((j) => spawnable[j]).length
+  const unservable = leftover
+    .filter((j) => !spawnable[j] && !online.some((w) => fits(w, items[j]!)))
+    .map((j) => {
+      const why = claimEligibility(items[j]!, spawn)
+      return { item: items[j]!, why: why as Extract<Eligibility, { ok: false }> }
+    })
+
+  const wouldSpawn = needed > pending && managedAlive < maxWorkers
+  if (blocked !== null) {
+    return { action: probeDue && wouldSpawn ? 'probe' : `blocked-${blocked}`, unservable }
+  }
+  return { action: wouldSpawn ? 'spawn' : 'wait', unservable }
 }
 
 /**
@@ -235,6 +281,9 @@ export class WorkerPool {
   /** Non-null → no spawning (except crash-block probes). 'static' blocks stay until restart. */
   private blockedReason: string | null = null
   private blockedKind: 'static' | 'crash' | null = null
+  private unservable: PoolStatus['unservable'] = []
+  /** taskId + explanation already noted on the record (advisory de-duplication). */
+  private readonly notedUnservable = new Set<string>()
 
   constructor(opts: WorkerPoolOptions) {
     this.config = opts.config
@@ -258,20 +307,115 @@ export class WorkerPool {
   tick(): void {
     if (!this.config.pool.enabled || this.stopped) return
     const demand = this.store.demandSummary(this.config.project)
-    const online = this.store.listWorkers().filter((w) => w.status === 'online')
+    const online: Claimant[] = this.store
+      .listWorkers()
+      .filter((w) => w.status === 'online')
+      .map((w) => ({
+        agentId: w.id,
+        roles: w.roles,
+        roleVersions: isStringRecord(w.meta['roleVersions']) ? w.meta['roleVersions'] : undefined,
+        projects: isStringArray(w.meta['projects']) ? w.meta['projects'] : undefined,
+        allowSelfVerify: this.config.allowSelfVerify,
+      }))
     const probeDue = this.blockedKind === 'crash' && this.breaker.probeDue(Date.now())
-    const decision = decidePoolAction(
-      demand,
-      online,
-      this.managed.size,
-      this.config.pool.maxWorkers,
+    const plan = decidePoolAction(
+      {
+        items: demand.items,
+        online,
+        busyAgents: demand.busyAgents,
+        managedAlive: this.managed.size,
+        maxWorkers: this.config.pool.maxWorkers,
+        spawn: this.spawnProfile(),
+      },
       this.blockedReason,
       probeDue
     )
+    this.noteUnservable(plan.unservable)
+    const decision = plan.action
     if (decision !== 'spawn' && decision !== 'probe') return
     if (!this.runnerPreflight()) return
     if (decision === 'probe') this.breaker.beginProbe()
     this.spawnWorker(decision === 'probe')
+  }
+
+  /** Roles a spawned worker requests (pool.roles, 'all' = every catalog role). */
+  private requestedRoles(): string[] {
+    return this.config.pool.roles === 'all'
+      ? this.catalog.listRoles().map((r) => r.config.name)
+      : [...this.config.pool.roles]
+  }
+
+  /**
+   * The worker a spawn would start, as the claim guards see it: the requested
+   * roles the catalog actually has (a worker releases a claim for a role its
+   * catalog lacks), at the catalog's versions, serving this project. The id is
+   * fresh, so it never delivered anything.
+   */
+  private spawnProfile(): Claimant {
+    const roleVersions: Record<string, string> = {}
+    for (const name of this.requestedRoles()) {
+      const role = this.catalog.getRole(name)
+      if (role) roleVersions[name] = role.version
+    }
+    return {
+      agentId: 'agent:pool-next',
+      roles: Object.keys(roleVersions),
+      roleVersions,
+      projects: [this.config.project],
+      allowSelfVerify: this.config.allowSelfVerify,
+    }
+  }
+
+  /** Say, on the status and once per task on the record, what would let a pool worker take each job. */
+  private noteUnservable(entries: PoolPlan['unservable']): void {
+    this.unservable = entries.map(({ item, why }) => {
+      const missing = this.explain(item, why)
+      const key = `${item.taskId}:${missing}`
+      if (!this.notedUnservable.has(key)) {
+        this.notedUnservable.add(key)
+        try {
+          this.store.appendNote(item.taskId, ACTOR, missing)
+        } catch (err) {
+          if (!this.stopped) console.error('[maop] pool note failed:', err instanceof Error ? err.message : err)
+        }
+      }
+      return {
+        taskId: item.taskId,
+        title: this.store.getTask(item.taskId)?.title ?? item.taskId,
+        step: item.step,
+        role: item.role,
+        missing,
+      }
+    })
+  }
+
+  private explain(item: ClaimCandidate, why: Extract<Eligibility, { ok: false }>): string {
+    const lead = `No worker can take the ${item.step} step (role ${item.role}): `
+    const startOne = `or start a worker by hand that runs it`
+    switch (why.reason) {
+      case 'role': {
+        if (!this.catalog.getRole(item.role) && item.role !== PLANNER_ROLE) {
+          return lead + `role ${item.role} is not in the catalog at ${this.config.catalogDir}. Add the role there, ${startOne}.`
+        }
+        if (!this.catalog.getRole(item.role)) {
+          return lead + `the catalog at ${this.config.catalogDir} has no ${item.role} role, so pool workers cannot plan. Add it.`
+        }
+        const roles = this.config.pool.roles === 'all' ? 'all' : this.config.pool.roles.join(', ')
+        return lead + `pool workers run pool.roles (${roles}) in maop.config.json, which leaves out ${item.role}. Add it to pool.roles, ${startOne}.`
+      }
+      case 'pin': {
+        const current = this.catalog.getRole(item.role)?.version.slice(0, 12) ?? 'none'
+        return (
+          lead +
+          `role ${item.role} is pinned at version ${item.pinnedVersion?.slice(0, 12)} but the catalog has ${current}. ` +
+          `Approve the current version with 'maop roles pin ${item.role}', or restore the pinned one.`
+        )
+      }
+      case 'project':
+        return lead + `pool workers serve project ${this.config.project}, not ${item.project}.`
+      case 'self_verify':
+        return lead + why.detail
+    }
   }
 
   /**
@@ -308,14 +452,15 @@ export class WorkerPool {
     // matches managed workers does so by the 'agent:pool-' prefix, which the
     // suffix preserves.
     const workerId = `pool-${this.counter}-${randomBytes(2).toString('hex')}`
-    const roles =
-      this.config.pool.roles === 'all'
-        ? this.catalog.listRoles().map((r) => r.config.name)
-        : this.config.pool.roles
+    const roles = this.requestedRoles()
     const args = [
       join(this.repoRoot, 'packages', 'harness', 'src', 'main.ts'),
       '--id', workerId,
       '--roles', roles.join(','),
+      // explicit, so the child serves this pool's project even when the
+      // orchestrator's config was overridden in memory (demos) or the file
+      // changed after the orchestrator loaded it
+      '--project', this.config.project,
       '--runner', this.config.pool.runner,
       '--poll', String(this.config.pool.pollMs),
       '--idle-exit', String(this.config.pool.idleStopMs),
@@ -498,8 +643,17 @@ export class WorkerPool {
       blocked: this.blockedReason,
       blockedKind: this.blockedKind,
       nextProbeAt: nextProbeMs === null ? null : new Date(nextProbeMs).toISOString(),
+      unservable: this.unservable,
     }
   }
+}
+
+function isStringArray(v: unknown): v is string[] {
+  return Array.isArray(v) && v.every((x) => typeof x === 'string')
+}
+
+function isStringRecord(v: unknown): v is Record<string, string> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v) && Object.values(v).every((x) => typeof x === 'string')
 }
 
 function sleepMs(ms: number): Promise<void> {

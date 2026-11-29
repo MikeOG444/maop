@@ -52,8 +52,8 @@ criteria. You never implement anything yourself.
 2. Decide: can one existing role execute this as-is? If so, return the plan with that
    role set and no children.
 3. Otherwise decompose into the smallest set of independent child tasks. Give each one
-   a title, outcome, role, acceptance criteria, and deps on sibling children where order
-   matters.
+   a title, outcome, owner, role, and acceptance criteria. Where order matters, give the
+   upstream child a \`key\` and list it in the downstream child's \`dependsOn\`.
 4. Return the decomposition in \`plan.children\` (and \`plan.role\` when the parent itself
    should be assigned a role) with status \`delivered\`.
 

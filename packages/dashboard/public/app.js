@@ -246,6 +246,18 @@ function poolPanel(p) {
   const blocked = p.blocked
     ? `<div class="rec" style="border-color:var(--attention);margin-top:8px"><b>Blocked:</b> ${esc(p.blocked)}</div>`
     : ''
+  // Work that no online worker and no worker the pool could start can take:
+  // starting more workers would not help, so say what configuration is missing.
+  const unservable = Array.isArray(p.unservable) && p.unservable.length
+    ? `<div class="rec" style="border-color:var(--attention);margin-top:8px">
+        <b>Waiting work no worker can take (${p.unservable.length})</b>
+        <ul class="crit-list">${p.unservable.map((u) => `
+          <li><button class="link" data-open-task="${esc(u.taskId)}">${esc(u.title)}</button>
+            <span class="chip">${esc(u.step)}</span> <span class="chip">${esc(u.role)}</span>
+            <div style="font-size:13px">${esc(u.missing)}</div></li>`).join('')}
+        </ul>
+      </div>`
+    : ''
   return `
   <div class="rec" style="margin-bottom:12px">
     <div class="rec-head">
@@ -253,8 +265,10 @@ function poolPanel(p) {
       <span class="chip" title="pool-managed workers running / limit">${managed}/${Number(p.maxWorkers)} managed</span>
       <span class="chip" title="runner spawned workers use">runner: ${esc(p.runner ?? '—')}</span>
       ${p.blocked ? `<span class="tag g-attention">blocked</span>` : ''}
+      ${unservable ? `<span class="tag g-attention">needs configuration</span>` : ''}
     </div>
     ${blocked}
+    ${unservable}
   </div>`
 }
 
@@ -442,7 +456,28 @@ function renderScope(scope) {
   ]))
 }
 
-function renderDelivery(d) {
+function renderLinks(a, linked) {
+  if (!Array.isArray(a.links) || !a.links.length) return ''
+  return `
+    <div style="margin-top:8px"><b>Finished work (${a.links.length})</b></div>
+    ${a.links.map((l) => {
+      const target = linked?.[l.deliveryId]
+      const content = target?.artifact?.content
+      return `
+      <div class="rec" style="margin-top:6px">
+        <div class="rec-head">
+          <button class="link" data-open-task="${esc(l.taskId)}">${esc(l.title)}</button>
+          <span class="pill pass" title="verification ${esc(l.verificationId)}">verified</span>
+          <span class="muted" style="font-size:12px">attempt ${Number(l.attempt)} · rev ${Number(l.revision)}</span>
+          <a class="mono" style="font-size:12px" href="${esc(l.href)}" target="_blank" rel="noopener">${esc(shortId(l.deliveryId))}</a>
+        </div>
+        <div>${esc(l.summary)}</div>
+        ${content ? `<pre style="white-space:pre-wrap;margin:6px 0 0">${esc(content)}</pre>` : ''}
+      </div>`
+    }).join('')}`
+}
+
+function renderDelivery(d, linked) {
   const a = d.artifact ?? { kind: 'none', summary: '' }
   const git = a.kind === 'git'
     ? kvRows([
@@ -471,6 +506,7 @@ function renderDelivery(d) {
     ${unresolved}
     ${d.evidence ? jsonDetails(d.evidence, 'evidence') : ''}
     ${a.kind === 'text' && a.content ? jsonDetails(a.content, 'content') : ''}
+    ${renderLinks(a, linked)}
   </div>`
 }
 
@@ -546,7 +582,7 @@ function relatedDecision(d) {
 }
 
 function renderDetail(data, cost) {
-  const { task: t, claims = [], deliveries = [], verifications = [], decisions = [], events = [], runs = [] } = data
+  const { task: t, claims = [], deliveries = [], verifications = [], decisions = [], events = [], runs = [], linkedDeliveries = {} } = data
   const actions = []
   if (!TERMINAL.has(t.state)) actions.push(`<button class="danger" data-task-action="cancel" data-id="${esc(t.id)}">Cancel</button>`)
   if (t.state === 'presented') actions.push(`<button class="primary" data-task-action="ack" data-id="${esc(t.id)}">Acknowledge</button>`)
@@ -597,7 +633,7 @@ function renderDetail(data, cost) {
     ${context ? `<h3 style="margin:10px 0 2px;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;border:none">Context</h3>${context}` : ''}
   `)}
 
-  ${deliveries.length ? section(`Deliveries (${deliveries.length})`, deliveries.map(renderDelivery).join('')) : ''}
+  ${deliveries.length ? section(`Deliveries (${deliveries.length})`, deliveries.map((d) => renderDelivery(d, linkedDeliveries)).join('')) : ''}
   ${verifications.length ? section(`Verifications (${verifications.length})`, verifications.map(renderVerification).join('')) : ''}
   ${decisions.length ? section(`Decisions (${decisions.length})`, decisions.map(relatedDecision).join('')) : ''}
   ${claims.length ? section(`Claims (${claims.length})`, renderClaims(claims)) : ''}

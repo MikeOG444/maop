@@ -97,3 +97,27 @@ describe('GET /api/metrics ?since= normalization', () => {
     expect(roles[0]!.role).toBe('implementer')
   })
 })
+
+describe('GET /api/deliveries/:id', () => {
+  it('returns the delivery with its task and the verifications of exactly that version, or 404', async () => {
+    const { Store: S, MaopConfigSchema: C } = await import('@maop/core')
+    const { createApp: make } = await import('./api.ts')
+    const s = new S(':memory:')
+    const t = s.createTask({ title: 'T', outcome: 'O', owner: 'human:m', role: 'implementer' }, 'human:m')
+    s.transition(t.id, ['tasked'], 'ready', 'test')
+    const exec = s.claimNext({ agentId: 'agent:w', roles: ['implementer'] })!
+    s.completeStep(exec.claim.token, { status: 'delivered', artifact: { kind: 'text', summary: 'S', content: 'C' } })
+    const ver = s.claimNext({ agentId: 'agent:v', roles: ['verifier'] })!
+    s.completeStep(ver.claim.token, { status: 'delivered', verification: { verdict: 'pass', criteria: [] } })
+    const app = make({ config: { ...C.parse({}), root: '/' }, store: s, catalog: { listRoles: () => [] } as never })
+    const d = s.latestDelivery(t.id)!
+    const res = await app.request(`/api/deliveries/${d.id}`)
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as Record<string, any>
+    expect(body.delivery.artifact.content).toBe('C')
+    expect(body.task).toEqual(expect.objectContaining({ id: t.id, title: 'T' }))
+    expect(body.verifications.map((v: { verdict: string }) => v.verdict)).toEqual(['pass'])
+    expect((await app.request('/api/deliveries/d_missing')).status).toBe(404)
+    s.close()
+  })
+})

@@ -130,14 +130,33 @@ export function createApp(opts: ApiOptions): Hono {
     const id = c.req.param('id')
     const task = store.getTask(id)
     if (!task) return c.json({ error: 'not found' }, 404)
+    const deliveries = store.listDeliveries(id)
+    // the linked children's verified versions, so the parent view can show the finished work itself
+    const linked: Record<string, unknown> = {}
+    for (const d of deliveries) {
+      for (const link of d.artifact.links ?? []) linked[link.deliveryId] = store.getDelivery(link.deliveryId) ?? null
+    }
     return c.json({
       task,
       claims: store.listClaims(id),
-      deliveries: store.listDeliveries(id),
+      deliveries,
+      linkedDeliveries: linked,
       verifications: store.listVerifications(id),
       decisions: store.listDecisions({ taskId: id }),
       events: store.listEvents({ taskId: id, limit: 500 }),
       runs: store.listRuns({ taskId: id, limit: 20 }),
+    })
+  })
+
+  // One exact delivered version, the target of a parent delivery's links.
+  app.get('/api/deliveries/:id', (c) => {
+    const delivery = store.getDelivery(c.req.param('id'))
+    if (!delivery) return c.json({ error: 'not found' }, 404)
+    const task = store.getTask(delivery.taskId)
+    return c.json({
+      delivery,
+      task: task ? { id: task.id, title: task.title, project: task.project, state: task.state, parentId: task.parentId ?? null } : null,
+      verifications: store.listVerifications(delivery.taskId).filter((v) => v.deliveryId === delivery.id),
     })
   })
 
@@ -224,7 +243,7 @@ export function createApp(opts: ApiOptions): Hono {
   // PoolStatus when a pool exists. Without one (pool disabled, or an app
   // constructed without the orchestrator) the response keeps the SAME shape
   // with inert values: { enabled:false, maxWorkers:0, runner:null, managed:[],
-  // blocked:null, blockedKind:null, nextProbeAt:null } — clients never need a
+  // blocked:null, blockedKind:null, nextProbeAt:null, unservable:[] } — clients never need a
   // second schema for "pool off".
   app.get('/api/pool', (c) =>
     c.json(
@@ -238,6 +257,7 @@ export function createApp(opts: ApiOptions): Hono {
             blocked: null,
             blockedKind: null,
             nextProbeAt: null,
+            unservable: [],
           }
     )
   )

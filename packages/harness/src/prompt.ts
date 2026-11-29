@@ -1,4 +1,4 @@
-import type { Assignment, Delivery, PinnedRole, VerificationRecord } from '@maop/core'
+import { PLANNER_ROLE, type Assignment, type Delivery, type PinnedRole, type VerificationRecord } from '@maop/core'
 
 /**
  * Extra shared-record material the Worker queries and passes in, keeping this
@@ -14,6 +14,28 @@ export interface PromptExtras {
   priorVerifications?: VerificationRecord[]
   /** For verify steps: the delivery being verified. */
   deliveryToVerify?: Delivery
+  /** For planning: the catalog roles a plan may assign. */
+  availableRoles?: { name: string; description: string }[]
+}
+
+function planningContract(roles: { name: string; description: string }[]): string[] {
+  return [
+    'You are PLANNING this task. Return status "delivered" with a `plan` object: { children: [...], role, notes? }.',
+    'Set plan.role (required): the role that closes out this parent task after every child is verified.',
+    '',
+    'Each entry in plan.children is a task with these fields:',
+    '- title, outcome (what done means, in prose), role, acceptanceCriteria: [string]',
+    '- owner: copy the accountable owner of this task. A child without an owner is never dispatched.',
+    "- context: a child sees only its own spec, so copy in every context reference it needs (such as this task's doc: path).",
+    "- project: leave it out; children inherit this task's project.",
+    '- "key": a short plan-local name, such as "a".',
+    '- "dependsOn": keys of sibling children whose verified output this child consumes. Do not write task ids; they do not exist yet.',
+    '',
+    'Children without a dependency between them run in parallel. Add a dependency only when one child consumes the other\'s output.',
+    'Each child runs in its own empty workspace unless it has a repository in scope. A dependent child receives the artifact summary and inline content of each dependency, so ask for text deliverables to be returned in artifact.content.',
+    '',
+    ...(roles.length ? ['Available roles:', ...roles.map((r) => `- ${r.name}: ${r.description}`)] : []),
+  ]
 }
 
 const FENCE = '```'
@@ -33,6 +55,9 @@ function renderDelivery(d: Delivery): string[] {
   if (d.artifact.commit) lines.push(`  - Commit: ${d.artifact.commit}`)
   if (d.artifact.paths?.length) lines.push(`  - Paths: ${d.artifact.paths.join(', ')}`)
   if (d.artifact.content) lines.push(`  - Content:`, indent(d.artifact.content, '    '))
+  for (const l of d.artifact.links ?? []) {
+    lines.push(`  - Includes verified work: "${l.title}" (task ${l.taskId}, delivery ${l.deliveryId}, attempt ${l.attempt}) — ${l.summary}`)
+  }
   for (const c of d.checks) lines.push(`  - Check "${c.name}": ${c.status}${c.detail ? ` — ${c.detail}` : ''}`)
   if (d.unresolved.length) lines.push(`  - Unresolved: ${d.unresolved.join('; ')}`)
   if (d.evidence) lines.push(`  - Evidence: ${d.evidence}`)
@@ -170,6 +195,10 @@ export function buildPrompt(assignment: Assignment, role: PinnedRole, extras: Pr
     )))
   }
 
+  if (step === 'execute' && claim.role === PLANNER_ROLE) {
+    lines.push(...section('Your step: plan', planningContract(extras.availableRoles ?? [])))
+  }
+
   if (step === 'verify') {
     const verifyLines = [
       'You are VERIFYING a delivery, not fixing it. Do not modify the deliverable.',
@@ -182,7 +211,7 @@ export function buildPrompt(assignment: Assignment, role: PinnedRole, extras: Pr
       verifyLines.push(...renderDelivery(extras.deliveryToVerify))
     }
     lines.push(...section('Your step: verify', verifyLines))
-  } else {
+  } else if (claim.role !== PLANNER_ROLE) {
     lines.push(...section('Your step: execute', [
       'Do the work described above, within scope, until the acceptance criteria are met or you hit a boundary.',
       'Save resumable progress in the `checkpoint` field of your outcome so a replacement worker can pick up where you stopped.',

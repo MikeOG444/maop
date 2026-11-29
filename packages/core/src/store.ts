@@ -2,9 +2,11 @@ import Database from 'better-sqlite3'
 import { createHash, randomBytes } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { claimEligibility, type ClaimCandidate } from './eligibility.ts'
 import { newId, nowIso } from './ids.ts'
 import { SCHEMA_SQL, SCHEMA_VERSION } from './schema.ts'
 import {
+  type ArtifactLink,
   type Assignment,
   type Claim,
   type Decision,
@@ -14,6 +16,7 @@ import {
   EVENT,
   type EventRecord,
   type ExternalAction,
+  orderPlanChildren,
   type ParsedWorkerOutcome,
   PLANNER_ROLE,
   type PurgeResult,
@@ -542,12 +545,18 @@ export class Store {
     let verifyClaimable = 0
     const roles = new Set<string>()
     const verifyDeliverers: Record<string, string> = {}
+    const items: ClaimCandidate[] = []
+    const pins = new Map(this.listRolePins().map((p) => [p.name, p.version]))
+    const item = (task: Task, step: 'execute' | 'verify', role: string, deliveredBy: string | null) =>
+      items.push({ taskId: task.id, project: task.project, step, role, deliveredBy, pinnedVersion: pins.get(role) ?? null })
     for (const task of candidates) {
       if (task.state === 'delivered') {
         if (activeClaim.get(task.id, 'verify')) continue
         verifyClaimable += 1
         roles.add(task.verifyRole)
-        verifyDeliverers[task.id] = this.latestDelivery(task.id)?.createdBy ?? ''
+        const deliveredBy = this.latestDelivery(task.id)?.createdBy ?? null
+        verifyDeliverers[task.id] = deliveredBy ?? ''
+        item(task, 'verify', task.verifyRole, deliveredBy)
       } else {
         // deps gate real execution only: the planner can plan while deps run
         if (task.state === 'ready' && !this.depsSatisfied(task)) continue
@@ -557,9 +566,14 @@ export class Store {
         if (activeClaim.get(task.id, 'execute')) continue
         executeClaimable += 1
         roles.add(role)
+        item(task, 'execute', role, null)
       }
     }
-    return { executeClaimable, verifyClaimable, rolesNeeded: [...roles], verifyDeliverers }
+    // deliberately not project-filtered: a worker busy elsewhere is still busy
+    const busyAgents = (
+      this.db.prepare(`SELECT DISTINCT agent_id FROM claims WHERE status = 'active'`).all() as { agent_id: string }[]
+    ).map((r) => r.agent_id)
+    return { executeClaimable, verifyClaimable, rolesNeeded: [...roles], verifyDeliverers, busyAgents, items }
   }
 
   // -- claims ---------------------------------------------------------------
@@ -659,28 +673,28 @@ export class Store {
         if (step === 'execute' && task.state !== 'planning' && !this.depsSatisfied(task)) continue
         const role =
           task.state === 'planning' ? PLANNER_ROLE : step === 'verify' ? task.verifyRole : (task.role as string)
-        if (!roles.includes(role)) continue
-
-        // PIN GUARD: a pinned role requires the worker's reported version to be
-        // present and equal to the pin; otherwise skip this candidate.
-        const pin = pinnedVersion(role)
-        if (pin != null && req.roleVersions?.[role] !== pin) continue
-
-        // SELF-VERIFY GUARD (authority.md §4.3): the agent that recorded the
-        // latest delivery must not verify it. completeStep records deliveries
-        // with created_by = actor ?? claim.agentId, and the worker passes its
-        // own agentId as actor (packages/harness/src/worker.ts), so the
-        // comparison is agentId-to-agentId. The deployment flag
-        // (MaopConfig.allowSelfVerify, passed through req.allowSelfVerify)
-        // waives the rule; the waiver is recorded on the claim.created event.
-        let selfVerifyWaived = false
-        if (step === 'verify') {
-          const delivery = this.latestDelivery(task.id)
-          if (delivery && delivery.createdBy === req.agentId) {
-            if (!req.allowSelfVerify) continue
-            selfVerifyWaived = true
-          }
-        }
+        // ROLE, PIN and SELF-VERIFY GUARDS, shared with the worker pool
+        // (eligibility.ts). Pin: a pinned role requires the worker's reported
+        // version to equal the pin. Self-verify (authority.md §4.3): the agent
+        // that recorded the latest delivery must not verify it. completeStep
+        // records deliveries with created_by = actor ?? claim.agentId, and the
+        // worker passes its own agentId as actor, so the comparison is
+        // agentId-to-agentId. MaopConfig.allowSelfVerify (req.allowSelfVerify)
+        // waives it; the waiver is recorded on the claim.created event.
+        // Project membership is already enforced by the query above.
+        const verdict = claimEligibility(
+          {
+            taskId: task.id,
+            project: task.project,
+            step,
+            role,
+            deliveredBy: step === 'verify' ? (this.latestDelivery(task.id)?.createdBy ?? null) : null,
+            pinnedVersion: pinnedVersion(role),
+          },
+          { agentId: req.agentId, roles, roleVersions: req.roleVersions, allowSelfVerify: req.allowSelfVerify }
+        )
+        if (!verdict.ok) continue
+        const selfVerifyWaived = verdict.selfVerifyWaived
 
         // execute claims count against attempts; verify claims against the
         // task's own verify counter (so a failing verifier cannot loop forever)
@@ -968,11 +982,22 @@ export class Store {
       case 'delivered': {
         const isPlanning = claim.role === PLANNER_ROLE && outcome.plan
         if (isPlanning && outcome.plan) {
-          const childIds: string[] = []
-          for (const childSpec of outcome.plan.children) {
-            const child = this.createTask({ ...childSpec, parentId: task.id, project: childSpec.project ?? task.project }, who)
-            childIds.push(child.id)
+          // dependencies first, so a child is born with its sibling deps: it can
+          // never be routed or claimed in a state where they are missing
+          const specs = outcome.plan.children
+          const created: string[] = []
+          const idByKey = new Map<string, string>()
+          for (const i of orderPlanChildren(specs)) {
+            const { key, dependsOn, ...childSpec } = specs[i]!
+            const deps = [...new Set([...childSpec.deps, ...dependsOn.map((k) => idByKey.get(k)!)])]
+            const child = this.createTask(
+              { ...childSpec, deps, parentId: task.id, project: childSpec.project ?? task.project },
+              who
+            )
+            created[i] = child.id
+            if (key !== undefined) idByKey.set(key, child.id)
           }
+          const childIds = created
           const newDeps = [...new Set([...task.deps, ...childIds])]
           // refund the execute attempt: planning rounds must not consume the
           // execution retry budget (mirrors releaseClaim and scope_mismatch)
@@ -984,7 +1009,7 @@ export class Store {
           if (outcome.artifact) this.recordDelivery(claim, outcome, who)
           return 'planned'
         }
-        this.recordDelivery(claim, outcome, who)
+        this.recordDelivery(claim, outcome, who, { rollUp: true })
         // the step completed: its resume checkpoint is obsolete, and the new
         // delivery gets a fresh verification budget
         this.db.prepare(`DELETE FROM checkpoints WHERE task_id = ? AND step = 'execute'`).run(task.id)
@@ -1114,12 +1139,45 @@ export class Store {
     })
   }
 
-  private recordDelivery(claim: Claim, outcome: ParsedWorkerOutcome, who: string): void {
-    const artifact = outcome.artifact ?? { kind: 'none' as const, summary: outcome.notes ?? 'no artifact reported' }
+  /**
+   * One link per planned child of `taskId`, to the delivery the child's latest
+   * passing verification checked: the exact verified version.
+   */
+  private childLinks(taskId: string): ArtifactLink[] {
+    const links: ArtifactLink[] = []
+    for (const child of this.listTasks({ parentId: taskId, limit: 2000 })) {
+      const passing = this.listVerifications(child.id).filter((v) => v.verdict === 'pass' && v.deliveryId).at(-1)
+      const delivery = passing ? this.getDelivery(passing.deliveryId!) : undefined
+      if (!passing || !delivery) continue
+      links.push({
+        taskId: child.id,
+        title: child.title,
+        deliveryId: delivery.id,
+        verificationId: passing.id,
+        revision: delivery.revision,
+        attempt: delivery.attempt,
+        summary: delivery.artifact.summary,
+        href: `/api/deliveries/${delivery.id}`,
+      })
+    }
+    return links
+  }
+
+  private recordDelivery(claim: Claim, outcome: ParsedWorkerOutcome, who: string, opts: { rollUp?: boolean } = {}): void {
+    // links are the store's to write: drop any the agent supplied, then add the
+    // children's verified versions when this delivery closes out a parent
+    const { links: _ignored, ...reported } = outcome.artifact ?? { kind: 'none' as const, summary: outcome.notes ?? 'no artifact reported' }
+    const links = opts.rollUp ? this.childLinks(claim.taskId) : []
+    const artifact = links.length ? { ...reported, links } : reported
     this.db
       .prepare(`INSERT INTO deliveries(id, task_id, revision, attempt, artifact, checks, unresolved, evidence, created_by, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`)
       .run(newId('d'), claim.taskId, claim.revision, claim.attempt, J.str(artifact), J.str(outcome.checks), J.str(outcome.unresolved), outcome.evidence ?? null, who, nowIso())
     this.event(claim.taskId, EVENT.DELIVERY_RECORDED, who, { attempt: claim.attempt, artifactKind: artifact.kind, summary: artifact.summary })
+  }
+
+  getDelivery(id: string): Delivery | undefined {
+    const r = this.db.prepare(`SELECT * FROM deliveries WHERE id = ?`).get(id) as Record<string, unknown> | undefined
+    return r ? this.rowToDelivery(r) : undefined
   }
 
   latestDelivery(taskId: string): Delivery | undefined {

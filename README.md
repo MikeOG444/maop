@@ -78,6 +78,16 @@ Or watch a full lifecycle first, with no setup:
 npm run maop demo             # in-process: three tasks through the lifecycle
 npm run maop -- demo --pool   # zero workers: one released PRD; the pool starts, reuses and stops real workers
 ```
+To watch the same flow with real agents (makes model calls, takes several minutes, needs the `claude` runner), run the live demo from an empty directory outside this checkout:
+
+```bash
+MAOP=/path/to/maop
+mkdir -p /tmp/maop-live && cd /tmp/maop-live
+"$MAOP/node_modules/.bin/tsx" "$MAOP/packages/cli/src/main.ts" demo --live
+```
+
+It releases `examples/live-demo-prd.md` through `maop intake --dispatch`. It runs in a named project (`tidy-docs`). It passes only if every planned job stays in that project, the planner's own plan carries the dependencies, two jobs execute in parallel on different workers, every delivery is independently verified, the PRD task's delivery links the verified quickstart, command reference and FAQ and each link resolves to that version through the API, and every worker exits by itself.
+
 
 Keep the record useful over time:
 

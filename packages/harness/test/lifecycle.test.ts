@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Catalog } from '@maop/catalog'
 import type { MaopConfig, Store } from '@maop/core'
+import { Store as RealStore } from '@maop/core'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Worker } from '../src/worker.ts'
 
 /**
@@ -157,5 +161,49 @@ describe('Worker run-loop lifecycle', () => {
     expect(resolved).toBe(true)
     expect(tick).toHaveBeenCalledTimes(1)
     expect(store.markWorkerOffline).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('busy-worker liveness', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('keeps the workers row fresh during a long run, even under a long claim lease', async () => {
+    vi.useFakeTimers()
+    const workspacesDir = mkdtempSync(join(tmpdir(), 'maop-heartbeat-'))
+    const store = new RealStore(':memory:')
+    try {
+      const task = store.createTask(
+        { title: 'Long job', outcome: 'O', owner: 'human:mike', role: 'dev', scope: { mock: { delayMs: 60_000 } } },
+        'human:mike'
+      )
+      store.transition(task.id, ['tasked'], 'ready', 'test')
+      const worker = new Worker({
+        config: { ...config, leaseMs: 300_000, workspacesDir, catalogDir: workspacesDir } as MaopConfig,
+        store,
+        catalog: {
+          getRole: (name: string) => ({
+            version: '1',
+            dir: workspacesDir,
+            config: { name, timeoutMinutes: 5, skills: [], mcp: [], owns: [], handsOff: [], instructions: '' },
+          }),
+        } as unknown as Catalog,
+        roles: ['dev'],
+        runner: 'mock',
+        id: 'w-long',
+      })
+      store.upsertWorker({ id: 'agent:w-long', name: 'w-long', roles: ['dev'], runner: 'mock' })
+      const running = worker.tick()
+      await vi.advanceTimersByTimeAsync(45_000)
+      const beat = Date.parse(store.listWorkers()[0]!.heartbeatAt)
+      // the orchestrator marks a worker offline after 30s of silence
+      expect(Date.now() - beat).toBeLessThan(30_000)
+      await vi.advanceTimersByTimeAsync(20_000)
+      await running
+    } finally {
+      store.close()
+      rmSync(workspacesDir, { recursive: true, force: true })
+    }
   })
 })

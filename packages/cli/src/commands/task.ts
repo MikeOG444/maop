@@ -291,6 +291,10 @@ async function taskShow(argv: string[]): Promise<number> {
             : a.kind
         console.log(`  attempt ${d.attempt} by ${d.createdBy} ${dim(age(d.createdAt) + ' ago')}`)
         console.log(`    ${ref}: ${truncate(a.summary, 70)}`)
+        for (const l of a.links ?? []) {
+          console.log(`    includes ${bold(l.title)} ${dim(`${l.taskId} delivery ${l.deliveryId} (verified ${l.verificationId})`)}`)
+          console.log(`      ${truncate(l.summary, 70)}`)
+        }
         if (d.checks.length > 0) {
           console.log(`    checks: ${d.checks.map((c) => `${c.name}=${c.status}`).join('  ')}`)
         }

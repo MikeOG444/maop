@@ -25,7 +25,7 @@
 import { fileURLToPath } from 'node:url'
 import { serve } from '@hono/node-server'
 import type { Catalog } from '@maop/catalog'
-import type { MaopConfig, Store, Task } from '@maop/core'
+import { explainWaiting, workerClaimant, type MaopConfig, type Store, type Task } from '@maop/core'
 import { createApp } from './api.ts'
 import { WorkerPool } from './pool.ts'
 
@@ -53,6 +53,7 @@ export class Orchestrator {
   private readonly notedCapability = new Set<string>()
   private readonly notedPinMismatch = new Set<string>()
   private readonly notedVerifyStall = new Set<string>()
+  private readonly notedVersionUnreported = new Set<string>()
 
   constructor(opts: OrchestratorOptions) {
     this.config = opts.config
@@ -129,6 +130,28 @@ export class Orchestrator {
       this.noteVerifyStall(task)
     }
 
+    // i. claimable work that waits only on workers unable to report a pinned
+    // role's version: say so on the task, once per set of such workers
+    const online = store
+      .listWorkers()
+      .filter((w) => w.status === 'online')
+      .map((w) => workerClaimant(w, this.config.allowSelfVerify))
+    if (online.length) {
+      for (const item of store.demandSummary().items) {
+        const waiting = explainWaiting(item, online)
+        if (!waiting) continue
+        const key = `${item.taskId}:${item.step}:${waiting.workers.join(',')}`
+        if (this.notedVersionUnreported.has(key)) continue
+        this.notedVersionUnreported.add(key)
+        store.appendNote(
+          item.taskId,
+          ACTOR,
+          `${waiting.message}: ${waiting.workers.join(', ')} cannot claim the ${item.step} step because role ${item.role} ` +
+            `is pinned and the worker reports no version for it. Restart it on the current harness, or upgrade it.`
+        )
+      }
+    }
+
     // h. blocked tasks with a recorded revisitAt: deliberately out of v0.1
   }
 
@@ -201,7 +224,7 @@ export class Orchestrator {
    * `ready` resolves once the server is actually listening; a bind failure
    * (e.g. the port is busy) prints a one-line message and exits instead.
    */
-  start(): { stop(): Promise<void>; ready: Promise<void> } {
+  start(): { stop(): Promise<void>; ready: Promise<void>; port(): number | null } {
     const runTick = (): void => {
       try {
         this.tick()
@@ -261,9 +284,21 @@ export class Orchestrator {
         // caller can close the store only after every child-exit audit row
         // has been written.
         await pool?.stop()
-        server.close()
+        // server.close() alone stops accepting but leaves open connections up,
+        // and a dashboard's event stream never ends by itself: it would keep
+        // reading the store after the caller closes it. Drop them, and resolve
+        // only once the server is fully closed.
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve())
+          if ('closeAllConnections' in server) server.closeAllConnections()
+        })
       },
       ready,
+      /** The bound port once ready (config.port may be 0: any free port). */
+      port: () => {
+        const addr = server.address()
+        return addr && typeof addr === 'object' ? addr.port : null
+      },
     }
   }
 }

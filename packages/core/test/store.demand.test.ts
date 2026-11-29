@@ -31,12 +31,22 @@ function planningTask(store: Store, overrides: Parameters<typeof fullSpec>[0] = 
 }
 
 describe('demandSummary', () => {
+  it('names the agents holding an active claim, once each, whatever the project filter', () => {
+    readyTask(store, { project: 'elsewhere' })
+    const asg = claimExecute(store, ['implementer'], 'agent:busy')
+    expect(store.demandSummary('default').busyAgents).toEqual(['agent:busy'])
+    store.releaseClaim(asg.claim.token, 'agent:busy', 'test')
+    expect(store.demandSummary('default').busyAgents).toEqual([])
+  })
+
   it('empty store: all zeros, no roles, no deliverers', () => {
     expect(store.demandSummary()).toEqual({
       executeClaimable: 0,
       verifyClaimable: 0,
       rolesNeeded: [],
       verifyDeliverers: {},
+      busyAgents: [],
+      items: [],
     })
   })
 
@@ -82,6 +92,8 @@ describe('demandSummary', () => {
       verifyClaimable: 0,
       rolesNeeded: [],
       verifyDeliverers: {},
+      busyAgents: [],
+      items: [],
     })
 
     clearRunAfter(store, ready.id)
@@ -106,6 +118,19 @@ describe('demandSummary', () => {
     const d = store.demandSummary()
     expect(d.verifyClaimable).toBe(0)
     expect(d.verifyDeliverers).toEqual({})
+  })
+
+  it('lists each claimable item with its deliverer and the pin the claim guards check', () => {
+    const { task } = driveToDelivered(store, { title: 'Delivered' })
+    const ready = readyTask(store, { role: 'researcher' })
+    store.pinRole('researcher', 'v-approved', 'human:mike')
+    const byTask = new Map(store.demandSummary().items.map((i) => [i.taskId, i]))
+    expect(byTask.get(task.id)).toEqual({
+      taskId: task.id, project: 'default', step: 'verify', role: 'verifier', deliveredBy: 'agent:w1', pinnedVersion: null,
+    })
+    expect(byTask.get(ready.id)).toEqual({
+      taskId: ready.id, project: 'default', step: 'execute', role: 'researcher', deliveredBy: null, pinnedVersion: 'v-approved',
+    })
   })
 
   it('verifyClaimable uses the task verifyRole and maps the deliverer', () => {
@@ -155,6 +180,8 @@ describe('demandSummary', () => {
       verifyClaimable: 0,
       rolesNeeded: ['planner'],
       verifyDeliverers: {},
+      busyAgents: [],
+      items: [expect.objectContaining({ project: 'beta', step: 'execute', role: 'planner', deliveredBy: null })],
     })
 
     // no filter sees everything

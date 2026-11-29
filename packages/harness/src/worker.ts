@@ -12,6 +12,24 @@ import { prepareWorkspace } from './workspace.ts'
  */
 export const BACKSTOP_GRACE_MS = 30_000
 
+/**
+ * How often a busy worker refreshes its workers row. Must stay well inside the
+ * orchestrator's 30s offline cutoff, so it cannot follow the claim lease: at
+ * the default 5 min lease, leaseMs/3 is 100s.
+ */
+export const WORKER_HEARTBEAT_MS = 10_000
+
+/** Cap on each dependency's inline artifact content in a handoff prompt. */
+const DEP_CONTENT_MAX_CHARS = 12_000
+
+/** A dependency's inline deliverable: dependents run in other workspaces and cannot read it any other way. */
+function inlineContent(content: string | undefined): string {
+  if (!content) return ''
+  const body =
+    content.length > DEP_CONTENT_MAX_CHARS ? `${content.slice(0, DEP_CONTENT_MAX_CHARS)}\n[truncated]` : content
+  return '\n  Delivered content:\n' + body.split('\n').map((l) => '    ' + l).join('\n')
+}
+
 /** Largest delay Node's setTimeout honors; anything above is clamped to 1 ms. */
 const MAX_TIMEOUT_DELAY_MS = 2 ** 31 - 1
 
@@ -185,11 +203,18 @@ export class Worker {
 
     // Fencing: renew the lease at leaseMs/3; losing it means a replacement
     // may already be working — stop immediately (principle 8). Started BEFORE
-    // workspace prep: a slow clone must not let the lease lapse. The same tick
-    // heartbeats the worker row so a busy worker is not marked offline mid-run.
-    const heartbeat: ReturnType<typeof setInterval> = setInterval(() => {
+    // workspace prep: a slow clone must not let the lease lapse.
+    // The workers row beats on its own, faster timer so a busy worker is not
+    // marked offline mid-run.
+    const liveness = setInterval(() => {
       try {
         this.store.heartbeatWorker(this.agentId)
+      } catch (err) {
+        this.log(`worker heartbeat error (will retry): ${String(err)}`)
+      }
+    }, WORKER_HEARTBEAT_MS)
+    const heartbeat: ReturnType<typeof setInterval> = setInterval(() => {
+      try {
         if (!this.store.heartbeatClaim(token, this.leaseMs)) {
           this.log(`lease lost on ${task.id} — aborting run`)
           abort.abort(new Error('claim lease lost'))
@@ -230,11 +255,16 @@ export class Worker {
             continue
           }
           const delivery = this.store.latestDelivery(depId)
-          depSummaries.push(
-            `- ${dep.id} "${dep.title}" [${dep.state}] — ${delivery ? delivery.artifact.summary : 'no delivery recorded'}`
-          )
+          const line = `- ${dep.id} "${dep.title}" [${dep.state}] — ${delivery ? delivery.artifact.summary : 'no delivery recorded'}`
+          depSummaries.push(line + inlineContent(delivery?.artifact.content))
         }
         if (depSummaries.length) extras.depSummaries = depSummaries
+        if (claim.step === 'execute' && claim.role === PLANNER_ROLE) {
+          extras.availableRoles = this.catalog
+            .listRoles()
+            .filter((r) => r.config.name !== PLANNER_ROLE)
+            .map((r) => ({ name: r.config.name, description: r.config.description }))
+        }
         if (claim.step === 'verify') {
           extras.deliveryToVerify = this.store.latestDelivery(task.id)
         }
@@ -309,6 +339,7 @@ export class Worker {
       return true
     } finally {
       clearInterval(heartbeat)
+      clearInterval(liveness)
       this.active = null
     }
   }
@@ -336,11 +367,19 @@ export class Worker {
 
   /** Register, then poll the shared record until stop() is called. */
   async run(): Promise<void> {
+    // Registered so the pool can judge this worker with the same claim-time
+    // rules claimNext applies (packages/core/src/eligibility.ts).
+    const roleVersions: Record<string, string> = {}
+    for (const role of this.eligibleRoles()) {
+      const pinned = this.catalog.getRole(role)
+      if (pinned) roleVersions[role] = pinned.version
+    }
     this.store.upsertWorker({
       id: this.agentId,
       name: this.name,
       roles: this.requestedRoles,
       runner: this.runnerKind,
+      meta: { roleVersions },
       // project-membership guard (authority.md §3.3): registering the served
       // project(s) bounds every later claim by this agentId to that set
       projects: [this.config.project],

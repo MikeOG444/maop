@@ -1,3 +1,4 @@
+import { unreportedPinnedRoles, VERSION_UNREPORTED, workerClaimant } from '@maop/core'
 import { parseArgs } from '../args.ts'
 import { openContext } from '../context.ts'
 import { age, bold, table, truncate } from '../output.ts'
@@ -22,6 +23,7 @@ export async function cmdWorkers(argv: string[]): Promise<number> {
       console.log(`no workers registered — start one with 'npm run maop -- worker --roles planner,implementer,verifier'`)
       return 0
     }
+    const pins = new Map(store.listRolePins().map((p) => [p.name, p.version]))
     const rows = workers.map((w) => [
       w.id,
       truncate(w.name, 20),
@@ -29,8 +31,12 @@ export async function cmdWorkers(argv: string[]): Promise<number> {
       w.roles.join(','),
       w.runner,
       `${age(w.heartbeatAt)} ago`,
+      (() => {
+        const roles = unreportedPinnedRoles(workerClaimant(w), pins)
+        return roles.length ? `${VERSION_UNREPORTED} (pinned: ${roles.join(',')})` : ''
+      })(),
     ])
-    console.log(table(['id', 'name', 'status', 'roles', 'runner', 'heartbeat'], rows))
+    console.log(table(['id', 'name', 'status', 'roles', 'runner', 'heartbeat', 'note'], rows))
     return 0
   } finally {
     store.close()

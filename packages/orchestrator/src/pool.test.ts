@@ -17,7 +17,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { ChildProcess, spawn } from 'node:child_process'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { EVENT, MaopConfigSchema, Store, type DemandSummary, type MaopConfig } from '@maop/core'
+import { EVENT, MaopConfigSchema, Store, type Claimant, type ClaimCandidate, type MaopConfig } from '@maop/core'
 import { loadCatalog, scaffoldDefaultCatalog, type Catalog } from '@maop/catalog'
 import { createApp } from './api.ts'
 import {
@@ -28,73 +28,194 @@ import {
   PROBE_COOLDOWN_MAX_MS,
   PROBE_COOLDOWN_MS,
   WorkerPool,
+  type PoolView,
 } from './pool.ts'
 
 const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url))
 
-function demand(partial: Partial<DemandSummary> = {}): DemandSummary {
-  return { executeClaimable: 0, verifyClaimable: 0, rolesNeeded: [], verifyDeliverers: {}, ...partial }
+const ROLES = ['planner', 'implementer', 'verifier']
+const VERSIONS = { planner: 'v1', implementer: 'v1', verifier: 'v1' }
+
+/** What a freshly spawned pool worker would be: every role, current versions, this project. */
+const SPAWN: Claimant = { agentId: 'agent:pool-next', roles: ROLES, roleVersions: VERSIONS, projects: ['default'] }
+
+function item(partial: Partial<ClaimCandidate> = {}): ClaimCandidate {
+  return { taskId: 't_1', project: 'default', step: 'execute', role: 'implementer', deliveredBy: null, pinnedVersion: null, ...partial }
 }
+
+function worker(agentId: string, partial: Partial<Claimant> = {}): Claimant {
+  return { agentId, roles: ROLES, roleVersions: VERSIONS, projects: ['default'], ...partial }
+}
+
+function view(partial: Partial<PoolView> = {}): PoolView {
+  return { items: [], online: [], busyAgents: [], managedAlive: 0, maxWorkers: 2, spawn: SPAWN, ...partial }
+}
+
+const act = (v: PoolView, blocked: string | null = null, probeDue = false) => decidePoolAction(v, blocked, probeDue).action
 
 describe('decidePoolAction (pure spawn policy)', () => {
   it('spawns with zero workers online when any work is claimable (release a PRD with zero workers)', () => {
-    expect(decidePoolAction(demand({ executeClaimable: 1, rolesNeeded: ['planner'] }), [], 0, 2, null)).toBe('spawn')
+    expect(act(view({ items: [item({ role: 'planner' })] }))).toBe('spawn')
   })
 
-  it('spawns when claimable demand exceeds online capacity', () => {
-    const d = demand({ executeClaimable: 2, rolesNeeded: ['implementer'] })
-    expect(decidePoolAction(d, [{ id: 'agent:hand-1' }], 0, 2, null)).toBe('spawn')
+  it('spawns when claimable demand exceeds the idle workers', () => {
+    const v = view({ items: [item({ taskId: 't_1' }), item({ taskId: 't_2' })], online: [worker('agent:hand-1')] })
+    expect(act(v)).toBe('spawn')
   })
 
-  it('waits when demand fits the online capacity', () => {
-    const d = demand({ executeClaimable: 1, rolesNeeded: ['implementer'] })
-    expect(decidePoolAction(d, [{ id: 'agent:hand-1' }], 0, 2, null)).toBe('wait')
+  it('waits when an idle eligible worker covers the demand', () => {
+    expect(act(view({ items: [item()], online: [worker('agent:hand-1')] }))).toBe('wait')
   })
 
   it('waits when there is no demand at all', () => {
-    expect(decidePoolAction(demand(), [], 0, 2, null)).toBe('wait')
+    expect(act(view())).toBe('wait')
+  })
+
+  it('spawns when the only online worker is busy and another job is ready under the cap', () => {
+    // demand counts UNCLAIMED work only: the busy worker's own job has already
+    // left it, so counting that worker as capacity too would strand this job
+    const v = view({ items: [item()], online: [worker('agent:pool-1')], busyAgents: ['agent:pool-1'], managedAlive: 1 })
+    expect(act(v)).toBe('spawn')
+  })
+
+  it('waits for a ready job when an idle worker sits beside the busy one', () => {
+    const v = view({
+      items: [item()],
+      online: [worker('agent:pool-1'), worker('agent:pool-2')],
+      busyAgents: ['agent:pool-1'],
+      managedAlive: 2,
+      maxWorkers: 3,
+    })
+    expect(act(v)).toBe('wait')
+  })
+
+  it('does not mistake a busy managed worker that reads offline for a pending child', () => {
+    expect(act(view({ items: [item()], busyAgents: ['agent:pool-1'], managedAlive: 1 }))).toBe('spawn')
   })
 
   it('spawns for verify independence: the only online worker delivered the only verify-claimable task', () => {
-    const d = demand({ verifyClaimable: 1, rolesNeeded: ['verifier'], verifyDeliverers: { t_1: 'agent:pool-1' } })
-    // demand (1) does NOT exceed capacity (1), but the online worker cannot
-    // verify its own delivery — only a new worker unblocks the task.
-    expect(decidePoolAction(d, [{ id: 'agent:pool-1' }], 1, 2, null)).toBe('spawn')
+    const v = view({
+      items: [item({ step: 'verify', role: 'verifier', deliveredBy: 'agent:pool-1' })],
+      online: [worker('agent:pool-1')],
+      managedAlive: 1,
+    })
+    expect(act(v)).toBe('spawn')
   })
 
-  it('waits when an independent verifier is already online', () => {
-    const d = demand({ verifyClaimable: 1, rolesNeeded: ['verifier'], verifyDeliverers: { t_1: 'agent:pool-1' } })
-    expect(decidePoolAction(d, [{ id: 'agent:pool-1' }, { id: 'agent:hand-2' }], 1, 3, null)).toBe('wait')
+  it('spawns a verifier when the only IDLE worker delivered the work, even if a busy one did not', () => {
+    const v = view({
+      items: [item({ step: 'verify', role: 'verifier', deliveredBy: 'agent:pool-1' })],
+      online: [worker('agent:pool-1'), worker('agent:pool-2')],
+      busyAgents: ['agent:pool-2'],
+      managedAlive: 2,
+      maxWorkers: 3,
+    })
+    expect(act(v)).toBe('spawn')
+  })
+
+  it('waits when an independent verifier is already idle', () => {
+    const v = view({
+      items: [item({ step: 'verify', role: 'verifier', deliveredBy: 'agent:pool-1' })],
+      online: [worker('agent:pool-1'), worker('agent:hand-2')],
+      managedAlive: 1,
+      maxWorkers: 3,
+    })
+    expect(act(v)).toBe('wait')
+  })
+
+  describe('an idle worker that cannot take the job is not capacity', () => {
+    it.each([
+      ['runs other roles', worker('agent:hand-1', { roles: ['researcher'] })],
+      ['serves another project', worker('agent:hand-1', { projects: ['elsewhere'] })],
+      ['runs an unapproved version of a pinned role', worker('agent:hand-1', { roleVersions: { implementer: 'v0' } })],
+    ])('spawns when the idle worker %s', (_why, idle) => {
+      const v = view({ items: [item({ pinnedVersion: 'v1' })], online: [idle] })
+      expect(act(v)).toBe('spawn')
+    })
+
+    it('assigns idle workers where they fit: a narrow worker takes its job, a new worker covers the other', () => {
+      const v = view({
+        items: [item({ taskId: 't_impl' }), item({ taskId: 't_res', role: 'researcher' })],
+        online: [worker('agent:hand-1', { roles: ['researcher', 'implementer'] })],
+        spawn: { ...SPAWN, roles: ['implementer'] },
+      })
+      // matching hand-1 to the implementer job would leave the researcher job
+      // with nobody; the plan keeps hand-1 for the job only it can take
+      const plan = decidePoolAction(v, null, false)
+      expect(plan.action).toBe('spawn')
+      expect(plan.unservable).toEqual([])
+    })
+  })
+
+  describe('work no worker configuration can take', () => {
+    it('reports it instead of spawning a worker that could not take it either', () => {
+      const v = view({ items: [item({ role: 'designer' })] })
+      const plan = decidePoolAction(v, null, false)
+      expect(plan.action).toBe('wait')
+      expect(plan.unservable).toEqual([{ item: item({ role: 'designer' }), why: expect.objectContaining({ reason: 'role' }) }])
+    })
+
+    it('reports a pin the pool cannot satisfy', () => {
+      const v = view({ items: [item({ pinnedVersion: 'v-approved' })] })
+      expect(decidePoolAction(v, null, false).unservable[0]?.why).toEqual(expect.objectContaining({ reason: 'pin' }))
+    })
+
+    it('is not reported while some online worker, even a busy one, could take it later', () => {
+      const v = view({
+        items: [item({ role: 'designer' })],
+        online: [worker('agent:hand-1', { roles: ['designer'] })],
+        busyAgents: ['agent:hand-1'],
+      })
+      expect(decidePoolAction(v, null, false).unservable).toEqual([])
+    })
+
+    it('does not block spawning for the work the pool can serve', () => {
+      const plan = decidePoolAction(view({ items: [item({ taskId: 't_a', role: 'designer' }), item({ taskId: 't_b' })] }), null, false)
+      expect(plan.action).toBe('spawn')
+      expect(plan.unservable.map((u) => u.item.taskId)).toEqual(['t_a'])
+    })
   })
 
   it('never spawns past maxWorkers, whatever the demand', () => {
-    const d = demand({ executeClaimable: 10, verifyClaimable: 3, rolesNeeded: ['implementer'] })
-    expect(decidePoolAction(d, [{ id: 'agent:pool-1' }, { id: 'agent:pool-2' }], 2, 2, null)).toBe('wait')
+    const items = Array.from({ length: 10 }, (_, i) => item({ taskId: `t_${i}` }))
+    const v = view({ items, online: [worker('agent:pool-1'), worker('agent:pool-2')], busyAgents: ['agent:pool-1', 'agent:pool-2'], managedAlive: 2 })
+    expect(act(v)).toBe('wait')
   })
 
   it('passes a blocked reason through instead of spawning', () => {
-    const d = demand({ executeClaimable: 5 })
-    expect(decidePoolAction(d, [], 0, 2, 'runner unavailable: "claude" needs ANTHROPIC_API_KEY'))
+    expect(act(view({ items: [item()] }), 'runner unavailable: "claude" needs ANTHROPIC_API_KEY'))
       .toBe('blocked-runner unavailable: "claude" needs ANTHROPIC_API_KEY')
   })
 
   it('returns probe when blocked, the cooldown has elapsed, and an unblocked pool would spawn', () => {
-    const d = demand({ executeClaimable: 1, rolesNeeded: ['planner'] })
-    expect(decidePoolAction(d, [], 0, 2, 'crash backoff', true)).toBe('probe')
+    expect(act(view({ items: [item({ role: 'planner' })] }), 'crash backoff', true)).toBe('probe')
   })
 
   it('stays blocked when the probe is due but there is no demand', () => {
-    expect(decidePoolAction(demand(), [], 0, 2, 'crash backoff', true)).toBe('blocked-crash backoff')
+    expect(act(view(), 'crash backoff', true)).toBe('blocked-crash backoff')
   })
 
   it('stays blocked when the probe is due but the pool is at its cap', () => {
-    const d = demand({ executeClaimable: 5 })
-    expect(decidePoolAction(d, [], 2, 2, 'crash backoff', true)).toBe('blocked-crash backoff')
+    expect(act(view({ items: [item()], managedAlive: 2 }), 'crash backoff', true)).toBe('blocked-crash backoff')
   })
 
   it('stays blocked when the probe is not yet due, whatever the demand', () => {
-    const d = demand({ executeClaimable: 5 })
-    expect(decidePoolAction(d, [], 0, 2, 'crash backoff', false)).toBe('blocked-crash backoff')
+    expect(act(view({ items: [item()] }), 'crash backoff', false)).toBe('blocked-crash backoff')
+  })
+
+  it('counts an alive managed child without a workers row yet as capacity (no double-spawn)', () => {
+    expect(act(view({ items: [item({ role: 'planner' })], managedAlive: 1 }))).toBe('wait')
+  })
+
+  it('suppresses the verify-independence spawn while a fresh managed child is still registering', () => {
+    // the pending child has delivered nothing: it IS the independent verifier on its way
+    const v = view({
+      items: [item({ step: 'verify', role: 'verifier', deliveredBy: 'agent:hand-1' })],
+      online: [worker('agent:hand-1')],
+      managedAlive: 1,
+      maxWorkers: 3,
+    })
+    expect(act(v)).toBe('wait')
   })
 })
 
@@ -170,19 +291,6 @@ describe('CrashBreaker (clock-injected crash backoff state machine)', () => {
     expect(b.nextProbeAtMs()).toBe(PROBE_COOLDOWN_MS + 5 + PROBE_COOLDOWN_MS)
   })
 
-  it('counts an alive managed child without a workers row yet as capacity (no double-spawn)', () => {
-    // One child was just spawned (managedAlive 1) but has not heartbeated, so
-    // the workers table shows nobody online. Demand of 1 is already covered.
-    const d = demand({ executeClaimable: 1, rolesNeeded: ['planner'] })
-    expect(decidePoolAction(d, [], 1, 2, null)).toBe('wait')
-  })
-
-  it('suppresses the verify-independence spawn while a fresh managed child is still registering', () => {
-    // The pending child has delivered nothing: it IS the independent verifier
-    // already on its way, so spawning again would overshoot.
-    const d = demand({ verifyClaimable: 1, rolesNeeded: ['verifier'], verifyDeliverers: { t_1: 'agent:hand-1' } })
-    expect(decidePoolAction(d, [{ id: 'agent:hand-1' }], 1, 3, null)).toBe('wait')
-  })
 })
 
 describe('WorkerPool status + GET /api/pool', () => {
@@ -220,6 +328,7 @@ describe('WorkerPool status + GET /api/pool', () => {
       blocked: null,
       blockedKind: null,
       nextProbeAt: null,
+      unservable: [],
     })
     await pool.stop()
   })
@@ -237,6 +346,7 @@ describe('WorkerPool status + GET /api/pool', () => {
       blocked: null,
       blockedKind: null,
       nextProbeAt: null,
+      unservable: [],
     })
   })
 
@@ -447,6 +557,58 @@ describe('WorkerPool process paths (injected spawnFn)', () => {
     expect(pool.status().blocked).toBeNull()
     expect(pool.status().blockedKind).toBeNull()
     expect(pool.status().managed).toEqual([])
+  })
+
+  it('tick() starts a second worker for a ready job while the first is busy', () => {
+    const pool = makePool(() => new FakeChild(2500 + children.length))
+    addPlanningDemand()
+    pool.tick()
+    const first = `agent:${pool.status().managed[0]!.workerId}`
+    store.upsertWorker({ id: first, name: first, roles: ['planner'], runner: 'mock' })
+    expect(store.claimNext({ agentId: first, roles: ['planner'] })).not.toBeNull()
+    addPlanningDemand() // an independent job becomes ready
+    pool.tick()
+    expect(pool.status().managed).toHaveLength(2)
+    for (const child of children) child.close(0)
+  })
+
+  it('a ready job no pool worker could take is explained on status and the record, once, and spawns nothing', () => {
+    const config = { ...poolConfig(), pool: { ...poolConfig().pool, roles: ['planner', 'implementer'] } }
+    const pool = new WorkerPool({ config, store, catalog, repoRoot: REPO_ROOT, spawnFn: (() => {
+      throw new Error('must not spawn')
+    }) as unknown as typeof spawn })
+    const t = store.createTask({ title: 'Docs', outcome: 'O', owner: 'human:mike', role: 'tech-writer' }, 'human:mike')
+    store.transition(t.id, ['tasked'], 'ready', 'test')
+    pool.tick()
+    pool.tick()
+    const [entry] = pool.status().unservable
+    expect(entry).toEqual(expect.objectContaining({ taskId: t.id, title: 'Docs', step: 'execute', role: 'tech-writer' }))
+    expect(entry!.missing).toContain('tech-writer')
+    expect(entry!.missing).toContain('not in the catalog')
+    const notes = store.listEvents({ taskId: t.id, limit: 100 }).filter((e) => e.type === EVENT.NOTE)
+    expect(notes).toHaveLength(1)
+    expect(String(notes[0]!.data['text'])).toBe(entry!.missing)
+  })
+
+  it('explains a role the catalog has but pool.roles leaves out', () => {
+    const config = { ...poolConfig(), pool: { ...poolConfig().pool, roles: ['planner', 'implementer'] } }
+    const pool = new WorkerPool({ config, store, catalog, repoRoot: REPO_ROOT, spawnFn: (() => {
+      throw new Error('must not spawn')
+    }) as unknown as typeof spawn })
+    const t = store.createTask({ title: 'Check', outcome: 'O', owner: 'human:mike', role: 'verifier' }, 'human:mike')
+    store.transition(t.id, ['tasked'], 'ready', 'test')
+    pool.tick()
+    expect(pool.status().unservable[0]!.missing).toContain('pool.roles')
+  })
+
+  it('an idle hand-started worker for another role does not stop the pool starting one that can take the job', () => {
+    const pool = makePool(() => new FakeChild(2600 + children.length))
+    store.upsertWorker({ id: 'agent:hand-1', name: 'hand', roles: ['verifier'], runner: 'mock', projects: ['default'] })
+    const t = store.createTask({ title: 'Impl', outcome: 'O', owner: 'human:mike', role: 'implementer' }, 'human:mike')
+    store.transition(t.id, ['tasked'], 'ready', 'test')
+    pool.tick()
+    expect(children).toHaveLength(1)
+    for (const child of children) child.close(0)
   })
 
   it('managed ids are unique per spawn and keep the pool- prefix', () => {

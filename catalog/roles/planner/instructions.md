@@ -34,6 +34,8 @@ yourself about to edit code, stop: that work belongs in a child task.
    - Otherwise → decompose. Prefer few, independent children over many entangled
      ones. Every dependency you add is a serialization point; only add one when the
      downstream child genuinely consumes the upstream artifact.
+   Express an order between children with `key` on the upstream child and
+   `dependsOn: [<key>]` on the downstream one; task ids do not exist while you plan.
 3. Give each child criteria that are checkable from its delivered artifact alone
    ("`npx tsc --noEmit` passes", "endpoint returns 404 for missing id"), not vibes
    ("code is clean").

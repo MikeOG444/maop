@@ -68,7 +68,7 @@ The worker id is `pool-<n>-<xxxx>`: `<n>` a per-process counter, `<xxxx>` four l
 
 Online status itself is heartbeat-driven: the orchestrator's sweep marks workers with a stale heartbeat offline (`packages/orchestrator/src/orchestrator.ts`, `WORKER_OFFLINE_MS` = 30 s), so a dead worker stops counting as capacity within one sweep. A busy worker refreshes its row every 10 s (`worker.ts`, `WORKER_HEARTBEAT_MS`), independently of the claim lease, so a long run does not read as dead.
 
-A worker registered without `meta.roleVersions` (an older harness) is treated as reporting no version, which is what `claimNext` sees: it is not capacity for a pinned role.
+A worker registered without `meta.roleVersions` (an older harness) reports no version, which is what `claimNext` sees: it is not capacity for a pinned role, so the pool starts a replacement that reports the version when there is room. The dashboard says the old worker needs a restart or upgrade (role-catalog.md §5).
 
 - **An alive orphan counts as capacity.** A pool worker orphaned by a SIGKILLed orchestrator keeps polling and heartbeating until its own `--idle-exit`, so a new orchestrator's pool sees it online under the `agent:pool-` prefix and counts it. That is correct: the orphan really claims work from the same shared record, and discounting it would double-spawn against demand it is already serving. Spawn-unique ids (section 3) keep the orphan's row separate from any new worker's.
 

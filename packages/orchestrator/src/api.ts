@@ -4,7 +4,11 @@ import { fileURLToPath } from 'node:url'
 import { Hono, type Context } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import {
+  explainWaiting,
   TASK_STATES,
+  unreportedPinnedRoles,
+  VERSION_UNREPORTED,
+  workerClaimant,
   TaskSpecInputSchema,
   type MaopConfig,
   type Store,
@@ -136,8 +140,14 @@ export function createApp(opts: ApiOptions): Hono {
     for (const d of deliveries) {
       for (const link of d.artifact.links ?? []) linked[link.deliveryId] = store.getDelivery(link.deliveryId) ?? null
     }
+    const online = store
+      .listWorkers()
+      .filter((w) => w.status === 'online')
+      .map((w) => workerClaimant(w, opts.config.allowSelfVerify))
+    const item = store.demandSummary(task.project).items.find((i) => i.taskId === id)
     return c.json({
       task,
+      waitingOn: item ? explainWaiting(item, online) : null,
       claims: store.listClaims(id),
       deliveries,
       linkedDeliveries: linked,
@@ -238,7 +248,17 @@ export function createApp(opts: ApiOptions): Hono {
 
   // -- workers, events, roles ------------------------------------------------------
 
-  app.get('/api/workers', (c) => c.json(store.listWorkers()))
+  // needsUpgrade: pinned roles a worker runs but reports no version for — it
+  // cannot claim them until restarted or upgraded
+  app.get('/api/workers', (c) => {
+    const pins = new Map(store.listRolePins().map((p) => [p.name, p.version]))
+    return c.json(
+      store.listWorkers().map((w) => {
+        const roles = unreportedPinnedRoles(workerClaimant(w), pins)
+        return { ...w, needsUpgrade: roles.length ? { message: VERSION_UNREPORTED, roles } : null }
+      })
+    )
+  })
 
   // PoolStatus when a pool exists. Without one (pool disabled, or an app
   // constructed without the orchestrator) the response keeps the SAME shape

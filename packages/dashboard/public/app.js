@@ -292,7 +292,8 @@ async function renderWorkers(epoch) {
     <tbody>${workers.map((w) => `
       <tr>
         <td><span class="status-dot ${w.status === 'online' ? 'online' : ''}"></span>${esc(w.status)}</td>
-        <td>${esc(w.name)}${isPoolWorker(w.id) ? ` <span class="pill skipped" title="started and managed by the worker pool">pool</span>` : ''}</td>
+        <td>${esc(w.name)}${isPoolWorker(w.id) ? ` <span class="pill skipped" title="started and managed by the worker pool">pool</span>` : ''}
+          ${w.needsUpgrade ? `<div style="font-size:12px;color:var(--attention)">${esc(w.needsUpgrade.message)} (pinned: ${esc(w.needsUpgrade.roles.join(', '))})</div>` : ''}</td>
         <td class="mono" title="${esc(w.id)}">${esc(shortId(w.id))}</td>
         <td>${(w.roles ?? []).map((r) => `<span class="chip">${esc(r)}</span>`).join(' ')}</td>
         <td>${esc(w.runner)}</td>
@@ -613,6 +614,7 @@ function renderDetail(data, cost) {
   ${cost ? `<div class="muted cost-line">Cost: ${esc(fmtCost(cost.costUsd))} self / ${esc(fmtCost(cost.subtree?.costUsd))} subtree (${Number(cost.subtree?.runs ?? 0)} runs)</div>` : ''}
   ${actions.length ? `<div class="panel-actions">${actions.join('')}</div>` : ''}
   ${t.blockedReason ? `<div class="rec" style="border-color:var(--attention)"><b>Blocked:</b> ${esc(t.blockedReason)}</div>` : ''}
+  ${data.waitingOn ? `<div class="rec" style="border-color:var(--attention)"><b>Waiting:</b> ${esc(data.waitingOn.message)}: ${data.waitingOn.workers.map((id) => `<span class="mono">${esc(id)}</span>`).join(', ')}</div>` : ''}
 
   ${section('Spec', `
     ${kvRows([

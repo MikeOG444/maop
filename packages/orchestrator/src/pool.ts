@@ -20,6 +20,7 @@ import { delimiter, join } from 'node:path'
 import {
   claimEligibility,
   EVENT,
+  workerClaimant,
   newId,
   nowIso,
   PLANNER_ROLE,
@@ -310,13 +311,7 @@ export class WorkerPool {
     const online: Claimant[] = this.store
       .listWorkers()
       .filter((w) => w.status === 'online')
-      .map((w) => ({
-        agentId: w.id,
-        roles: w.roles,
-        roleVersions: isStringRecord(w.meta['roleVersions']) ? w.meta['roleVersions'] : undefined,
-        projects: isStringArray(w.meta['projects']) ? w.meta['projects'] : undefined,
-        allowSelfVerify: this.config.allowSelfVerify,
-      }))
+      .map((w) => workerClaimant(w, this.config.allowSelfVerify))
     const probeDue = this.blockedKind === 'crash' && this.breaker.probeDue(Date.now())
     const plan = decidePoolAction(
       {
@@ -411,6 +406,9 @@ export class WorkerPool {
           `Approve the current version with 'maop roles pin ${item.role}', or restore the pinned one.`
         )
       }
+      case 'version_unreported':
+        // a spawned worker reports the catalog's versions, so this means the catalog lacks the role
+        return lead + `the catalog at ${this.config.catalogDir} has no version of role ${item.role} to report.`
       case 'project':
         return lead + `pool workers serve project ${this.config.project}, not ${item.project}.`
       case 'self_verify':
@@ -646,14 +644,6 @@ export class WorkerPool {
       unservable: this.unservable,
     }
   }
-}
-
-function isStringArray(v: unknown): v is string[] {
-  return Array.isArray(v) && v.every((x) => typeof x === 'string')
-}
-
-function isStringRecord(v: unknown): v is Record<string, string> {
-  return typeof v === 'object' && v !== null && !Array.isArray(v) && Object.values(v).every((x) => typeof x === 'string')
 }
 
 function sleepMs(ms: number): Promise<void> {

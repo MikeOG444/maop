@@ -1,4 +1,7 @@
-import type { Step } from './types.ts'
+import type { Step, WorkerInfo } from './types.ts'
+
+/** What the dashboard says when a job waits only on workers that cannot report a pinned role's version. */
+export const VERSION_UNREPORTED = 'Worker needs restart or upgrade to report its role version'
 
 /** One claim the store could hand out right now, as the eligibility rules see it. */
 export interface ClaimCandidate {
@@ -26,7 +29,7 @@ export interface Claimant {
 
 export type Eligibility =
   | { ok: true; selfVerifyWaived: boolean }
-  | { ok: false; reason: 'role' | 'pin' | 'project' | 'self_verify'; detail: string }
+  | { ok: false; reason: 'role' | 'pin' | 'version_unreported' | 'project' | 'self_verify'; detail: string }
 
 /**
  * The claim-time guards (role, pin, project membership, no self-verification;
@@ -41,10 +44,14 @@ export function claimEligibility(c: ClaimCandidate, who: Claimant): Eligibility 
   }
   if (c.pinnedVersion != null && who.roleVersions?.[c.role] !== c.pinnedVersion) {
     const has = who.roleVersions?.[c.role]
+    // A worker that reports no version is not assumed to run the approved one.
+    if (has === undefined) {
+      return { ok: false, reason: 'version_unreported', detail: `reports no version for pinned role ${c.role}` }
+    }
     return {
       ok: false,
       reason: 'pin',
-      detail: `role ${c.role} is pinned at ${c.pinnedVersion.slice(0, 12)} but this worker runs ${has ? has.slice(0, 12) : 'no reported version'}`,
+      detail: `role ${c.role} is pinned at ${c.pinnedVersion.slice(0, 12)} but this worker runs ${has.slice(0, 12)}`,
     }
   }
   if (who.projects !== undefined && !who.projects.includes(c.project)) {
@@ -55,4 +62,46 @@ export function claimEligibility(c: ClaimCandidate, who: Claimant): Eligibility 
     return { ok: true, selfVerifyWaived: true }
   }
   return { ok: true, selfVerifyWaived: false }
+}
+
+/**
+ * A registered worker as the claim guards see it: the role versions it
+ * registered (meta.roleVersions; absent for harnesses that predate reporting)
+ * and the projects it serves (meta.projects; absent = unrestricted).
+ */
+export function workerClaimant(w: WorkerInfo, allowSelfVerify = false): Claimant {
+  const versions = w.meta['roleVersions']
+  const projects = w.meta['projects']
+  return {
+    agentId: w.id,
+    roles: w.roles,
+    roleVersions:
+      typeof versions === 'object' && versions !== null && !Array.isArray(versions) && Object.values(versions).every((v) => typeof v === 'string')
+        ? (versions as Record<string, string>)
+        : undefined,
+    projects: Array.isArray(projects) && projects.every((p) => typeof p === 'string') ? (projects as string[]) : undefined,
+    allowSelfVerify,
+  }
+}
+
+/** Pinned roles this worker runs but reports no version for. */
+export function unreportedPinnedRoles(w: Claimant, pins: ReadonlyMap<string, string>): string[] {
+  return w.roles.filter((r) => pins.has(r) && w.roleVersions?.[r] === undefined)
+}
+
+/**
+ * Why a claimable job is waiting, when the reason is that every online worker
+ * that could otherwise take it cannot report the pinned role's version. Null
+ * when some online worker can take the job, or when the blocker is anything
+ * else (those are explained elsewhere: the pool's unservable list, capability
+ * notes).
+ */
+export function explainWaiting(
+  c: ClaimCandidate,
+  online: readonly Claimant[]
+): { message: typeof VERSION_UNREPORTED; workers: string[] } | null {
+  const verdicts = online.map((w) => ({ w, e: claimEligibility(c, w) }))
+  if (verdicts.some((v) => v.e.ok)) return null
+  const stale = verdicts.filter((v) => !v.e.ok && v.e.reason === 'version_unreported').map((v) => v.w.agentId)
+  return stale.length ? { message: VERSION_UNREPORTED, workers: stale } : null
 }

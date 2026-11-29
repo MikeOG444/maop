@@ -25,7 +25,7 @@
 import { fileURLToPath } from 'node:url'
 import { serve } from '@hono/node-server'
 import type { Catalog } from '@maop/catalog'
-import type { MaopConfig, Store, Task } from '@maop/core'
+import { explainWaiting, workerClaimant, type MaopConfig, type Store, type Task } from '@maop/core'
 import { createApp } from './api.ts'
 import { WorkerPool } from './pool.ts'
 
@@ -53,6 +53,7 @@ export class Orchestrator {
   private readonly notedCapability = new Set<string>()
   private readonly notedPinMismatch = new Set<string>()
   private readonly notedVerifyStall = new Set<string>()
+  private readonly notedVersionUnreported = new Set<string>()
 
   constructor(opts: OrchestratorOptions) {
     this.config = opts.config
@@ -127,6 +128,28 @@ export class Orchestrator {
     // (runs after f so this tick's stale-heartbeat workers already read offline)
     for (const task of store.listTasks({ state: 'delivered' })) {
       this.noteVerifyStall(task)
+    }
+
+    // i. claimable work that waits only on workers unable to report a pinned
+    // role's version: say so on the task, once per set of such workers
+    const online = store
+      .listWorkers()
+      .filter((w) => w.status === 'online')
+      .map((w) => workerClaimant(w, this.config.allowSelfVerify))
+    if (online.length) {
+      for (const item of store.demandSummary().items) {
+        const waiting = explainWaiting(item, online)
+        if (!waiting) continue
+        const key = `${item.taskId}:${item.step}:${waiting.workers.join(',')}`
+        if (this.notedVersionUnreported.has(key)) continue
+        this.notedVersionUnreported.add(key)
+        store.appendNote(
+          item.taskId,
+          ACTOR,
+          `${waiting.message}: ${waiting.workers.join(', ')} cannot claim the ${item.step} step because role ${item.role} ` +
+            `is pinned and the worker reports no version for it. Restart it on the current harness, or upgrade it.`
+        )
+      }
     }
 
     // h. blocked tasks with a recorded revisitAt: deliberately out of v0.1

@@ -21,6 +21,7 @@ import {
 import type { Catalog } from '@maop/catalog'
 import type { WorkerPool } from './pool.ts'
 import { listPrds, prdProgress, ProgressContext } from './progress.ts'
+import { localOnly } from './api.guard.ts'
 import { mountMetricsRoutes } from './api.metrics.ts'
 import { mountCleanupApi } from './api.cleanup.ts'
 import { archivedProjects, inView, RECENT_MS, scopeNeedsYou, scopeTasks, viewScope } from './history.ts'
@@ -94,6 +95,8 @@ function inProject<T extends { task: { id: string } | null }>(store: Store, item
 export function createApp(opts: ApiOptions): Hono {
   const { store, catalog, pool } = opts
   const app = new Hono()
+  // every API request must come from this machine's own origin (api.guard.ts)
+  app.use('/api/*', localOnly)
   const progress = () => new ProgressContext(store, opts.config, pool)
   const delivery = opts.delivery ?? new ProjectDelivery({ store, config: opts.config })
 

@@ -20,6 +20,7 @@ import {
 } from '@maop/core'
 import type { Catalog } from '@maop/catalog'
 import type { WorkerPool } from './pool.ts'
+import { listPrds, prdProgress, ProgressContext } from './progress.ts'
 
 export interface ApiOptions {
   config: MaopConfig
@@ -81,6 +82,7 @@ function serveStatic(reqPath: string): Response | null {
 export function createApp(opts: ApiOptions): Hono {
   const { store, catalog, pool } = opts
   const app = new Hono()
+  const progress = () => new ProgressContext(store, opts.config, pool)
 
   app.onError((err, c) => {
     // JSON errors only; never leak a stack trace to the client
@@ -103,9 +105,13 @@ export function createApp(opts: ApiOptions): Hono {
       n: number
     }
     const workers = store.listWorkers()
+    const acks = store.db.prepare(`SELECT COUNT(*) AS n FROM tasks WHERE state = 'presented' AND requires_ack = 1`).get() as { n: number }
     return c.json({
       tasksByState,
       pendingDecisions: pending.n,
+      awaitingAck: acks.n,
+      // everything that needs the owner: decisions plus required acknowledgments
+      needsYou: pending.n + acks.n,
       workers: { online: workers.filter((w) => w.status === 'online').length, total: workers.length },
     })
   })
@@ -154,8 +160,14 @@ export function createApp(opts: ApiOptions): Hono {
       .map((w) => workerClaimant(w, opts.config.allowSelfVerify))
     const item = store.demandSummary(task.project).items.find((i) => i.taskId === id)
     const gaps = store.handoffGaps(task)
+    const ctx = progress()
+    const parent = task.parentId ? store.getTask(task.parentId) : undefined
     return c.json({
       task,
+      status: ctx.explain(task),
+      prerequisites: ctx.prerequisites(task),
+      parent: parent ? { id: parent.id, title: parent.title, state: parent.state } : null,
+      prd: ctx.prdOf(task),
       handoff: { ready: gaps.length === 0, gaps },
       waitingOn: item ? explainWaiting(item, online) : null,
       claims: store.listClaims(id),
@@ -188,6 +200,30 @@ export function createApp(opts: ApiOptions): Hono {
   })
 
   app.get('/api/trees', (c) => c.json(listTrees(store)))
+
+  // -- owner progress view ------------------------------------------------------
+
+  // The Board in one read: every task with why it stands where it does, the
+  // PRDs it belongs to, what needs the owner, and any pool problem.
+  app.get('/api/board', (c) => {
+    const ctx = progress()
+    // newest first under the cap, so recent work is never the part that drops off
+    const tasks = store.listTasks({ newestFirst: true, limit: 2000 }).map((t) => ({ ...t, status: ctx.explain(t), prd: ctx.prdOf(t) }))
+    return c.json({ tasks, prds: listPrds(ctx), needsYou: ctx.needsYou(), pool: ctx.poolProblem() })
+  })
+
+  app.get('/api/prds', (c) => c.json(listPrds(progress())))
+
+  // A PRD's progress view: its annotated work tree, what needs the owner,
+  // the verified results, and the pool problem holding its work. Any task id
+  // in the tree resolves to its PRD.
+  app.get('/api/prds/:id', (c) => {
+    const id = c.req.param('id')
+    if (!store.getTask(id)) return c.json({ error: 'not found' }, 404)
+    return c.json(prdProgress(progress(), store.rootOf(id).id))
+  })
+
+  app.get('/api/attention', (c) => c.json(progress().needsYou()))
 
   app.get('/api/tasks/:id/cost', (c) => {
     const cost = store.taskCost(c.req.param('id'))

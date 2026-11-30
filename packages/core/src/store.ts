@@ -502,7 +502,13 @@ export class Store {
     return r ? rowToTask(r) : undefined
   }
 
-  listTasks(filter: { state?: TaskState | TaskState[]; project?: string; parentId?: string; limit?: number } = {}): Task[] {
+  /**
+   * rootsOnly: tasks without a parent (PRDs and standalone tasks).
+   * newestFirst: newest first, so a capped read keeps recent work (default: priority, then oldest first).
+   */
+  listTasks(
+    filter: { state?: TaskState | TaskState[]; project?: string; parentId?: string; rootsOnly?: boolean; newestFirst?: boolean; limit?: number } = {}
+  ): Task[] {
     const where: string[] = []
     const params: unknown[] = []
     if (filter.state) {
@@ -518,8 +524,9 @@ export class Store {
       where.push('parent_id = ?')
       params.push(filter.parentId)
     }
+    if (filter.rootsOnly) where.push('parent_id IS NULL')
     const sql = `SELECT * FROM tasks ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-      ORDER BY priority DESC, created_at ASC LIMIT ?`
+      ORDER BY ${filter.newestFirst ? 'created_at DESC, rowid DESC' : 'priority DESC, created_at ASC'} LIMIT ?`
     params.push(Math.min(filter.limit ?? 500, 2000))
     return (this.db.prepare(sql).all(...params) as Record<string, unknown>[]).map(rowToTask)
   }

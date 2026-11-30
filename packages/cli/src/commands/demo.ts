@@ -695,7 +695,7 @@ async function demoPool(): Promise<number> {
 
 const TREE_PROJECT = 'tree-demo'
 
-/** Print a work tree as an indented outline (the Map view's content, in a terminal). */
+/** Print a work tree as an indented outline (the PRD workflow map's content, in a terminal). */
 export function printTree(node: WorkTreeNode, indent = ''): void {
   const t = node.task
   const bits = [
@@ -817,7 +817,7 @@ async function demoTree(): Promise<number> {
     await pool.stop({ graceMs: 5000 })
     drain()
     console.log('')
-    console.log(bold('Work tree (GET /api/tasks/:id/tree — the dashboard Map view):'))
+    console.log(bold('Work tree (GET /api/tasks/:id/tree — the dashboard PRD workflow map):'))
     printTree(workTree(store, root.id))
     console.log('')
     console.log(bold('Pass criteria (read from the shared record):'))

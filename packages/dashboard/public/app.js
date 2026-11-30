@@ -1,9 +1,17 @@
 // MAOP control dashboard. Static ES module, no build step, no frameworks.
-// Philosophy: humans passively observe; the decision inbox is the only place
-// human action is required, so it is the only loud thing on the page.
+// Philosophy: humans passively observe; what needs the owner (decisions and
+// required acknowledgments) is the only loud thing on the page.
+//
+// Addresses (all deep-linkable, all survive a reload):
+//   #board  #prd  #prd/<id>  #decisions  #decisions/<id>  #workers  #roles  #metrics
+//   any of them + ?task=<id> (task detail) or ?result=<deliveryId> (a verified version)
+//   #task/<id> lands on that task inside its PRD
 
-import { api, toast } from './api.js'
+import { api, net, toast } from './api.js'
 import { esc, hasData, jsonDetails, relTime, shortId, timeSpan } from './util.js'
+import { askText, findByKey, identity, needsYouHtml, poolBannerHtml, preserveUi, stateTag, statusLine, statusTag, STATUS_CLS } from './ui.js'
+import { focusDecision, initDecisions, renderDecisions } from './decisions.js'
+import { initPrd, prdCardsHtml, renderPrdView } from './prd.js'
 
 // ---------------------------------------------------------------------------
 // State groupings
@@ -17,9 +25,14 @@ const COLUMNS = [
   // 'Done / Ended' holds every quiet terminal state: canceled and superseded
   // tasks stay visible (cards carry their state tag) instead of vanishing.
   { name: 'Done / Ended', states: ['done', 'canceled', 'superseded'], cls: '' },
-  { name: 'Attention', states: ['blocked', 'awaiting_approval', 'failed'], cls: 'attention-col' },
+  { name: 'Needs attention', states: ['blocked', 'awaiting_approval', 'failed'], cls: 'attention-col' },
 ]
-const BOARD_STATES = COLUMNS.flatMap((c) => c.states)
+
+/** A presented task that requires acknowledgment is waiting on the owner, not verified-and-quiet. */
+function columnOf(t) {
+  if (t.state === 'presented' && t.requiresAck) return COLUMNS.at(-1)
+  return COLUMNS.find((c) => c.states.includes(t.state)) ?? COLUMNS[0]
+}
 
 const SUMMARY_GROUPS = [
   { key: 'queued', label: 'queued', states: ['intake', 'tasked', 'planning', 'ready'], hot: false },
@@ -29,32 +42,19 @@ const SUMMARY_GROUPS = [
   { key: 'failed', label: 'failed', states: ['failed'], hot: false },
 ]
 
-const STATE_GROUP_CLS = {
-  intake: 'g-queued', tasked: 'g-queued', planning: 'g-queued', ready: 'g-queued',
-  executing: 'g-active',
-  delivered: 'g-review', verifying: 'g-review',
-  verified: 'g-verified', presented: 'g-verified',
-  done: 'g-done',
-  blocked: 'g-attention', awaiting_approval: 'g-attention',
-  failed: 'g-failed', canceled: 'g-failed', superseded: 'g-failed',
-}
-
 const TERMINAL = new Set(['done', 'failed', 'canceled', 'superseded'])
-const VIEWS = ['board', 'map', 'decisions', 'workers', 'roles', 'metrics']
-
-function stateTag(state) {
-  const cls = STATE_GROUP_CLS[state] ?? ''
-  return `<span class="tag ${cls}">${esc(String(state).replace('_', ' '))}</span>`
-}
+const VIEWS = ['board', 'prd', 'decisions', 'workers', 'roles', 'metrics']
 
 // ---------------------------------------------------------------------------
-// App state
+// App state + routing
 // ---------------------------------------------------------------------------
 
 const state = {
   view: 'board',
+  route: { view: 'board', arg: null, task: null, result: null },
   openTaskId: null,
-  connected: false,
+  openResultId: null,
+  connected: null, // null until the stream first answers
 }
 
 const $view = document.getElementById('view')
@@ -62,6 +62,7 @@ const $panel = document.getElementById('panel')
 const $backdrop = document.getElementById('backdrop')
 const $chips = document.getElementById('chips')
 const $decBadge = document.getElementById('decBadge')
+const $nyChip = document.getElementById('nyChip')
 const $connDot = document.getElementById('connDot')
 const $connLabel = document.getElementById('connLabel')
 const $conn = document.getElementById('conn')
@@ -70,27 +71,39 @@ const $conn = document.getElementById('conn')
 let viewEpoch = 0
 let detailEpoch = 0
 
-// ---------------------------------------------------------------------------
-// Identity (persisted; used as "human:<name>" on every action)
-// ---------------------------------------------------------------------------
-
-function identity() {
-  let name = null
+function parseRoute() {
+  const raw = location.hash.replace(/^#/, '')
+  const q = raw.indexOf('?')
+  const path = q === -1 ? raw : raw.slice(0, q)
+  const params = new URLSearchParams(q === -1 ? '' : raw.slice(q + 1))
+  const [head, ...rest] = path.split('/')
+  let arg = null
   try {
-    name = localStorage.getItem('maop.name')
+    arg = rest.length && rest.join('/') ? decodeURIComponent(rest.join('/')) : null
   } catch {
-    /* storage unavailable — prompt every time */
+    arg = null
   }
-  if (!name) {
-    name = (window.prompt('Your name (recorded on the shared record as the acting human):') ?? '').trim()
-    if (!name) return null
-    try {
-      localStorage.setItem('maop.name', name)
-    } catch {
-      /* fine — session-only identity */
-    }
-  }
-  return `human:${name}`
+  let view = head === 'map' ? 'prd' : head
+  if (view !== 'task' && !VIEWS.includes(view)) view = 'board'
+  return { view, arg, task: params.get('task'), result: params.get('result') }
+}
+
+function baseHash(r = state.route) {
+  return r.view + (r.arg ? `/${encodeURIComponent(r.arg)}` : '')
+}
+
+/** A link to a task's detail, on top of the current view. */
+function taskHref(id) {
+  return `#${baseHash()}?task=${encodeURIComponent(id)}`
+}
+
+/** A link to one exact verified version, on top of the current view. */
+function resultHref(id) {
+  return `#${baseHash()}?result=${encodeURIComponent(id)}`
+}
+
+function openTask(id) {
+  location.hash = taskHref(id)
 }
 
 // ---------------------------------------------------------------------------
@@ -110,9 +123,13 @@ async function refreshSummary() {
     + `<span class="chip-sum" title="workers online / total">workers <b>${Number(s.workers?.online ?? 0)}/${Number(s.workers?.total ?? 0)}</b></span>`
 
   const pending = Number(s.pendingDecisions ?? 0)
+  const needsYou = Number(s.needsYou ?? pending)
   $decBadge.textContent = String(pending)
   $decBadge.classList.toggle('hidden', pending === 0)
-  document.title = pending > 0 ? `(${pending}) MAOP` : 'MAOP'
+  $nyChip.querySelector('b').textContent = String(needsYou)
+  $nyChip.classList.toggle('hidden', needsYou === 0)
+  $nyChip.title = `${pending} decision${pending === 1 ? '' : 's'}, ${Number(s.awaitingAck ?? 0)} acknowledgment${Number(s.awaitingAck ?? 0) === 1 ? '' : 's'}`
+  document.title = needsYou > 0 ? `(${needsYou}) MAOP` : 'MAOP'
 }
 
 // ---------------------------------------------------------------------------
@@ -120,119 +137,64 @@ async function refreshSummary() {
 // ---------------------------------------------------------------------------
 
 function taskCard(t) {
+  const isPrd = t.prd && t.prd.id === t.id
+  const s = t.status
   return `
-  <article class="card" data-open-task="${esc(t.id)}">
-    <div class="card-title">${esc(t.title)}</div>
+  <a class="card ${STATUS_CLS[s?.kind] ?? ''}" href="${esc(taskHref(t.id))}" data-fkey="card:${esc(t.id)}">
+    <div class="card-title">${isPrd ? '<span class="chip prd-chip">PRD</span> ' : ''}${esc(t.title)}</div>
+    ${t.prd && !isPrd ? `<div class="card-prd muted">in ${esc(t.prd.title)}</div>` : ''}
+    ${s ? `<div class="card-status">${statusTag(s)}${s.reason ? ` <span class="muted">${esc(s.reason)}</span>` : ''}</div>` : ''}
     <div class="card-meta">
-      ${stateTag(t.state)}
-      <span class="mono" title="${esc(t.id)}">${esc(shortId(t.id))}</span>
+      ${stateTag(t.state, t.requiresAck)}
       ${t.role ? `<span class="chip">${esc(t.role)}</span>` : ''}
-      ${t.owner ? `<span title="owner">${esc(t.owner)}</span>` : ''}
       <span title="attempt">${Number(t.attempts)}/${Number(t.maxAttempts)}</span>
       ${timeSpan(t.createdAt)}
     </div>
-  </article>`
+  </a>`
 }
 
 async function renderBoard(epoch) {
-  const tasks = await api(`/api/tasks?state=${BOARD_STATES.join(',')}`)
+  const b = await api('/api/board')
   if (epoch !== viewEpoch || state.view !== 'board') return
-  if (!Array.isArray(tasks) || tasks.length === 0) {
-    $view.innerHTML = `<div class="empty">No tasks yet. Create one with <code>npm run maop -- task create</code> or POST /api/tasks.</div>`
+  const tasks = b.tasks ?? []
+  if (tasks.length === 0) {
+    $view.innerHTML = `${needsYouHtml(b.needsYou, { taskHref })}${poolBannerHtml(b.pool, { taskHref })}<div class="empty">No tasks yet. Release a PRD with <code>npm run maop -- intake &lt;file&gt; --dispatch</code>, or create a task with <code>npm run maop -- task create</code>.</div>`
     return
   }
-  const byState = new Map()
-  for (const t of tasks) {
-    if (!byState.has(t.state)) byState.set(t.state, [])
-    byState.get(t.state).push(t)
-  }
-  $view.innerHTML = `<div class="board">${COLUMNS.map((col) => {
-    const items = col.states.flatMap((st) => byState.get(st) ?? [])
-    return `
-    <section class="col ${col.cls}">
-      <h2>${esc(col.name)} <span class="col-count">${items.length}</span></h2>
-      ${items.map(taskCard).join('') || `<div class="muted" style="font-size:12px;padding:2px">—</div>`}
-    </section>`
-  }).join('')}</div>`
-}
-
-// ---------------------------------------------------------------------------
-// Decision inbox
-// ---------------------------------------------------------------------------
-
-function decisionCard(d) {
-  return `
-  <article class="dec-card" data-decision="${esc(d.id)}">
-    <div class="dec-head">
-      <span class="dec-title">${esc(d.title)}</span>
-      <span class="tag g-attention">${esc(d.kind)}</span>
-    </div>
-    ${d.description ? `<div class="dec-desc">${esc(d.description)}</div>` : ''}
-    <div class="dec-meta">
-      <span>requested by ${esc(d.requestedBy)}</span>
-      ${d.taskId ? `<span>task <button class="link mono" data-open-task="${esc(d.taskId)}">${esc(shortId(d.taskId))}</button></span>` : ''}
-      ${timeSpan(d.createdAt)}
-    </div>
-    ${hasData(d.payload) ? jsonDetails(d.payload, 'payload') : ''}
-    <div class="dec-actions">
-      <input type="text" data-note placeholder="Optional note">
-      <button class="approve" data-resolve="approved" data-id="${esc(d.id)}">Approve</button>
-      <button class="danger" data-resolve="denied" data-id="${esc(d.id)}">Deny</button>
-    </div>
-  </article>`
-}
-
-function resolvedRow(d) {
-  const verdict = d.status === 'approved'
-    ? `<span class="pill pass">approved</span>`
-    : `<span class="pill fail">denied</span>`
-  return `
-  <div class="dec-resolved">
-    <div class="rec-head">
-      ${verdict}
-      <b>${esc(d.title)}</b>
-      <span class="muted" style="font-size:12px">by ${esc(d.decidedBy ?? '?')}</span>
-      ${timeSpan(d.decidedAt ?? d.createdAt, 'muted ev-time')}
-    </div>
-    ${d.note ? `<div class="muted" style="font-size:13px">note: ${esc(d.note)}</div>` : ''}
-    ${d.taskId ? `<div style="font-size:12px">task <button class="link mono" data-open-task="${esc(d.taskId)}">${esc(shortId(d.taskId))}</button></div>` : ''}
-  </div>`
-}
-
-async function renderDecisions(epoch) {
-  // The contract specifies ?status= as a filter; fetch each status explicitly
-  // rather than assuming what an unfiltered request returns.
-  const [pending, approved, denied] = await Promise.all([
-    api('/api/decisions?status=pending'),
-    api('/api/decisions?status=approved'),
-    api('/api/decisions?status=denied'),
-  ])
-  if (epoch !== viewEpoch || state.view !== 'decisions') return
-
-  const resolved = [...approved, ...denied].sort(
-    (a, b) => String(b.decidedAt ?? b.createdAt).localeCompare(String(a.decidedAt ?? a.createdAt)),
-  )
-  const pendingHtml = pending.length
-    ? `<div class="dec-list">${pending.map(decisionCard).join('')}</div>`
-    : `<div class="empty">No pending decisions — the system is running itself.</div>`
-  const resolvedHtml = resolved.length
-    ? `<details class="resolved-sec"><summary>Resolved decisions (${resolved.length})</summary>${resolved.map(resolvedRow).join('')}</details>`
-    : ''
-  $view.innerHTML = pendingHtml + resolvedHtml
-}
-
-async function resolveDecision(id, status, note) {
-  const by = identity()
-  if (!by) return
-  await api(`/api/decisions/${encodeURIComponent(id)}/resolve`, {
-    body: { status, by, note: note || undefined },
+  const byCol = new Map(COLUMNS.map((c) => [c, []]))
+  for (const t of tasks) byCol.get(columnOf(t)).push(t)
+  preserveUi($view, () => {
+    $view.innerHTML = `
+    ${needsYouHtml(b.needsYou, { taskHref })}
+    ${poolBannerHtml(b.pool, { taskHref })}
+    ${b.prds?.length ? `<section class="board-prds" aria-labelledby="prds-h"><h2 class="view-h" id="prds-h">PRDs</h2>${prdCardsHtml([...b.prds].reverse())}</section>` : ''}
+    <div class="board">${COLUMNS.map((col) => {
+      const items = byCol.get(col)
+      return `
+      <section class="col ${col.cls}" aria-label="${esc(col.name)}">
+        <h2>${esc(col.name)} <span class="col-count">${items.length}</span></h2>
+        ${items.map(taskCard).join('') || `<div class="muted" style="font-size:12px;padding:2px">—</div>`}
+      </section>`
+    }).join('')}</div>`
   })
-  toast(`Decision ${status}`, 'ok')
-  scheduleRefresh({ detail: true })
 }
 
 // ---------------------------------------------------------------------------
-// Workers view
+// Decision inbox (decisions.js keeps unsent notes across live refreshes)
+// ---------------------------------------------------------------------------
+
+async function renderDecisionsView(epoch) {
+  await renderDecisions($view, () => epoch === viewEpoch && state.view === 'decisions')
+}
+
+// ---------------------------------------------------------------------------
+// PRD progress view (prd.js)
+// ---------------------------------------------------------------------------
+
+async function renderPrd(epoch) {
+  await renderPrdView($view, state.route.arg, () => epoch === viewEpoch && state.view === 'prd')
+}
+
 // ---------------------------------------------------------------------------
 
 // A pool-managed worker registers as 'agent:pool-<n>' (harness --id pool-<n>).
@@ -434,6 +396,8 @@ async function renderMetrics(epoch) {
 }
 
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
 // Task detail (slide-over)
 // ---------------------------------------------------------------------------
 
@@ -453,7 +417,7 @@ function renderScope(scope) {
   if (!hasData(scope)) return `<span class="muted">—</span>`
   return kvRows(Object.entries(scope).map(([k, v]) => [
     k,
-    Array.isArray(v) ? v.map((x) => `<span class="mono">${esc(x)}</span>`).join(', ') : esc(String(v)),
+    Array.isArray(v) ? v.map((x) => `<span class="mono">${esc(x)}</span>`).join(', ') : v !== null && typeof v === 'object' ? jsonDetails(v, 'details') : esc(String(v)),
   ]))
 }
 
@@ -581,18 +545,21 @@ function relatedDecision(d) {
   <div class="rec">
     <div class="rec-head">${tag} <b>${esc(d.title)}</b> <span class="muted" style="font-size:12px">${esc(d.kind)} · ${esc(d.requestedBy)}</span> ${timeSpan(d.createdAt, 'muted ev-time')}</div>
     ${d.description ? `<div style="font-size:13px">${esc(d.description)}</div>` : ''}
-    ${d.status !== 'pending' ? `<div class="muted" style="font-size:12px">by ${esc(d.decidedBy ?? '?')}${d.note ? ` — ${esc(d.note)}` : ''}</div>` : `<div style="font-size:12px"><a href="#decisions">resolve in the decision inbox</a></div>`}
+    ${d.status !== 'pending' ? `<div class="muted" style="font-size:12px">by ${esc(d.decidedBy ?? '?')}${d.note ? ` — note: ${esc(d.note)}` : ''}</div>` : `<div style="font-size:12px"><a href="#decisions/${encodeURIComponent(d.id)}">resolve in the decision inbox</a></div>`}
   </div>`
 }
 
 function renderDetail(data, cost) {
   const { task: t, claims = [], deliveries = [], verifications = [], decisions = [], events = [], runs = [], linkedDeliveries = {} } = data
   const actions = []
-  if (!TERMINAL.has(t.state)) actions.push(`<button class="danger" data-task-action="cancel" data-id="${esc(t.id)}">Cancel</button>`)
-  if (t.state === 'presented') actions.push(`<button class="primary" data-task-action="ack" data-id="${esc(t.id)}">Acknowledge</button>`)
+  const pendingDecisions = decisions.filter((d) => d.status === 'pending')
+  const needsAck = t.state === 'presented' && t.requiresAck
+  if (!TERMINAL.has(t.state)) actions.push(`<button class="danger" data-task-action="cancel" data-id="${esc(t.id)}" data-fkey="cancel:${esc(t.id)}">Cancel task</button>`)
 
-  const deps = (t.deps ?? []).length
-    ? t.deps.map((id) => `<button class="link mono" data-open-task="${esc(id)}">${esc(shortId(id))}</button>`).join(', ')
+  const prereqs = (data.prerequisites ?? []).length
+    ? `<ul class="crit-list">${data.prerequisites.map((p) => `
+        <li><a href="${esc(taskHref(p.id))}">${esc(p.title)}</a> ${stateTag(p.state)}
+          ${p.satisfied ? '<span class="pill pass">verified</span>' : '<span class="muted">not yet verified</span>'}</li>`).join('')}</ul>`
     : undefined
   const context = (t.context ?? []).length
     ? `<ul class="crit-list">${t.context.map((c) => `<li class="mono">${esc(c)}</li>`).join('')}</ul>`
@@ -600,26 +567,56 @@ function renderDetail(data, cost) {
   const criteria = (t.acceptanceCriteria ?? []).length
     ? `<ul class="crit-list">${t.acceptanceCriteria.map((c) => `<li><span class="mono">${esc(c.id)}</span> ${esc(c.text)}${c.source ? ` <span class="muted" style="font-size:12px">${esc(c.source)}</span>` : ''}</li>`).join('')}</ul>`
     : `<span class="muted">none recorded</span>`
+  const pass = [...verifications].reverse().find((v) => v.verdict === 'pass' && v.deliveryId)
+
+  // what the owner must do here, first and loud
+  const needs = []
+  if (needsAck) {
+    needs.push(`
+      <div class="needs-you needs-you-panel">
+        <span class="ny-label">Awaiting your acknowledgment</span>
+        <div>This result passed verification. It closes as Done when you acknowledge it.</div>
+        <div class="ny-acts">
+          ${pass ? `<a href="${esc(resultHref(pass.deliveryId))}">Review the verified result</a>` : ''}
+          <button class="primary" data-task-action="ack" data-id="${esc(t.id)}" data-fkey="ack:${esc(t.id)}">Acknowledge</button>
+        </div>
+      </div>`)
+  }
+  for (const d of pendingDecisions) {
+    needs.push(`
+      <div class="needs-you needs-you-panel">
+        <span class="ny-label">Waiting for your decision</span>
+        <div><b>${esc(d.title)}</b></div>
+        <div class="ny-acts"><a class="btn primary" href="#decisions/${encodeURIComponent(d.id)}" data-fkey="decide:${esc(d.id)}">Decide</a></div>
+      </div>`)
+  }
 
   $panel.innerHTML = `
   <div class="panel-head">
-    <h2>${esc(t.title)}</h2>
-    ${stateTag(t.state)}
-    <button class="panel-close" data-close-panel title="Close (Esc)">✕</button>
+    <h2 id="panel-title" tabindex="-1">${esc(t.title)}</h2>
+    ${stateTag(t.state, t.requiresAck)}
+    <button class="panel-close" data-close-panel title="Close (Esc)" aria-label="Close task detail" data-fkey="close">✕</button>
   </div>
   <div class="card-meta">
+    ${data.prd && data.prd.id !== t.id ? `<span>PRD <a href="#prd/${encodeURIComponent(data.prd.id)}">${esc(data.prd.title)}</a></span>` : ''}
+    ${data.prd && data.prd.id === t.id ? `<a href="#prd/${encodeURIComponent(t.id)}">Open PRD progress</a>` : ''}
+    ${data.parent && data.parent.id !== data.prd?.id ? `<span>in <a href="${esc(taskHref(data.parent.id))}">${esc(data.parent.title)}</a></span>` : ''}
     <span class="mono" title="task id">${esc(t.id)}</span>
     <span>rev ${Number(t.revision)}</span>
     <span>attempt ${Number(t.attempts)}/${Number(t.maxAttempts)}</span>
     <span>project ${esc(t.project)}</span>
     ${timeSpan(t.createdAt)}
   </div>
+  ${needs.join('')}
+  ${data.status && data.status.kind !== 'owner' ? `<div class="rec panel-status">${statusLine(data.status, { taskHref })}</div>` : ''}
+  ${pass && !needsAck ? `<div class="panel-result"><a href="${esc(resultHref(pass.deliveryId))}" data-fkey="res:${esc(pass.deliveryId)}">Open the verified result</a></div>` : ''}
   ${cost ? `<div class="muted cost-line">Cost: ${esc(fmtCost(cost.costUsd))} self / ${esc(fmtCost(cost.subtree?.costUsd))} subtree (${Number(cost.subtree?.runs ?? 0)} runs)</div>` : ''}
   ${actions.length ? `<div class="panel-actions">${actions.join('')}</div>` : ''}
-  ${t.blockedReason ? `<div class="rec" style="border-color:var(--attention)"><b>Blocked:</b> ${esc(t.blockedReason)}</div>` : ''}
+  ${t.blockedReason && !(t.state === 'blocked' && data.status?.kind === 'blocked')
+    ? `<div class="rec" style="border-color:var(--attention)"><b>${t.state === 'blocked' ? 'Blocked' : 'Note'}:</b> ${esc(t.blockedReason)}</div>`
+    : ''}
   ${data.handoff && !data.handoff.ready ? `<div class="rec" style="border-color:var(--attention)"><b>Handoff incomplete — not claimable:</b>
     <ul class="crit-list">${data.handoff.gaps.map((g) => `<li>${esc(g.message)}<div style="font-size:12px">Who can resolve it: ${esc(g.resolver)} · Next: <span class="mono">${esc(g.nextAction)}</span></div></li>`).join('')}</ul></div>` : ''}
-  ${data.waitingOn ? `<div class="rec" style="border-color:var(--attention)"><b>Waiting:</b> ${esc(data.waitingOn.message)}: ${data.waitingOn.workers.map((id) => `<span class="mono">${esc(id)}</span>`).join(', ')}</div>` : ''}
 
   ${section('Spec', `
     ${kvRows([
@@ -630,15 +627,15 @@ function renderDetail(data, cost) {
       ['deliverable', t.deliverable ? esc(t.deliverable) : undefined],
       ['priority', t.priority !== 0 ? esc(String(t.priority)) : undefined],
       ['requires ack', t.requiresAck ? 'yes' : undefined],
-      ['parent', t.parentId ? `<button class="link mono" data-open-task="${esc(t.parentId)}">${esc(shortId(t.parentId))}</button>` : undefined],
-      ['deps', deps],
+      ['parent', data.parent ? `<a href="${esc(taskHref(data.parent.id))}">${esc(data.parent.title)}</a>` : undefined],
+      ['prerequisites', prereqs],
       ['superseded by', t.supersededBy ? `<button class="link mono" data-open-task="${esc(t.supersededBy)}">${esc(shortId(t.supersededBy))}</button>` : undefined],
     ])}
-    <h3 style="margin:10px 0 2px;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;border:none">Acceptance criteria</h3>
+    <h3 class="sub-h">Acceptance criteria</h3>
     ${criteria}
-    <h3 style="margin:10px 0 2px;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;border:none">Scope</h3>
+    <h3 class="sub-h">Scope</h3>
     ${renderScope(t.scope)}
-    ${context ? `<h3 style="margin:10px 0 2px;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;border:none">Context</h3>${context}` : ''}
+    ${context ? `<h3 class="sub-h">Context</h3>${context}` : ''}
   `)}
 
   ${deliveries.length ? section(`Deliveries (${deliveries.length})`, deliveries.map((d) => renderDelivery(d, linkedDeliveries)).join('')) : ''}
@@ -650,35 +647,60 @@ function renderDetail(data, cost) {
   `
 }
 
-async function openTask(id) {
-  state.openTaskId = id
-  const epoch = ++detailEpoch
-  $panel.classList.remove('hidden')
-  $backdrop.classList.remove('hidden')
-  $panel.innerHTML = `<div class="panel-head"><h2>Loading…</h2><button class="panel-close" data-close-panel>✕</button></div>`
-  let data
-  let cost = null
-  try {
-    ;[data, cost] = await Promise.all([
-      api(`/api/tasks/${encodeURIComponent(id)}`, { silent: true }),
-      api(`/api/tasks/${encodeURIComponent(id)}/cost`, { silent: true }).catch(() => null),
-    ])
-  } catch (err) {
-    if (epoch !== detailEpoch || state.openTaskId !== id) return
-    closePanel()
-    toast(err?.status === 404
-      ? 'Task no longer exists — it may have been purged'
-      : `Could not load task ${shortId(id)}`)
-    return
-  }
-  if (epoch !== detailEpoch || state.openTaskId !== id) return
-  renderDetail(data, cost)
+function renderResult(r) {
+  const d = r.delivery
+  const pass = (r.verifications ?? []).find((v) => v.verdict === 'pass')
+  const verdict = pass
+    ? `<span class="pill pass">verified</span>`
+    : (r.verifications ?? []).length
+      ? `<span class="pill fail">did not pass</span>`
+      : `<span class="pill skipped">not verified</span>`
+  $panel.innerHTML = `
+  <div class="panel-head">
+    <h2 id="panel-title" tabindex="-1">${esc(r.task?.title ?? 'Delivered version')}</h2>
+    ${verdict}
+    <button class="panel-close" data-close-panel title="Close (Esc)" aria-label="Close result" data-fkey="close">✕</button>
+  </div>
+  <div class="card-meta">
+    ${r.task ? `<a href="${esc(taskHref(r.task.id))}">Open the task</a>` : ''}
+    <span class="mono">${esc(d.id)}</span>
+    <span>attempt ${Number(d.attempt)} · rev ${Number(d.revision)}</span>
+    <a href="/api/deliveries/${encodeURIComponent(d.id)}" target="_blank" rel="noopener">raw record</a>
+  </div>
+  ${section('This exact version', renderDelivery(d, {}))}
+  ${(r.verifications ?? []).length ? section('Verification of this version', r.verifications.map(renderVerification).join('')) : ''}`
 }
 
-async function refreshOpenTask() {
-  if (!state.openTaskId) return
-  const id = state.openTaskId
+// ---------------------------------------------------------------------------
+// Panel lifecycle (task detail or a verified version)
+// ---------------------------------------------------------------------------
+
+let panelOpener = null // the element focus returns to when the panel closes
+let panelOpenerKey = null
+
+function showPanel() {
+  if ($panel.classList.contains('hidden')) {
+    const a = document.activeElement
+    panelOpener = a && a !== document.body && !$panel.contains(a) ? a : null
+    panelOpenerKey = panelOpener?.getAttribute?.('data-fkey') ?? null
+  }
+  $panel.classList.remove('hidden')
+  $backdrop.classList.remove('hidden')
+}
+
+function focusPanel() {
+  if (!$panel.contains(document.activeElement)) $panel.querySelector('#panel-title')?.focus({ preventScroll: true })
+}
+
+async function loadTask(id, { quiet = false } = {}) {
+  state.openTaskId = id
+  state.openResultId = null
   const epoch = ++detailEpoch
+  if (!quiet) {
+    showPanel()
+    $panel.innerHTML = `<div class="panel-head"><h2 id="panel-title" tabindex="-1">Loading…</h2><button class="panel-close" data-close-panel aria-label="Close">✕</button></div>`
+    focusPanel()
+  }
   let data
   let cost = null
   try {
@@ -693,36 +715,96 @@ async function refreshOpenTask() {
       // once; the 5s polling fallback must not re-toast forever.
       closePanel()
       toast('Task no longer exists — it may have been purged')
+    } else if (!quiet) {
+      closePanel()
+      toast(`Could not load task ${shortId(id)}`)
     }
     return
   }
   if (epoch !== detailEpoch || state.openTaskId !== id) return
-  renderDetail(data, cost)
+  preserveUi($panel, () => renderDetail(data, cost))
+  if (!quiet) focusPanel()
 }
 
-function closePanel() {
+async function loadResult(id, { quiet = false } = {}) {
+  state.openResultId = id
   state.openTaskId = null
+  const epoch = ++detailEpoch
+  if (!quiet) {
+    showPanel()
+    $panel.innerHTML = `<div class="panel-head"><h2 id="panel-title" tabindex="-1">Loading…</h2><button class="panel-close" data-close-panel aria-label="Close">✕</button></div>`
+    focusPanel()
+  }
+  let r
+  try {
+    r = await api(`/api/deliveries/${encodeURIComponent(id)}`, { silent: true })
+  } catch (err) {
+    if (epoch !== detailEpoch || state.openResultId !== id) return
+    if (quiet && err?.status !== 404) return // keep what is shown; the next event retries
+    $panel.innerHTML = `
+      <div class="panel-head"><h2 id="panel-title" tabindex="-1">Result unavailable</h2><button class="panel-close" data-close-panel aria-label="Close">✕</button></div>
+      <div class="rec">${err?.status === 404 ? 'This verified version is no longer stored — it may have been purged.' : 'Could not load this result. Retrying on the next event…'}</div>`
+    return
+  }
+  if (epoch !== detailEpoch || state.openResultId !== id) return
+  preserveUi($panel, () => renderResult(r))
+  if (!quiet) focusPanel()
+}
+
+function refreshOpenPanel() {
+  if (state.openTaskId) return loadTask(state.openTaskId, { quiet: true })
+  if (state.openResultId) return loadResult(state.openResultId, { quiet: true })
+  return Promise.resolve()
+}
+
+function hidePanel() {
+  state.openTaskId = null
+  state.openResultId = null
   detailEpoch++
+  const wasOpen = !$panel.classList.contains('hidden')
   $panel.classList.add('hidden')
   $backdrop.classList.add('hidden')
+  $panel.innerHTML = ''
+  if (wasOpen) {
+    // back to what opened it; if that is gone (an acknowledged item leaves Needs you), to the view
+    const back = (panelOpener && document.contains(panelOpener) ? panelOpener : null) ?? (panelOpenerKey ? findByKey(document, panelOpenerKey) : null) ?? $view
+    back.focus({ preventScroll: true })
+  }
+  panelOpener = null
+  panelOpenerKey = null
+}
+
+/** Close the panel and drop it from the address (so a reload does not reopen it). */
+function closePanel() {
+  if (state.route.task || state.route.result) {
+    history.replaceState(null, '', `#${baseHash()}`)
+    state.route = { ...state.route, task: null, result: null }
+  }
+  hidePanel()
 }
 
 async function cancelTask(id) {
-  const reason = window.prompt('Reason for canceling this task:')
+  const reason = await askText({ title: 'Cancel this task?', label: 'Reason (recorded on the task)', okLabel: 'Cancel task' })
   if (reason === null) return
-  const by = identity()
+  const by = await identity()
   if (!by) return
   await api(`/api/tasks/${encodeURIComponent(id)}/cancel`, { body: { reason, by } })
   toast('Task canceled', 'ok')
   scheduleRefresh({ detail: true })
 }
 
-async function ackTask(id) {
-  const by = identity()
+async function ackTask(id, btn) {
+  const by = await identity()
   if (!by) return
-  await api(`/api/tasks/${encodeURIComponent(id)}/ack`, { body: { by } })
-  toast('Acknowledged', 'ok')
-  scheduleRefresh({ detail: true })
+  if (btn) btn.disabled = true
+  try {
+    await api(`/api/tasks/${encodeURIComponent(id)}/ack`, { body: { by } })
+  } catch {
+    if (btn) btn.disabled = false
+    return
+  }
+  toast('Acknowledged — the task is done', 'ok')
+  await Promise.allSettled([refreshSummary(), refreshOpenPanel(), renderCurrentView()])
 }
 
 // ---------------------------------------------------------------------------
@@ -731,81 +813,20 @@ async function ackTask(id) {
 
 const RENDERERS = {
   board: renderBoard,
-  map: renderMap,
-  decisions: renderDecisions,
+  prd: renderPrd,
+  decisions: renderDecisionsView,
   workers: renderWorkers,
   roles: renderRoles,
   metrics: renderMetrics,
 }
 
-// ---------------------------------------------------------------------------
-// Map view: the work tree of a released PRD (GET /api/trees, /api/tasks/:id/tree)
-// ---------------------------------------------------------------------------
-
-let mapRoot = null
-
-function treeNode(n) {
-  const t = n.task
-  const kind = t.kind === 'root' ? 'PRD' : t.kind
-  const plan = n.plan
-    ? `<span class="chip" title="${esc(n.plan.rationale)}">${esc(n.plan.size)} plan${n.plan.status !== 'applied' ? ` · ${esc(n.plan.status)}` : ''}</span>`
-    : ''
-  const closing = t.closing ? `<span class="chip">${esc(t.closing)}</span>` : ''
-  const waits = n.waitingOn.length
-    ? `<div style="font-size:12px" class="muted">waits for ${n.waitingOn.map((w) => `<button class="link" data-open-task="${esc(w.id)}">${esc(w.title)}</button> (${esc(w.state)})`).join(', ')}</div>`
-    : ''
-  const decisions = n.pendingDecisions.length
-    ? `<div style="font-size:12px"><a href="#decisions"><b>decision needed:</b> ${n.pendingDecisions.map((d) => esc(d.title)).join('; ')}</a></div>`
-    : ''
-  const blocker = t.blockedReason ? `<div style="font-size:12px;color:var(--attention)">${esc(t.blockedReason)}</div>` : ''
-  const gaps = n.handoffGaps.length ? `<div style="font-size:12px;color:var(--attention)">handoff incomplete: ${esc(n.handoffGaps.join('; '))}</div>` : ''
-  const verified = n.verified
-    ? `<a class="pill pass" href="${esc(n.verified.href)}" target="_blank" rel="noopener" title="verification ${esc(n.verified.verificationId)}">verified result</a>`
-    : ''
-  return `
-  <li style="margin:6px 0">
-    <span class="chip">${esc(kind)}</span>
-    <button class="link" data-open-task="${esc(t.id)}"><b>${esc(t.title)}</b></button>
-    ${stateTag(t.state)} ${t.role ? `<span class="chip">${esc(t.role)}</span>` : ''} ${closing} ${plan} ${verified}
-    ${waits}${decisions}${blocker}${gaps}
-    ${n.children.length ? `<ul style="list-style:none;padding-left:22px;border-left:1px solid var(--border, #ccc);margin-left:6px">${n.children.map(treeNode).join('')}</ul>` : ''}
-  </li>`
-}
-
-async function renderMap(epoch) {
-  const trees = await api('/api/trees')
-  if (epoch !== viewEpoch || state.view !== 'map') return
-  if (!trees.length) {
-    $view.innerHTML = `<div class="empty">No planned work yet. Release a PRD with <code>maop intake &lt;file&gt; --dispatch</code>; its work tree appears here as it is planned.</div>`
-    return
-  }
-  if (!mapRoot || !trees.some((t) => t.id === mapRoot)) mapRoot = trees[trees.length - 1].id
-  const tree = await api(`/api/tasks/${encodeURIComponent(mapRoot)}/tree`)
-  if (epoch !== viewEpoch || state.view !== 'map') return
-  const picker = trees.map((t) => `
-    <button class="${t.id === mapRoot ? 'primary' : ''}" data-map-root="${esc(t.id)}">${esc(t.title)}
-      <span class="muted" style="font-size:12px">${Number(t.descendants)} · ${esc(t.state)}</span></button>`).join(' ')
-  $view.innerHTML = `
-  <div style="margin-bottom:10px">${picker}</div>
-  <ul style="list-style:none;padding-left:0">${treeNode(tree)}</ul>`
-}
-
-document.addEventListener('click', (e) => {
-  const el = e.target.closest?.('[data-map-root]')
-  if (!el) return
-  mapRoot = el.dataset.mapRoot
-  renderCurrentView()
-})
-
-function currentView() {
-  const h = location.hash.replace(/^#/, '')
-  return VIEWS.includes(h) ? h : 'board'
-}
-
 async function renderCurrentView() {
   const epoch = ++viewEpoch
   for (const a of document.querySelectorAll('#tabs a')) {
-    a.classList.toggle('active', a.dataset.tab === state.view)
+    const on = a.dataset.tab === state.view
+    a.classList.toggle('active', on)
+    if (on) a.setAttribute('aria-current', 'page')
+    else a.removeAttribute('aria-current')
   }
   try {
     await RENDERERS[state.view](epoch)
@@ -816,9 +837,39 @@ async function renderCurrentView() {
   }
 }
 
-function setView(v) {
-  state.view = v
-  renderCurrentView()
+/** Apply the address: the view, then the panel on top of it. */
+async function route() {
+  const r = parseRoute()
+  if (r.view === 'task') {
+    // a bare task link: land on that task inside its PRD
+    const id = r.arg
+    let target = `#board?task=${encodeURIComponent(id ?? '')}`
+    try {
+      const data = await api(`/api/tasks/${encodeURIComponent(id)}`, { silent: true })
+      if (data.prd) target = `#prd/${encodeURIComponent(data.prd.id)}?task=${encodeURIComponent(id)}`
+    } catch {
+      /* the board will say it no longer exists */
+    }
+    history.replaceState(null, '', target)
+    return route()
+  }
+  const prev = state.route
+  state.route = r
+  const baseChanged = prev.view !== r.view || prev.arg !== r.arg || !$view.innerHTML
+  // a deep-linked decision takes focus on arrival only, never when a panel opens over it
+  if (baseChanged && r.view === 'decisions' && r.arg) focusDecision(r.arg)
+  if (baseChanged) {
+    if (prev.view !== r.view) $view.innerHTML = ''
+    state.view = r.view
+    renderCurrentView()
+  }
+  if (r.task) {
+    if (state.openTaskId !== r.task) loadTask(r.task)
+  } else if (r.result) {
+    if (state.openResultId !== r.result) loadResult(r.result)
+  } else if (state.openTaskId || state.openResultId) {
+    hidePanel()
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -833,12 +884,12 @@ function scheduleRefresh({ detail = false } = {}) {
   if (refreshTimer) return
   refreshTimer = setTimeout(() => {
     refreshTimer = null
-    const doDetail = refreshDetailWanted && state.openTaskId
+    const doDetail = refreshDetailWanted
     refreshDetailWanted = false
     Promise.allSettled([
       refreshSummary(),
       renderCurrentView(),
-      doDetail ? refreshOpenTask() : Promise.resolve(),
+      doDetail ? refreshOpenPanel() : Promise.resolve(),
     ])
   }, 250)
 }
@@ -850,7 +901,9 @@ function scheduleRefresh({ detail = false } = {}) {
 let pollTimer = null
 
 function setConnected(ok) {
+  const changed = state.connected !== ok
   state.connected = ok
+  net.quiet = !ok
   $connDot.classList.toggle('live', ok)
   $connLabel.textContent = ok ? 'live' : 'reconnecting'
   $conn.title = ok ? 'Event stream connected' : 'Event stream down — polling every 5s'
@@ -860,6 +913,7 @@ function setConnected(ok) {
     clearInterval(pollTimer)
     pollTimer = null
   }
+  if (changed && state.view === 'prd') scheduleRefresh()
 }
 
 function connectStream() {
@@ -877,7 +931,10 @@ function connectStream() {
     } catch {
       return
     }
-    scheduleRefresh({ detail: Boolean(ev && ev.taskId && ev.taskId === state.openTaskId) })
+    // the open panel refreshes for its own task, and for any change on a
+    // verified-version view (its task may have moved on)
+    const detail = Boolean(ev && ev.taskId && (ev.taskId === state.openTaskId || state.openResultId))
+    scheduleRefresh({ detail })
   })
 }
 
@@ -899,28 +956,38 @@ document.addEventListener('click', (e) => {
   if (taskAction) {
     const { taskAction: action, id } = taskAction.dataset
     if (action === 'cancel') cancelTask(id).catch(() => {})
-    if (action === 'ack') ackTask(id).catch(() => {})
-    return
-  }
-  const resolveBtn = e.target.closest('[data-resolve]')
-  if (resolveBtn) {
-    const card = resolveBtn.closest('.dec-card')
-    const note = card?.querySelector('[data-note]')?.value?.trim() ?? ''
-    resolveDecision(resolveBtn.dataset.id, resolveBtn.dataset.resolve, note).catch(() => {})
+    if (action === 'ack') ackTask(id, taskAction).catch(() => {})
   }
 })
 
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && state.openTaskId) closePanel()
+  if (e.key !== 'Escape' || e.defaultPrevented) return
+  if (document.querySelector('dialog[open]')) return // the dialog handles its own Escape
+  if (state.openTaskId || state.openResultId) closePanel()
 })
 
-window.addEventListener('hashchange', () => setView(currentView()))
+window.addEventListener('hashchange', () => route())
 
 // ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
 
-state.view = currentView()
+initDecisions({
+  taskHref,
+  onResolved: () => {
+    refreshSummary().catch(() => {})
+    scheduleRefresh({ detail: true })
+  },
+})
+initPrd({
+  taskHref,
+  resultHref,
+  connected: () => state.connected !== false,
+  // the PRD view moved the address from a task id to its PRD's id
+  canonical: (id) => {
+    if (state.route.view === 'prd') state.route = { ...state.route, arg: id }
+  },
+})
 refreshSummary().catch(() => {})
-renderCurrentView()
+route()
 connectStream()

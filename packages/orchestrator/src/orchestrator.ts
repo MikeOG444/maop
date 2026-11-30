@@ -94,10 +94,13 @@ export class Orchestrator {
       if (task.closing) {
         const dead = task.deps
           .map((d) => store.getTask(d))
-          .find((d) => d && d.parentId === task.id && (d.state === 'failed' || d.state === 'canceled' || d.state === 'superseded'))
+          .find((d) => d && (d.state === 'failed' || d.state === 'canceled' || d.state === 'superseded'))
         if (dead) {
           store.transition(task.id, ['tasked'], 'blocked', ACTOR, {
-            blockedReason: `Child '${dead.title}' is ${dead.state} and can no longer finish: replace it under a new key with maop task replan ${task.id}`,
+            blockedReason:
+              dead.parentId === task.id
+                ? `Child '${dead.title}' is ${dead.state} and can no longer finish: replace it under a new key, or omit it, with maop task replan ${task.id}`
+                : `Dependency '${dead.title}' is ${dead.state} and can no longer finish: revise this task's deps (maop task revise ${task.id})`,
             data: { reason: 'child_cannot_finish', childId: dead.id },
           })
           continue

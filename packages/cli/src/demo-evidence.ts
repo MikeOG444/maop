@@ -139,7 +139,8 @@ export async function evaluatePoolRun(store: Store, parentId: string, opts: Evid
     const starts = store.listClaims(k.id).filter((c) => c.step === 'execute').map((c) => Date.parse(c.claimedAt))
     for (const depId of k.deps) {
       const pass = store.listVerifications(depId).find((v) => v.verdict === 'pass')
-      if (!pass || starts.some((s) => s < Date.parse(pass.createdAt))) {
+      // only a START counts: before the prerequisite passed, or with no pass at all
+      if (starts.some((s) => !pass || s < Date.parse(pass.createdAt))) {
         early.push(`'${k.title}' started before '${store.getTask(depId)?.title ?? depId}' was verified`)
       }
     }

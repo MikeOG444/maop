@@ -20,6 +20,9 @@ export const BACKSTOP_GRACE_MS = 30_000
  */
 export const WORKER_HEARTBEAT_MS = 10_000
 
+/** Cap on ALL dependency content in one handoff prompt. */
+const DEP_TOTAL_MAX_CHARS = 60_000
+
 /** Cap on each dependency's inline artifact content in a handoff prompt. */
 const DEP_CONTENT_MAX_CHARS = 12_000
 
@@ -46,18 +49,29 @@ export function dependencySummaries(store: Store, task: Task): string[] {
     for (const l of delivery.artifact.links ?? []) {
       if (seen.has(l.deliveryId)) continue
       seen.add(l.deliveryId)
-      const linked = store.getDelivery(l.deliveryId)
       out += `\n${indent}Verified part "${l.title}" (${l.taskId}, delivery ${l.deliveryId}): ${l.summary}`
-      out += parts(linked, indent + '  ', seen)
+      // an assembled delivery already carries its parts' content; older ones only link it
+      if (!delivery.artifact.content) out += parts(store.getDelivery(l.deliveryId), indent + '  ', seen)
     }
     return out
   }
-  return task.deps.map((depId) => {
+  const summarize = (depId: string): string => {
     const dep = store.getTask(depId)
     if (!dep) return `- ${depId}: (task record missing)`
     const delivery = store.latestDelivery(depId)
     const line = `- ${dep.id} "${dep.title}" [${dep.state}] — ${delivery ? delivery.artifact.summary : 'no delivery recorded'}`
     return line + parts(delivery, '  ', new Set())
+  }
+  let budget = DEP_TOTAL_MAX_CHARS
+  return task.deps.map((depId) => {
+    const entry = summarize(depId)
+    if (entry.length <= budget) {
+      budget -= entry.length
+      return entry
+    }
+    const kept = entry.slice(0, Math.max(0, budget))
+    budget = 0
+    return `${kept}\n  [dependency content truncated: the ${DEP_TOTAL_MAX_CHARS}-character budget for dependencies in one prompt is used up]`
   })
 }
 

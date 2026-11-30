@@ -252,8 +252,10 @@ export function createApp(opts: ApiOptions): Hono {
     if (!body || typeof body.reason !== 'string' || typeof body.by !== 'string' || body.by === '') {
       return c.json({ error: 'body must be { reason: string, by: string }' }, 400)
     }
+    const refusal = store.replanRefusal(id, body.by)
+    if (refusal) return c.json({ error: refusal }, refusal.startsWith('only the owner') ? 403 : 409)
     const task = store.requestReplan(id, body.by, body.reason)
-    if (!task) return c.json({ error: 'task cannot be replanned: never planned, terminal, or a step is running' }, 409)
+    if (!task) return c.json({ error: 'task cannot be replanned' }, 409)
     return c.json(task)
   })
 

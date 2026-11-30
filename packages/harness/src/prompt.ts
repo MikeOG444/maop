@@ -47,15 +47,15 @@ function planningContract(
   const lastLevel = budget ? level >= budget.maxDepth : false
   return [
     'You are PLANNING this task. First decide its size from the WORK, by whether you can define executable work from the context you have, the outcomes, scope, dependencies and the project limits. Document length alone never decides size: a long, fully specified change can be a single task, and a short brief can need several planning passes.',
-    '- "single": one catalog role can deliver one bounded outcome with the available context, clear acceptance criteria and a feasible execution budget. Route it directly: plan = { "assessment": {...}, "role": "<role>" } with no children.',
+    '- "single": one catalog role can deliver one bounded outcome with the available context, clear acceptance criteria and a feasible execution budget. Route it directly: plan = { "assessment": {...}, "role": "<role>", "deliverable": "<the expected artifact>" } with no children.',
     '- "flat": you can specify every necessary task now, each with a role, bounded scope, acceptance criteria and dependencies. Use one plan even if it has several tasks or roles. No briefs.',
     '- "oversized": at least one substantial outcome still needs its own plan before its executable tasks can be specified confidently. Make that outcome a child brief ("kind": "brief", no role); it goes through its own planning pass. Other branches can be executable tasks right away.',
     '- When progress depends on the owner (choosing an outcome, changing scope, granting approval), a choice only the owner can make: return status "awaiting_approval" with the specific decision instead of a plan. For missing source material: return status "blocked" with a blocker naming what is missing.',
     '',
     'Return status "delivered" with plan = { "assessment": { "size": "single"|"flat"|"oversized", "rationale": "<why this size>" }, "parent": {...}, "children": [...], "notes"? }.',
     '"parent" says how THIS task closes once every child is verified:',
-    '- { "mode": "assemble" } when its only job is to collect the verified child outputs: MAOP assembles them itself, no role needed.',
-    '- { "mode": "combine", "role": "<role>" } when the outputs need real work to become the deliverable (for example a tech-writer turning three pages into one guide).',
+    '- { "mode": "assemble" } when its only job is to collect the verified child outputs: MAOP assembles them itself, no role needed. The assembled result is each verified child\'s content, in plan order, under its title, with links to the exact versions.',
+    '- { "mode": "combine", "role": "<role>" } when the outputs need real work to become the deliverable (for example a tech-writer turning three pages into one guide). Also set "deliverable" if this task has none.',
     'Either way an independent verifier then checks the result against THIS task\'s own acceptance criteria.',
     '',
     'Every child is a complete handoff, or the whole plan is rejected:',

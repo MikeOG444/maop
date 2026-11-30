@@ -309,6 +309,8 @@ export const PlanOutputSchema = z
     role: z.string().optional(),
     /** How the parent closes after its children are verified. */
     parent: ParentClosingSchema.optional(),
+    /** single or combine: the expected deliverable of THIS task, when it has none yet. */
+    deliverable: z.string().optional(),
     notes: z.string().optional(),
   })
   .superRefine((plan, ctx) => {

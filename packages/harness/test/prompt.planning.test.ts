@@ -93,3 +93,9 @@ describe('verifying a parent', () => {
     expect(prompt).toContain('doc:/tmp/prd.md')
   })
 })
+
+it('tells the planner what an assembled result contains and that executed parents state a deliverable', () => {
+  const prompt = buildPrompt(assignment('planner'), role, { availableRoles })
+  expect(prompt).toContain("The assembled result is each verified child's content, in plan order, under its title")
+  expect(prompt).toContain('"deliverable": "<the expected artifact>"')
+})

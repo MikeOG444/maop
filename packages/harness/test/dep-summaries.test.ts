@@ -43,3 +43,17 @@ it('a dependency that was assembled shows each verified part, with its content',
     expect(text).toContain(`The ${title} text.`)
   }
 })
+
+it('caps the total dependency content in one prompt', () => {
+  const big = 'x'.repeat(11_000)
+  const deps = Array.from({ length: 12 }, (_, i) => {
+    const t = store.createTask(fullSpec({ title: `Dep ${i}` }), 'human:mike')
+    store.transition(t.id, ['tasked'], 'ready', 'test')
+    store.completeStep(claim(t, 'agent:w'), { status: 'delivered', artifact: { kind: 'text', summary: 's', content: big } }, 'agent:w')
+    return t.id
+  })
+  const t = store.createTask(fullSpec({ title: 'Consumer', deps }), 'human:mike')
+  const text = dependencySummaries(store, t).join('\n')
+  expect(text.length).toBeLessThan(70_000)
+  expect(text).toContain('[dependency content truncated')
+})

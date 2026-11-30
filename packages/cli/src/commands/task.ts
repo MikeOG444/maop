@@ -475,8 +475,11 @@ async function taskReplan(argv: string[]): Promise<number> {
   const ctx = openContext()
   try {
     requireTask(ctx, id)
-    const task = ctx.store.requestReplan(id, asActor(args.str('by')), reason)
-    if (!task) throw new CliError(`task ${id} cannot be replanned: never planned, terminal, or a step is running`)
+    const actor = asActor(args.str('by'))
+    const refusal = ctx.store.replanRefusal(id, actor)
+    if (refusal) throw new CliError(`cannot replan: ${refusal}${refusal.startsWith('only the owner') ? ' (pass --by <owner>)' : ''}`)
+    const task = ctx.store.requestReplan(id, actor, reason)
+    if (!task) throw new CliError(`task ${id} cannot be replanned`)
     console.log(`${task.id} → planning; the next plan reuses its existing children by key`)
     return 0
   } finally {

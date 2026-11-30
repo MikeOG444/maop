@@ -163,3 +163,81 @@ describe('review fixes', () => {
     expect(store.requestReplan(r.id, OWNER, 'x')).toBeNull()
   })
 })
+
+describe('final review and live-run fixes', () => {
+  it('an assembled delivery contains the verified children\'s content, so criteria about the result are checkable', () => {
+    const r = root()
+    apply(r, plan([kid('a'), kid('b')]))
+    finishKids(r)
+    const d = store.latestDelivery(r.id)!
+    expect(d.artifact.kind).toBe('text')
+    expect(d.artifact.content).toContain('## a')
+    expect(d.artifact.content).toContain('a body')
+    expect(d.artifact.content).toContain('b body')
+    expect(d.artifact.links).toHaveLength(2)
+  })
+
+  it('R1. a replan gives a parent a fresh attempt budget', () => {
+    const r = store.createTask(fullSpec({ title: 'PRD', role: undefined, maxAttempts: 2 }), OWNER)
+    store.transition(r.id, ['tasked'], 'planning', 'test')
+    apply(r, plan([kid('a')], { mode: 'combine', role: 'implementer' }))
+    finishKids(r)
+    for (let round = 0; round < 2; round++) {
+      store.db.prepare(`UPDATE tasks SET run_after = NULL WHERE id = ?`).run(r.id)
+      store.completeStep(claim(store.getTask(r.id)!, 'agent:w2'), { status: 'delivered', artifact: { kind: 'text', summary: 'g', content: 'g' } }, 'agent:w2')
+      store.completeStep(claim(store.getTask(r.id)!, 'agent:v'), results(r, ['AC-2']), 'agent:v')
+    }
+    expect(store.getTask(r.id)!.state).toBe('blocked') // attempts used up: open, not failed
+    const replanned = store.requestReplan(r.id, OWNER, 'add work')!
+    expect([replanned.attempts, replanned.verifyAttempts]).toEqual([0, 0])
+    // one malformed planner output no longer fails the whole PRD
+    store.completeStep(claim(replanned, 'agent:p'), { status: 'failed', notes: 'bad output' }, 'agent:p')
+    expect(store.getTask(r.id)!.state).not.toBe('failed')
+  })
+
+  it('R2. a brief planned as single or combine gets its deliverable from the plan', () => {
+    const r = root()
+    apply(r, plan([brief('up')], { mode: 'assemble' }, 'oversized'))
+    const up = byKey(r, 'up')
+    expect(apply(up, { assessment: { size: 'single', rationale: 'one writer' }, role: 'implementer' })).toBe('plan_rejected')
+    store.db.prepare(`UPDATE tasks SET run_after = NULL WHERE id = ?`).run(up.id)
+    expect(apply(store.getTask(up.id)!, { assessment: { size: 'single', rationale: 'one writer' }, role: 'implementer', deliverable: 'The upload spec as Markdown text' })).toBe('planned')
+    orchestrator.tick()
+    const after = store.getTask(up.id)!
+    expect(after.deliverable).toBe('The upload spec as Markdown text')
+    expect(after.state).toBe('ready') // not parked in intake
+  })
+
+  it('R3. a dead child that is no longer needed is dropped by a replan that omits it', () => {
+    const r = root()
+    apply(r, plan([kid('a'), kid('b')]))
+    store.cancelTask(byKey(r, 'b').id, OWNER, 'not needed')
+    orchestrator.tick()
+    store.requestReplan(r.id, OWNER, 'drop b')
+    expect(apply(r, plan([kid('a')]))).toBe('planned')
+    expect(store.getTask(r.id)!.deps).toEqual([byKey(r, 'a').id])
+  })
+
+  it("R4. a planned child's owner is the parent's owner, whatever the planner wrote", () => {
+    const r = root()
+    apply(r, plan([kid('a', { owner: 'agent:planner' })]))
+    expect(byKey(r, 'a').owner).toBe(OWNER)
+  })
+
+  it('R6. a refused replan names the owner who can do it', () => {
+    const r = root()
+    apply(r, plan([kid('a')]))
+    expect(store.replanRefusal(r.id, 'human:eve')).toBe(`only the owner ${OWNER} can replan ${r.id}`)
+    expect(store.replanRefusal(r.id, OWNER)).toBeNull()
+  })
+
+  it('R7. a closing parent names any dead dependency, not only its own children', () => {
+    const r = root()
+    const outside = store.createTask(fullSpec({ title: 'Prerequisite' }), OWNER)
+    apply(r, plan([kid('a')]))
+    store.db.prepare(`UPDATE tasks SET deps = ? WHERE id = ?`).run(JSON.stringify([...store.getTask(r.id)!.deps, outside.id]), r.id)
+    store.cancelTask(outside.id, OWNER, 'dropped')
+    orchestrator.tick()
+    expect(store.getTask(r.id)!.blockedReason).toMatch(/^Dependency 'Prerequisite' is canceled/)
+  })
+})

@@ -1317,12 +1317,13 @@ export class Store {
       // execution retry budget (mirrors releaseClaim and scope_mismatch)
       this.db
         .prepare(
-          `UPDATE tasks SET deps = ?, role = ?, closing = ?, state = 'tasked', attempts = ?, run_after = NULL, blocked_reason = NULL, updated_at = ? WHERE id = ?`
+          `UPDATE tasks SET deps = ?, role = ?, closing = ?, deliverable = ?, state = 'tasked', attempts = ?, run_after = NULL, blocked_reason = NULL, updated_at = ? WHERE id = ?`
         )
         .run(
           J.str(fields.deps ?? task.deps),
           fields.role === undefined ? (task.role ?? null) : fields.role,
           fields.closing === undefined ? task.closing : fields.closing,
+          plan.deliverable?.trim() || task.deliverable,
           claim.attempt - 1,
           nowIso(),
           task.id
@@ -1356,6 +1357,14 @@ export class Store {
     if (changed.length) return this.rejectPlan(claim, task, who, changed)
 
     const fresh = plan.children.filter((c) => !existing.has(planChildKey(c)))
+    // a task that will execute (single, or combine) needs an expected deliverable
+    const willExecute = (closing?.mode === 'combine') || (!closing && plan.role)
+    const deliverable = plan.deliverable?.trim() || task.deliverable
+    if (willExecute && !deliverable) {
+      return this.rejectPlan(claim, task, who, [
+        `'${task.title}': this plan has the task executed by a role, so it must state "deliverable" (the expected artifact)`,
+      ])
+    }
 
     // Stop conditions: the branch stops, the rest of the tree keeps moving.
     const stop = (limit: string, why: string, unresolved: string[]): string => {
@@ -1402,12 +1411,18 @@ export class Store {
       )
     }
     const sameClosing = closing ? closing.mode === task.closing && (closing.mode !== 'combine' || closing.role === task.role) : (plan.role ?? null) === (task.role ?? null)
-    if (applied.length > 0 && fresh.length === 0 && sameClosing) {
+    const listed = new Set(plan.children.map((c) => planChildKey(c)))
+    const dropsDead = [...existing.entries()].some(
+      ([k, c]) => !listed.has(k) && task.deps.includes(c.id) && (c.state === 'canceled' || c.state === 'superseded' || c.state === 'failed')
+    )
+    if (applied.length > 0 && fresh.length === 0 && sameClosing && !dropsDead) {
       return stop('the replan makes no progress', 'It creates no new child and changes nothing about how this task closes.', [])
     }
 
     const rootDocs = this.rootOf(task.id).context.filter((r) => r.startsWith('doc:'))
-    const withSources = (c: (typeof fresh)[number]) => ({ ...c, context: [...new Set([...c.context, ...rootDocs])] })
+    // children inherit the pinned source PRD, and the parent's accountable
+    // owner: authority over the branch is not the planner's to assign
+    const withSources = (c: (typeof fresh)[number]) => ({ ...c, owner: task.owner || c.owner, context: [...new Set([...c.context, ...rootDocs])] })
     const rejected = this.planHandoffProblems(task, fresh.map(withSources))
     if (rejected.length) return this.rejectPlan(claim, task, who, rejected)
 
@@ -1476,13 +1491,28 @@ export class Store {
       const children = this.listTasks({ parentId: task.id, limit: 2000 }).filter((c) => task.deps.includes(c.id))
       if (links.length !== children.length || links.length === 0) return
       const attempt = this.listDeliveries(task.id).length + 1
-      const artifact = { kind: 'none' as const, summary: `Assembled from ${links.length} verified child outputs`, links }
+      // The assembled result is a real artifact: the exact verified child
+      // versions, in plan order, so the parent's own criteria can be checked
+      // against it. Built only from the linked deliveries.
+      const sections = links.map((l) => {
+        const d = this.getDelivery(l.deliveryId)!
+        const body =
+          d.artifact.content ??
+          (d.artifact.kind === 'git' ? `Commit ${d.artifact.commit}${d.artifact.branch ? ` on ${d.artifact.branch}` : ''}${d.artifact.repo ? ` in ${d.artifact.repo}` : ''}.` : d.artifact.summary)
+        return `## ${l.title}\n\n_Verified delivery ${l.deliveryId} of task ${l.taskId} (attempt ${l.attempt})._\n\n${body.trim()}`
+      })
+      const artifact = {
+        kind: 'text' as const,
+        summary: `Assembled from ${links.length} verified child outputs`,
+        content: `# ${task.title}\n\nAssembled from ${links.length} verified child outputs.\n\n${sections.join('\n\n')}\n`,
+        links,
+      }
       this.db
         .prepare(
           `INSERT INTO deliveries(id, task_id, revision, attempt, artifact, checks, unresolved, evidence, created_by, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`
         )
         .run(newId('d'), task.id, task.revision, attempt, J.str(artifact), '[]', '[]', 'assembled by MAOP from the verified child outputs', ASSEMBLER, nowIso())
-      this.event(task.id, EVENT.DELIVERY_RECORDED, ASSEMBLER, { attempt, artifactKind: 'none', summary: artifact.summary, assembled: true })
+      this.event(task.id, EVENT.DELIVERY_RECORDED, ASSEMBLER, { attempt, artifactKind: 'text', summary: artifact.summary, assembled: true })
       this.db.prepare(`UPDATE tasks SET verify_attempts = 0 WHERE id = ?`).run(task.id)
       this.setState(task.id, 'delivered', actor, 'tasked', { assembled: true })
       done = true
@@ -1507,9 +1537,27 @@ export class Store {
     if (this.listPlans(taskId).length === 0 && this.listTasks({ parentId: taskId, limit: 1 }).length === 0) return null
     // the accountable owner directs replanning; a pending decision is resolved, not bypassed
     if (task.owner.trim() && actor !== task.owner) return null
-    return this.transition(taskId, ['tasked', 'ready', 'blocked', 'delivered', 'intake'], 'planning', actor, {
-      data: { replan: true, reason },
-    })
+    let moved: Task | null = null
+    this.db.transaction(() => {
+      moved = this.transition(taskId, ['tasked', 'ready', 'blocked', 'delivered', 'intake'], 'planning', actor, {
+        data: { replan: true, reason },
+      })
+      // a new planning round is a new chance: fresh attempt and verify budgets
+      if (moved) this.db.prepare(`UPDATE tasks SET attempts = 0, verify_attempts = 0 WHERE id = ?`).run(taskId)
+    }).immediate()
+    return moved ? this.getTask(taskId)! : null
+  }
+
+  /** Why `actor` may not replan `taskId`, naming who can; null when allowed. */
+  replanRefusal(taskId: string, actor: string): string | null {
+    const task = this.getTask(taskId)
+    if (!task) return `no task ${taskId}`
+    if (TERMINAL_STATES.includes(task.state)) return `${taskId} is ${task.state}`
+    if (task.owner.trim() && actor !== task.owner) return `only the owner ${task.owner} can replan ${taskId}`
+    if (task.state === 'awaiting_approval') return `${taskId} is waiting on a decision; resolve it first`
+    if (task.state === 'executing' || task.state === 'verifying') return `${taskId} has a step running; wait for it`
+    if (this.listPlans(taskId).length === 0 && this.listTasks({ parentId: taskId, limit: 1 }).length === 0) return `${taskId} has never been planned`
+    return null
   }
 
   /** Handoff problems of a plan's children, one line per incomplete child; empty when every child is complete. */

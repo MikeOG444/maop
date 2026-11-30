@@ -126,3 +126,13 @@ describe('evaluateTreeRun', () => {
     expect((await failures(runTree({ selfVerifiedRoot: true }))).join('\n')).toMatch(/closure: 'Launch athlete video feedback' was verified by its own deliverer/)
   })
 })
+
+it('a dependent that never started is not reported as starting early', async () => {
+  const rootId = runTree()
+  const coach = store.listTasks({ parentId: rootId }).find((k) => k.planKey === 'coach')!
+  // as in the live record: the dependent never ran at all
+  store.db.prepare(`DELETE FROM runs WHERE task_id = ?`).run(coach.id)
+  store.db.prepare(`DELETE FROM claims WHERE task_id = ?`).run(coach.id)
+  store.db.prepare(`DELETE FROM verifications WHERE task_id IN (SELECT id FROM tasks WHERE title = 'Video upload')`).run()
+  expect((await failures(rootId)).join('\n')).not.toMatch(/dependency-order/)
+})

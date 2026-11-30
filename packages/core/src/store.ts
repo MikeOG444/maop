@@ -5,6 +5,7 @@ import { dirname } from 'node:path'
 import { claimEligibility, type ClaimCandidate } from './eligibility.ts'
 import { newId, nowIso } from './ids.ts'
 import type { PlanningLimits } from './config.ts'
+import { ProjectRegistry } from './registry.ts'
 import { ADDED_COLUMNS, ADDED_INDEXES_SQL, SCHEMA_SQL, SCHEMA_VERSION } from './schema.ts'
 import {
   assessHandoff,
@@ -243,6 +244,8 @@ const BACKOFF_CAP_MS = 15 * 60_000
  */
 export class Store {
   readonly db: Database.Database
+  /** The project registry and owner settings (schema v5). */
+  readonly projects: ProjectRegistry
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true })
@@ -283,6 +286,10 @@ export class Store {
     if (stored != null && Number(stored) < SCHEMA_VERSION) {
       this.db.prepare(`UPDATE meta SET value = ? WHERE key = 'schema_version'`).run(String(SCHEMA_VERSION))
     }
+    // v4 -> v5: every project id already used by tasks becomes a registered
+    // (legacy, path-less) project, so its history stays reachable.
+    this.projects = new ProjectRegistry(this.db)
+    this.projects.registerLegacy()
   }
 
   close(): void {
@@ -370,6 +377,10 @@ export class Store {
     opts: { hold?: boolean; planKey?: string; planSpecHash?: string; requirements?: string[] } = {}
   ): Task {
     const parsed = TaskSpecInputSchema.parse(input)
+    // A task in a project with a repository works in that repository unless
+    // its scope names another one.
+    const project = this.projects.get(parsed.project)
+    if (project?.path && !parsed.scope.repo) parsed.scope = { ...parsed.scope, repo: project.path }
     const { criteria, unresolved } = normalizeCriteria(parsed.acceptanceCriteria, [], this.sourceCriteria(parsed.parentId))
     if (unresolved.length) throw new Error(`unknown source criterion reference: ${unresolved.join(', ')}`)
     const spec = { ...parsed, acceptanceCriteria: criteria }
@@ -388,6 +399,15 @@ export class Store {
     // opts.hold parks the task in 'intake' regardless of completeness: intake parking for the CLI's no-dispatch path.
     const state: TaskState = opts.hold || gaps.length > 0 ? 'intake' : 'tasked'
     this.db.transaction(() => {
+      // a project first named by a task is registered (legacy, no path) so
+      // the registry always lists every project that has history
+      if (!project) {
+        this.db
+          .prepare(
+            `INSERT INTO projects(id, name, path, source, status, created_at, updated_at) VALUES(?, ?, NULL, 'legacy', 'active', ?, ?) ON CONFLICT(id) DO NOTHING`
+          )
+          .run(spec.project, spec.project, now, now)
+      }
       this.db
         .prepare(
           `INSERT INTO tasks(id, project, parent_id, title, outcome, owner, role, verify_role,

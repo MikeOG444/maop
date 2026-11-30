@@ -702,6 +702,13 @@ export const EVENT = {
   POOL_BLOCKED: 'pool.blocked',
   RUN_RECORDED: 'run.recorded',
   PURGE: 'purge',
+  // Project registry rows (task_id null).
+  PROJECT_REGISTERED: 'project.registered',
+  PROJECT_UPDATED: 'project.updated',
+  PROJECT_ARCHIVED: 'project.archived',
+  PROJECT_UNARCHIVED: 'project.unarchived',
+  PROJECT_FORGOTTEN: 'project.forgotten',
+  SETTING_CHANGED: 'setting.changed',
   NOTE: 'note',
 } as const
 export type EventType = (typeof EVENT)[keyof typeof EVENT]

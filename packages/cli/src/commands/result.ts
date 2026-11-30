@@ -38,7 +38,10 @@ function printView(v: ResultView, withDiff: boolean): void {
   }
   if (v.conflict) {
     console.log(`  conflict:  ${v.conflict.children.map((c) => `'${c.title}' (${c.taskId})`).join(', ')} in ${v.conflict.files.join(', ')}`)
-    if (v.conflict.decisionId) console.log(`  decide:    maop decide ${v.conflict.decisionId} approve   ${dim('(retry the integration)')}`)
+    for (const c of v.conflict.commands) {
+      console.log(`  resolve:   ${c}   ${dim(c.includes(' rework ') ? '(redo that child on top of the other’s verified work)' : '(split the work differently)')}`)
+    }
+    if (v.conflict.decisionId) console.log(`  decide:    maop decide ${v.conflict.decisionId} approve   ${dim('(retry the integration unchanged)')}`)
   }
   if (v.workspace) console.log(`  workspace: ${v.workspace}`)
   if (v.remotes.length) console.log(`  remotes:   ${v.remotes.map((r) => `${r.name} ${r.url}`).join(', ')}`)

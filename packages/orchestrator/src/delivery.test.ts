@@ -356,6 +356,46 @@ describe('a merge conflict keeps the parent open and asks the owner', () => {
     expect(store.listDecisions({ taskId: root.id, status: 'pending' })).toHaveLength(0)
   })
 
+  it('the owner reworks one child on top of the other: the replacement starts from its verified commit and the parent integrates it', async () => {
+    const project = await start('create', join(dir, 'rework'))
+    const root = releasePrd(project, 'Banner', CONFLICTING)
+    await drive(() => state(root.id) === 'blocked')
+    const [red, blue] = kids(root)
+    // the guidance names commands that work: children are done, so rework (not revise)
+    const reason = store.getTask(root.id)!.blockedReason!
+    expect(reason).toContain(`maop task rework ${red!.id} or maop task rework ${blue!.id}`)
+    expect(reason).toContain(`maop task replan ${root.id} --reason`)
+    expect(reason).not.toContain('task revise')
+    const needs = new ProgressContext(store, config).needsYou(root.id)
+    expect(needs[0]!.description).toContain(`maop task rework ${blue!.id}`)
+    const view = await orch.delivery.result(root.id)
+    expect(view.conflict!.commands).toEqual([`maop task rework ${red!.id}`, `maop task rework ${blue!.id}`, `maop task replan ${root.id} --reason "split the conflicting work"`])
+
+    const app = createApp({ config, store, catalog, delivery: orch.delivery })
+    const post = (path: string, body: unknown) => app.request(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+    expect((await post(`/api/tasks/${blue!.id}/rework`, { by: 'human:other' })).status).toBe(403)
+    expect((await post(`/api/tasks/${root.id}/rework`, { by: 'human:mike' })).status).toBe(409) // not a conflicting child
+    const res = await post(`/api/tasks/${blue!.id}/rework`, { by: 'human:mike' })
+    expect(res.status).toBe(200)
+    const out = (await res.json()) as { replacement: Task; superseded: Task; parent: Task }
+    expect(out.superseded).toMatchObject({ id: blue!.id, state: 'superseded', supersededBy: out.replacement.id })
+    expect(out.replacement).toMatchObject({ title: blue!.title, parentId: root.id, planKey: 'blue' })
+    expect(out.replacement.deps).toContain(red!.id)
+    expect(out.replacement.scope.notes).toMatch(/Rework after an integration conflict: .*'Make the banner red'.* in src\/banner\.js/)
+    expect(out.parent.state).toBe('tasked')
+    expect(store.getTask(root.id)!.deps).toEqual([red!.id, out.replacement.id])
+    expect(store.listDecisions({ taskId: root.id, status: 'pending' })).toHaveLength(0) // the question is withdrawn
+
+    await drive(() => state(root.id) === 'done' && store.git.publication(root.id, store.git.rootResult(root.id)?.commit ?? '')?.status === 'succeeded')
+    const redCommit = store.git.verifiedDelivery(red!.id)!.delivery.artifact.commit!
+    const newCommit = store.git.verifiedDelivery(out.replacement.id)!.delivery.artifact.commit!
+    expect(git(project.path!, 'merge-base', '--is-ancestor', redCommit, newCommit)).toBe('') // started from red's verified commit
+    const done = await orch.delivery.result(root.id)
+    expect(done.status).toBe('published')
+    expect(git(project.path!, 'show', `${done.published!.branch}:src/banner.js`)).toBe("export const color = 'blue'")
+    expect(store.getTask(root.id)!.state).toBe('done')
+  })
+
   it('a dependent task whose prerequisites conflict is blocked naming them, before its agent runs', async () => {
     const project = await start('create', join(dir, 'prereq'))
     const root = releasePrd(project, 'Banner', [

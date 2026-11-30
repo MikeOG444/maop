@@ -74,7 +74,8 @@ function viewHtml({ view: v, diff, open }) {
     : ''
   const conflict = v.conflict
     ? `<div class="res-combined bad"><b>${esc(v.conflict.children.map((c) => c.title).join(' and '))}</b> change the same lines in
-        <span class="mono">${esc(v.conflict.files.join(', '))}</span>. The task stays open; the decision is in Needs you.</div>`
+        <span class="mono">${esc(v.conflict.files.join(', '))}</span>. The task stays open. Rework one child on top of the other's verified work, or replan:</div>
+      ${(v.conflict.commands ?? []).map((cmd) => copyRow(cmd.includes(' rework ') ? 'rework' : 'replan', cmd)).join('')}`
     : ''
   const ver = v.verification
     ? `<details class="res-preview"><summary>Verification ${esc(ver_(v.verification))}</summary>

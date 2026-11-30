@@ -19,11 +19,13 @@ ${bold('Tasks')}
   task ack <id> [--by name]                           Acknowledge a presented task
   task revise <id> --file patch.json --reason R       Amend the spec (bumps revision, re-routes)
   task release <id> [--dry-run]                       Release a parked draft PRD (shows the target, pins the base)
+  task rework <child-id> [--by name]                  Integration conflict: redo that child on top of the other's verified work
 
 ${bold('Results')}
   result <prd-id> [--diff]                            A PRD's code result: published branch maop/…, diff, evidence, commands
   result <prd-id> merge|push [--remote r]             Merge into the base branch / push the branch (explicit, recorded)
   result <prd-id> remote add <name> <url>             Add a remote to the project repository
+  result <prd-id> publish                             Retry a failed publication of the verified result now
 
 ${bold('Decisions')}
   decisions [--status pending|approved|denied]        Decision inbox (default: pending)

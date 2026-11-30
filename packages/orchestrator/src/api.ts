@@ -371,6 +371,22 @@ export function createApp(opts: ApiOptions): Hono {
     return c.json(task)
   })
 
+  // The owner's exit from an integration conflict: replace a conflicting
+  // verified child with a new task that starts from the other children's
+  // verified commits (GitDeliveries.reworkConflictChild).
+  app.post('/api/tasks/:id/rework', async (c) => {
+    const id = c.req.param('id')
+    if (!store.getTask(id)) return c.json({ error: 'not found' }, 404)
+    const body = await readJsonObject(c)
+    if (!body || typeof body.by !== 'string' || body.by === '') return c.json({ error: 'body must be { by: string }' }, 400)
+    try {
+      return c.json(store.git.reworkConflictChild(id, body.by))
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      return c.json({ error: message }, message.startsWith('only the owner') ? 403 : 409)
+    }
+  })
+
   // The owner confirms acceptance criteria on a traceable revision, keeping
   // claims, checkpoints and saved output (legacy work recorded without them).
   app.post('/api/tasks/:id/confirm-criteria', async (c) => {

@@ -92,7 +92,8 @@ export interface ResultView {
   diff: DiffView | null
   workspace: string | null
   remotes: { name: string; url: string }[]
-  conflict: { decisionId: string | null; children: { taskId: string; title: string }[]; files: string[]; reason: string } | null
+  /** An integration conflict: who, where, and the exact commands that resolve it (`maop task rework <child>` per child, `maop task replan <parent>`). */
+  conflict: { decisionId: string | null; children: { taskId: string; title: string }[]; files: string[]; reason: string; commands: string[] } | null
   actions: { id: string; kind: string; status: string; key: string; result: unknown; createdAt: string; updatedAt: string }[]
   commands: { switch: string | null; diff: string | null; log: string | null; open: string | null; merge: string | null; push: string | null; publish: string | null }
 }
@@ -473,7 +474,14 @@ export class ProjectDelivery {
       view.message = root.blockedReason
       const d = this.store.listDecisions({ taskId: root.id, limit: 50 }).find((x) => (x.payload as { type?: string } | null)?.type === 'integration_conflict')
       const payload = (d?.payload ?? {}) as { children?: { taskId: string; title: string }[]; files?: string[] }
-      view.conflict = { decisionId: d?.status === 'pending' ? d.id : null, children: payload.children ?? [], files: payload.files ?? [], reason: root.blockedReason }
+      const children = payload.children ?? []
+      view.conflict = {
+        decisionId: d?.status === 'pending' ? d.id : null,
+        children,
+        files: payload.files ?? [],
+        reason: root.blockedReason,
+        commands: [...children.map((c) => `maop task rework ${c.taskId}`), `maop task replan ${root.id} --reason "split the conflicting work"`],
+      }
     } else if (delivery && (root.state === 'delivered' || root.state === 'verifying')) {
       view.status = 'verifying'
       view.message = `Code result ${view.commit?.slice(0, 12)} delivered; an independent verifier is checking it.`

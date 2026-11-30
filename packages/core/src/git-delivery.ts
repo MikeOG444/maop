@@ -378,9 +378,11 @@ export class GitDeliveries {
       if (!plan || plan.key !== key) return
       const files = conflict.files.length ? conflict.files.join(', ') : '(files not reported)'
       const who = names(conflict.children)
+      const rework = conflict.children.map((c) => `maop task rework ${c.taskId}`).join(' or ')
       const reason =
         `${INTEGRATION_CONFLICT} the verified work of ${who} conflicts in ${files}. ` +
-        `Fix one of them (maop task revise <child>) and approve the retry in Needs you, or replan this task (maop task replan ${parentId}).`
+        `Rework one of them on top of the other (${rework}): MAOP replaces it with a new task that starts from the other's verified commit. ` +
+        `Or replan this task (maop task replan ${parentId} --reason "split the conflicting work").`
       const moved = this.store.transition(parentId, ['tasked'], 'blocked', actor, {
         blockedReason: reason,
         data: { reason: 'integration_conflict', key, children: conflict.children.map((c) => c.taskId), files: conflict.files },
@@ -393,9 +395,10 @@ export class GitDeliveries {
         title: `Integration conflict in '${plan.parent.title}'`,
         description:
           `MAOP could not combine the verified work of ${who}: they change the same lines in ${files}. ` +
-          `Nothing was merged and the task stays open. Either fix one of the children so they no longer overlap ` +
-          `(revise it: maop task revise <child-id>) and approve this to retry the integration, or replan the task ` +
-          `(maop task replan ${parentId}) to split the work differently.`,
+          `Nothing was merged and the task stays open. Rework one of them on top of the other (${rework}): ` +
+          `MAOP replaces it with a new task with the same spec that starts from the other's verified commit, and integrates the replacement. ` +
+          `Or replan the task (maop task replan ${parentId} --reason "split the conflicting work") to split the work differently. ` +
+          `Approving this only retries the integration as it is.`,
         payload: { type: 'integration_conflict', parentId, key, children: conflict.children, files: conflict.files },
         requestedBy: actor,
       })
@@ -427,6 +430,96 @@ export class GitDeliveries {
       this.store.resolveDecision(d.id, 'denied', actor, 'withdrawn: the task moved on (replanned, revised or closed); there is nothing left to decide')
     }
     return retried
+  }
+
+  /**
+   * The owner's exit from an integration conflict: replace one conflicting
+   * verified child with a new task that has the same spec, a note naming the
+   * conflict, and the other conflicting children as dependencies — so it
+   * starts from their verified commits (prerequisite hand-down) and its work
+   * merges cleanly on top of them. The old child is superseded (its verified
+   * record stays), the replacement takes its place in the parent's deps and
+   * plan key (a later replan reuses it), the parent goes back to 'tasked' to
+   * wait for it, and the open conflict decision is withdrawn. Throws an Error
+   * naming why when `childId` is not a child in a current integration
+   * conflict.
+   */
+  reworkConflictChild(childId: string, actor: string): { replacement: Task; superseded: Task; parent: Task } {
+    let out: { replacement: Task; superseded: Task; parent: Task } | null = null
+    this.store.db.transaction(() => {
+      const child = this.store.getTask(childId)
+      if (!child) throw new Error(`no task ${childId}`)
+      const parent = child.parentId ? this.store.getTask(child.parentId) : undefined
+      if (!parent || parent.state !== 'blocked' || !parent.blockedReason?.startsWith(INTEGRATION_CONFLICT)) {
+        throw new Error(`${childId} is not part of an integration conflict: only a child of a parent blocked by an integration conflict can be reworked`)
+      }
+      if (parent.owner.trim() && actor !== parent.owner) throw new Error(`only the owner ${parent.owner} can rework the children of ${parent.id}`)
+      const decision = this.store
+        .listDecisions({ taskId: parent.id, limit: 50 })
+        .find((d) => (d.payload as { type?: string } | null)?.type === 'integration_conflict')
+      const payload = (decision?.payload ?? {}) as { children?: { taskId: string; title: string }[]; files?: string[] }
+      const involved = payload.children ?? []
+      if (!involved.some((c) => c.taskId === childId)) {
+        throw new Error(`${childId} is not one of the conflicting children of ${parent.id} (${involved.map((c) => c.taskId).join(', ') || 'none recorded'})`)
+      }
+      if (!DEP_SATISFIED_STATES.includes(child.state)) throw new Error(`${childId} is ${child.state}, not verified`)
+      const others = involved.filter((c) => c.taskId !== childId && parent.deps.includes(c.taskId))
+      const files = (payload.files ?? []).join(', ') || '(files not reported)'
+      const note =
+        `Rework after an integration conflict: the verified work of '${child.title}' (${child.id}) conflicted with ` +
+        `${names(others)} in ${files}. This task starts from ${others.length === 1 ? 'that task’s' : 'their'} verified commit${others.length === 1 ? '' : 's'}: ` +
+        `make the same change on top of ${others.length === 1 ? 'it' : 'them'}, keeping what ${others.length === 1 ? 'it' : 'they'} did.`
+      const scope = { ...(child.scope as Record<string, unknown>) }
+      scope['notes'] = [typeof scope['notes'] === 'string' ? scope['notes'] : '', note].filter(Boolean).join('\n\n')
+      const replacement = this.store.createTask(
+        {
+          project: child.project,
+          parentId: parent.id,
+          title: child.title,
+          outcome: child.outcome,
+          owner: child.owner,
+          role: child.role,
+          verifyRole: child.verifyRole,
+          acceptanceCriteria: child.acceptanceCriteria,
+          deliverable: child.deliverable,
+          scope,
+          deps: [...new Set([...child.deps, ...others.map((o) => o.taskId)])],
+          context: child.context,
+          priority: child.priority,
+          maxAttempts: child.maxAttempts,
+          requiresAck: child.requiresAck,
+        } as Parameters<Store['createTask']>[0],
+        actor,
+        { requirements: child.lineage?.requirements ?? [], eventData: { reworkOf: child.id, conflict: { parentId: parent.id, files: payload.files ?? [] } } }
+      )
+      // the replacement takes the old child's place: plan key (a replan reuses it) and parent dep
+      const keys = this.store.db.prepare(`SELECT plan_key, plan_spec_hash FROM tasks WHERE id = ?`).get(child.id) as { plan_key: string | null; plan_spec_hash: string | null }
+      this.store.db.prepare(`UPDATE tasks SET plan_key = NULL WHERE id = ?`).run(child.id)
+      this.store.db.prepare(`UPDATE tasks SET plan_key = ?, plan_spec_hash = ? WHERE id = ?`).run(keys.plan_key, keys.plan_spec_hash, replacement.id)
+      const deps = parent.deps.map((d) => (d === child.id ? replacement.id : d))
+      this.store.db.prepare(`UPDATE tasks SET deps = ?, updated_at = ? WHERE id = ?`).run(JSON.stringify(deps), nowIso(), parent.id)
+      // unfinished siblings that waited on the old child wait on the replacement
+      for (const s of this.store.listTasks({ parentId: parent.id, limit: 2000 })) {
+        if (s.id === replacement.id || !s.deps.includes(child.id) || ['done', 'failed', 'canceled', 'superseded'].includes(s.state)) continue
+        const next = s.deps.map((d) => (d === child.id ? replacement.id : d))
+        this.store.db.prepare(`UPDATE tasks SET deps = ?, updated_at = ? WHERE id = ?`).run(JSON.stringify(next), nowIso(), s.id)
+      }
+      // a verified child is terminal or nearly: superseding it is the one
+      // terminal-to-terminal edge (state-machine.md), its record stays intact
+      const superseded = this.store.transition(child.id, ['verified', 'presented', 'done'], 'superseded', actor, {
+        data: { byTaskId: replacement.id, reason: 'conflict_rework' },
+      })
+      if (!superseded) throw new Error(`${childId} changed state; try again`)
+      this.store.db.prepare(`UPDATE tasks SET superseded_by = ? WHERE id = ?`).run(replacement.id, child.id)
+      const back = this.store.transition(parent.id, ['blocked'], 'tasked', actor, { data: { reason: 'conflict_rework', reworked: child.id, replacement: replacement.id } })
+      if (!back) throw new Error(`${parent.id} changed state; try again`)
+      if (decision?.status === 'pending') {
+        this.store.resolveDecision(decision.id, 'denied', actor, `withdrawn: '${child.title}' is being reworked on top of ${names(others)} (${replacement.id})`)
+      }
+      this.store.appendNote(replacement.id, actor, note)
+      out = { replacement: this.store.getTask(replacement.id)!, superseded: this.store.getTask(child.id)!, parent: this.store.getTask(parent.id)! }
+    }).immediate()
+    return out!
   }
 
   // -- result publication and owner actions -----------------------------------

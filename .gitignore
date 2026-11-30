@@ -12,3 +12,6 @@ maop.config.json
 .claude/settings.local.json
 coverage/
 workspaces/
+
+# Claude Code agent worktrees
+.claude/worktrees/

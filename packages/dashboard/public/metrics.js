@@ -96,6 +96,8 @@ export function fmtInt(v) {
   return v == null || Number.isNaN(Number(v)) ? '—' : Number(v).toLocaleString()
 }
 
+const capitalize = (s) => s.charAt(0).toUpperCase() + s.slice(1)
+
 function fmtDur(ms) {
   const s = Math.round(Number(ms ?? 0) / 1000)
   if (s < 120) return `${s}s`
@@ -327,7 +329,7 @@ export async function renderMetricsView($view, query, isCurrent) {
     </div>
     ${m.retention?.message ? `<div class="retention-note" role="note">${esc(m.retention.message)}</div>` : ''}
     ${tilesHtml(m.totals)}
-    <p class="muted coverage">${esc(coverageText(m.totals.runs))}. Tasks count when created in the range; runs and verifications count by their own time.</p>
+    <p class="muted coverage">${esc(capitalize(coverageText(m.totals.runs)))}. Tasks count when created in the range; runs and verifications count by their own time.</p>
     ${breakdownHtml(m, s)}
     <details class="metrics-sec metrics-legacy" data-okey="metrics-legacy">
       <summary>Role stats and recent runs</summary>

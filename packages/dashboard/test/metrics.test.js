@@ -73,7 +73,7 @@ it('All projects: tiles, coverage, retention notice, escaped drill rows that kee
   const scoped = calls.find((u) => u.startsWith('/api/metrics/scoped'))
   expect(new URL(scoped, 'http://x').searchParams.get('from')).toBeTruthy()
   expect(view.querySelector('.retention-note').textContent).toContain('Detail before Nov 1, 2026 was cleaned up')
-  expect(view.textContent).toContain('cost and tokens recorded for 12 of 15 runs')
+  expect(view.textContent).toContain('Cost and tokens recorded for 12 of 15 runs')
   expect(view.querySelector('.crumbs [aria-current="page"]').textContent).toBe('All projects')
   const links = [...view.querySelectorAll('table.breakdown tbody a')].map((a) => a.getAttribute('href'))
   expect(links).toEqual(['#metrics?project=alpha&range=30d', '#metrics?project=old&range=30d'])

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { installSkillsIntoWorkspace, type Catalog } from '@maop/catalog'
-import { PLANNER_ROLE, type MaopConfig, type Store, type WorkerOutcome } from '@maop/core'
+import { PLANNER_ROLE, type Delivery, type MaopConfig, type Store, type Task, type WorkerOutcome } from '@maop/core'
 import { buildPrompt, buildSystemPromptAppend, type PromptExtras } from './prompt.ts'
 import { createRunner, type Runner, type RunnerKind } from './runners/index.ts'
 import type { RunContext, RunResult } from './runners/types.ts'
@@ -24,11 +24,41 @@ export const WORKER_HEARTBEAT_MS = 10_000
 const DEP_CONTENT_MAX_CHARS = 12_000
 
 /** A dependency's inline deliverable: dependents run in other workspaces and cannot read it any other way. */
-function inlineContent(content: string | undefined): string {
+function inlineContent(content: string | undefined, indent = '  '): string {
   if (!content) return ''
   const body =
     content.length > DEP_CONTENT_MAX_CHARS ? `${content.slice(0, DEP_CONTENT_MAX_CHARS)}\n[truncated]` : content
-  return '\n  Delivered content:\n' + body.split('\n').map((l) => '    ' + l).join('\n')
+  return `\n${indent}Delivered content:\n` + body.split('\n').map((l) => `${indent}  ` + l).join('\n')
+}
+
+/**
+ * One entry per dependency: its title, state, the summary of its latest
+ * delivery, and that delivery's inline content, since a dependent runs in
+ * its own workspace and cannot read the content any other way. An ASSEMBLED
+ * dependency (a planned parent closed by MAOP) carries links instead of
+ * content, so each linked part's exact verified version is shown too, down
+ * nested assemblies.
+ */
+export function dependencySummaries(store: Store, task: Task): string[] {
+  const parts = (delivery: Delivery | undefined, indent: string, seen: Set<string>): string => {
+    if (!delivery) return ''
+    let out = inlineContent(delivery.artifact.content, indent)
+    for (const l of delivery.artifact.links ?? []) {
+      if (seen.has(l.deliveryId)) continue
+      seen.add(l.deliveryId)
+      const linked = store.getDelivery(l.deliveryId)
+      out += `\n${indent}Verified part "${l.title}" (${l.taskId}, delivery ${l.deliveryId}): ${l.summary}`
+      out += parts(linked, indent + '  ', seen)
+    }
+    return out
+  }
+  return task.deps.map((depId) => {
+    const dep = store.getTask(depId)
+    if (!dep) return `- ${depId}: (task record missing)`
+    const delivery = store.latestDelivery(depId)
+    const line = `- ${dep.id} "${dep.title}" [${dep.state}] — ${delivery ? delivery.artifact.summary : 'no delivery recorded'}`
+    return line + parts(delivery, '  ', new Set())
+  })
 }
 
 /** Largest delay Node's setTimeout honors; anything above is clamped to 1 ms. */
@@ -248,17 +278,7 @@ export class Worker {
         }
 
           const extras: PromptExtras = {}
-        const depSummaries: string[] = []
-        for (const depId of task.deps) {
-          const dep = this.store.getTask(depId)
-          if (!dep) {
-            depSummaries.push(`- ${depId}: (task record missing)`)
-            continue
-          }
-          const delivery = this.store.latestDelivery(depId)
-          const line = `- ${dep.id} "${dep.title}" [${dep.state}] — ${delivery ? delivery.artifact.summary : 'no delivery recorded'}`
-          depSummaries.push(line + inlineContent(delivery?.artifact.content))
-        }
+        const depSummaries = dependencySummaries(this.store, task)
         if (depSummaries.length) extras.depSummaries = depSummaries
         if (claim.step === 'execute' && claim.role === PLANNER_ROLE) {
           const planning = this.config.planning ?? { maxDepth: 3, maxTasksPerIntake: 40, maxPlanningRounds: 3 }

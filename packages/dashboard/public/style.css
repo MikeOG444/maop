@@ -743,3 +743,32 @@ dialog.ask input { width: 100%; }
 }
 
 #view:focus { outline: none; }
+
+/* ---- scoped metrics (metrics.js) ---------------------------------------- */
+
+.metrics-head { display: grid; gap: 8px; margin-bottom: 12px; }
+.crumbs ol { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; font-size: 15px; }
+.crumbs li { display: inline-flex; gap: 6px; align-items: center; min-width: 0; word-break: break-word; }
+.crumbs li + li::before { content: "›"; color: var(--muted); margin-right: 2px; }
+.crumbs [aria-current] { font-weight: 650; }
+.range-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.range-custom { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 13px; color: var(--muted); }
+.range-custom input { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 2px 6px; }
+.range-label { font-size: 12px; }
+.retention-note { margin: 0 0 12px; padding: 8px 12px; border-radius: var(--radius); background: var(--warn-bg); color: var(--warn); font-size: 13px; }
+.stat-sub { font-size: 11px; margin-top: 3px; max-width: 220px; }
+.ok-txt { color: var(--ok); }
+.bad-txt { color: var(--danger); }
+.coverage { font-size: 13px; margin: -6px 0 4px; }
+table.breakdown caption { caption-side: top; text-align: left; font-size: 12px; padding: 6px 12px; }
+table.breakdown tbody th.bd-name { font-size: inherit; font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--text); background: none; white-space: normal; word-break: break-word; }
+.metrics-legacy > summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+
+@media (max-width: 680px) {
+  table.breakdown thead { display: none; }
+  table.breakdown tr { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 12px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+  table.breakdown tbody th.bd-name { grid-column: 1 / -1; border: none; padding: 0 0 4px; }
+  table.breakdown td { border: none; padding: 0; white-space: normal; }
+  table.breakdown td::before { content: attr(data-label) ": "; color: var(--muted); font-size: 12px; }
+  .stat-card { min-width: calc(50% - 5px); flex: 1; }
+}

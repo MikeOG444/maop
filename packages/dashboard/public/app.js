@@ -4,6 +4,7 @@
 //
 // Addresses (all deep-linkable, all survive a reload):
 //   #board  #prd  #prd/<id>  #decisions  #decisions/<id>  #workers  #roles  #metrics
+//   #metrics?project=<id>&prd=<id>&range=7d (scope + range; see metrics.js)
 //   any of them + ?task=<id> (task detail) or ?result=<deliveryId> (a verified version)
 //   #task/<id> lands on that task inside its PRD
 
@@ -12,6 +13,7 @@ import { esc, hasData, jsonDetails, relTime, shortId, timeSpan } from './util.js
 import { askText, findByKey, identity, needsYouHtml, poolBannerHtml, preserveUi, stateTag, statusLine, statusTag, STATUS_CLS } from './ui.js'
 import { focusDecision, initDecisions, renderDecisions } from './decisions.js'
 import { initPrd, prdCardsHtml, renderPrdView } from './prd.js'
+import { fmtCost, initMetrics, renderMetricsView, runsTable } from './metrics.js'
 
 // ---------------------------------------------------------------------------
 // State groupings
@@ -51,7 +53,7 @@ const VIEWS = ['board', 'prd', 'decisions', 'workers', 'roles', 'metrics']
 
 const state = {
   view: 'board',
-  route: { view: 'board', arg: null, task: null, result: null },
+  route: { view: 'board', arg: null, task: null, result: null, query: '' },
   openTaskId: null,
   openResultId: null,
   connected: null, // null until the stream first answers
@@ -85,21 +87,27 @@ function parseRoute() {
   }
   let view = head === 'map' ? 'prd' : head
   if (view !== 'task' && !VIEWS.includes(view)) view = 'board'
-  return { view, arg, task: params.get('task'), result: params.get('result') }
+  // the view's own query (e.g. the metrics scope and range), without the panel keys
+  const own = new URLSearchParams(params)
+  own.delete('task')
+  own.delete('result')
+  return { view, arg, task: params.get('task'), result: params.get('result'), query: own.toString() }
 }
 
 function baseHash(r = state.route) {
-  return r.view + (r.arg ? `/${encodeURIComponent(r.arg)}` : '')
+  return r.view + (r.arg ? `/${encodeURIComponent(r.arg)}` : '') + (r.query ? `?${r.query}` : '')
 }
 
 /** A link to a task's detail, on top of the current view. */
 function taskHref(id) {
-  return `#${baseHash()}?task=${encodeURIComponent(id)}`
+  const base = baseHash()
+  return `#${base}${base.includes('?') ? '&' : '?'}task=${encodeURIComponent(id)}`
 }
 
 /** A link to one exact verified version, on top of the current view. */
 function resultHref(id) {
-  return `#${baseHash()}?result=${encodeURIComponent(id)}`
+  const base = baseHash()
+  return `#${base}${base.includes('?') ? '&' : '?'}result=${encodeURIComponent(id)}`
 }
 
 function openTask(id) {
@@ -297,102 +305,8 @@ async function renderRoles(epoch) {
 // Metrics view
 // ---------------------------------------------------------------------------
 
-const RUN_STATUS_CLS = {
-  delivered: 'g-done',
-  blocked: 'g-attention', awaiting_approval: 'g-attention', scope_mismatch: 'g-attention',
-  failed: 'g-failed',
-  stale: 'g-queued', released: 'g-queued', expired: 'g-queued',
-}
-
-function runStatusTag(r) {
-  const status = String(r?.outcomeStatus ?? '?')
-  const cls = RUN_STATUS_CLS[status] ?? ''
-  const tag = `<span class="tag ${cls}">${esc(status.replace(/_/g, ' '))}</span>`
-  return r?.transition ? `${tag} <span class="mono muted run-transition">${esc(r.transition)}</span>` : tag
-}
-
-function fmtCost(v) {
-  return v == null || Number.isNaN(Number(v)) ? '—' : `$${Number(v).toFixed(4)}`
-}
-
-function fmtInt(v) {
-  return v == null || Number.isNaN(Number(v)) ? '—' : Number(v).toLocaleString()
-}
-
-function runClock(iso) {
-  const t = Date.parse(iso ?? '')
-  if (Number.isNaN(t)) return '—'
-  return `<span title="${esc(iso)}">${esc(new Date(t).toTimeString().slice(0, 8))}</span>`
-}
-
-function runRow(r, withTask) {
-  const dur = r.durationMs == null ? '—' : `${(Number(r.durationMs) / 1000).toFixed(1)}s`
-  return `
-      <tr>
-        <td class="mono">${runClock(r.createdAt)}</td>
-        ${withTask ? `<td><button class="link mono" data-open-task="${esc(r.taskId)}">${esc(shortId(r.taskId ?? ''))}</button></td>` : ''}
-        <td>${esc(r.step)}</td>
-        <td>${esc(r.role)}</td>
-        <td class="mono">${esc(r.model ?? r.runner ?? '—')}</td>
-        <td class="num">${fmtInt(r.inputTokens)} / ${fmtInt(r.outputTokens)}</td>
-        <td class="num">${fmtCost(r.costUsd)}</td>
-        <td class="num">${esc(dur)}</td>
-        <td>${runStatusTag(r)}</td>
-      </tr>`
-}
-
-function runsTable(runs, { withTask = true } = {}) {
-  return `
-  <div class="table-wrap"><table>
-    <thead><tr><th>Time</th>${withTask ? '<th>Task</th>' : ''}<th>Step</th><th>Role</th><th>Model</th><th>Tokens in/out</th><th>Cost</th><th>Duration</th><th>Outcome</th></tr></thead>
-    <tbody>${runs.map((r) => runRow(r, withTask)).join('')}</tbody>
-  </table></div>`
-}
-
 async function renderMetrics(epoch) {
-  const m = await api('/api/metrics')
-  if (epoch !== viewEpoch || state.view !== 'metrics') return
-  const roles = Array.isArray(m?.roles) ? m.roles : []
-  const runs = Array.isArray(m?.recentRuns) ? m.recentRuns : []
-  if (!roles.length && !runs.length) {
-    $view.innerHTML = `<div class="empty">No runs recorded yet — telemetry appears once workers execute tasks.</div>`
-    return
-  }
-  const totals = roles.reduce((acc, r) => ({
-    cost: acc.cost + Number(r.totalCostUsd ?? 0),
-    tokens: acc.tokens + Number(r.totalInputTokens ?? 0) + Number(r.totalOutputTokens ?? 0),
-    runs: acc.runs + Number(r.runs ?? 0),
-    delivered: acc.delivered + Number(r.delivered ?? 0),
-  }), { cost: 0, tokens: 0, runs: 0, delivered: 0 })
-  $view.innerHTML = `
-  <div class="stat-row">
-    <div class="stat-card"><div class="stat-val">${esc(fmtCost(totals.cost))}</div><div class="stat-label">total cost</div></div>
-    <div class="stat-card"><div class="stat-val">${esc(fmtInt(totals.tokens))}</div><div class="stat-label">tokens in+out</div></div>
-    <div class="stat-card"><div class="stat-val">${Number(totals.runs)}</div><div class="stat-label">runs</div></div>
-    <div class="stat-card"><div class="stat-val">${Number(totals.delivered)}</div><div class="stat-label">delivered</div></div>
-  </div>
-  <section class="metrics-sec">
-    <h2 class="metrics-h">By role</h2>
-    <div class="table-wrap"><table>
-      <thead><tr><th>Role</th><th>Version</th><th>Runs</th><th>Delivered</th><th>Verify pass/fail</th><th>Stale/rel/exp</th><th>Cost</th><th>Cost per delivered</th></tr></thead>
-      <tbody>${roles.map((r) => `
-        <tr>
-          <td><b>${esc(r.role)}</b></td>
-          <td class="mono" title="${esc(r.roleVersion ?? '')}">${esc(String(r.roleVersion ?? '—').slice(0, 8))}</td>
-          <td class="num">${Number(r.runs ?? 0)}</td>
-          <td class="num">${Number(r.delivered ?? 0)}</td>
-          <td class="num">${Number(r.verifyPass ?? 0)} / ${Number(r.verifyFail ?? 0)}</td>
-          <td class="num">${Number(r.staleOrReleased ?? 0)}</td>
-          <td class="num">${esc(fmtCost(r.totalCostUsd))}</td>
-          <td class="num">${esc(fmtCost(r.costPerDelivered))}</td>
-        </tr>`).join('')}
-      </tbody>
-    </table></div>
-  </section>
-  <section class="metrics-sec">
-    <h2 class="metrics-h">Recent runs</h2>
-    ${runs.length ? runsTable(runs) : `<div class="empty">No runs recorded yet — telemetry appears once workers execute tasks.</div>`}
-  </section>`
+  await renderMetricsView($view, state.route.query, () => epoch === viewEpoch && state.view === 'metrics')
 }
 
 // ---------------------------------------------------------------------------
@@ -855,7 +769,7 @@ async function route() {
   }
   const prev = state.route
   state.route = r
-  const baseChanged = prev.view !== r.view || prev.arg !== r.arg || !$view.innerHTML
+  const baseChanged = prev.view !== r.view || prev.arg !== r.arg || prev.query !== r.query || !$view.innerHTML
   // a deep-linked decision takes focus on arrival only, never when a panel opens over it
   if (baseChanged && r.view === 'decisions' && r.arg) focusDecision(r.arg)
   if (baseChanged) {
@@ -988,6 +902,7 @@ initPrd({
     if (state.route.view === 'prd') state.route = { ...state.route, arg: id }
   },
 })
+initMetrics({ taskHref })
 refreshSummary().catch(() => {})
 route()
 connectStream()

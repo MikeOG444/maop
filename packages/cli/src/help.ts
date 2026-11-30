@@ -37,6 +37,9 @@ ${bold('Observability')}
   report [--since 7d]                  Telemetry: totals, per-role stats, top costs, signals
   metrics [--project p] [--prd id] [--range 7d]   Totals + breakdown: All projects → Project → PRD
   purge [--older-than 30d] [--yes]     Delete old terminal tasks (dry run unless --yes)
+  cleanup [--project p] [--older-than 30d] [--workers] [--workspaces] [--yes]   Preview/apply cleanup per project and age
+  cleanup retention [--days N|--off] [--project p]    Retention: global default, per-project override
+  cleanup sizes                        Database and workspace sizes per project
   demo [--pool | --tree | --live]      End-to-end proof: mock runner (--pool: zero workers; --tree: oversized PRD) or live agents
 
 ${dim("Run 'maop <command> --help' for details on any command.")}`

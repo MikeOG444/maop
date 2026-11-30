@@ -28,6 +28,7 @@ import type { Catalog } from '@maop/catalog'
 import { describeGaps, explainWaiting, workerClaimant, type MaopConfig, type Store, type Task } from '@maop/core'
 import { createApp } from './api.ts'
 import { WorkerPool } from './pool.ts'
+import { RetentionLoop } from './retention.ts'
 
 // MAOP repo root (orchestrator/src → ../../..): where node_modules/.bin/tsx
 // and packages/harness/src/main.ts live for pool-spawned workers.
@@ -277,6 +278,9 @@ export class Orchestrator {
       runPoolTick()
       poolTimer = setInterval(runPoolTick, this.config.pollMs)
     }
+    // Retention (retention.ts): at start, then hourly; a no-op unless the owner set days.
+    const retention = new RetentionLoop({ store: this.store, workspacesDir: this.config.workspacesDir, dbPath: this.config.dbPath })
+    retention.start()
     const app = createApp({ config: this.config, store: this.store, catalog: this.catalog, pool })
     const server = serve({ fetch: app.fetch, port: this.config.port, hostname: '127.0.0.1' })
     // listen() fails asynchronously, so without a handler a busy port becomes
@@ -288,6 +292,7 @@ export class Orchestrator {
     server.on('error', (err: NodeJS.ErrnoException) => {
       clearInterval(timer)
       if (poolTimer) clearInterval(poolTimer)
+      void retention.stop()
       // Children do not die with the parent. stop() SIGTERMs them all before
       // its first await, so the unawaited call still delivers the signals;
       // the orphaned children finish their current attempt and exit on their
@@ -307,6 +312,7 @@ export class Orchestrator {
       stop: async () => {
         clearInterval(timer)
         if (poolTimer) clearInterval(poolTimer)
+        await retention.stop()
         // Await the pool's drain (SIGTERM, grace, SIGKILL stragglers) so the
         // caller can close the store only after every child-exit audit row
         // has been written.

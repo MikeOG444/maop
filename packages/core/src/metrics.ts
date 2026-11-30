@@ -34,12 +34,11 @@
  */
 import type { Store } from './store.ts'
 import { TASK_STATES, type TaskState } from './types.ts'
+import { purgedBeforeKey } from './purge.ts'
 
 /** Owner setting written by retention cleanup: records of this project older than the ISO value may have been deleted. */
 export const PURGED_BEFORE_PREFIX = 'purgedBefore:'
-export function purgedBeforeKey(projectId: string): string {
-  return `${PURGED_BEFORE_PREFIX}${projectId}`
-}
+export { purgedBeforeKey }
 
 /** A bad metrics request; `status` is the HTTP status the API answers with. */
 export class MetricsInputError extends Error {

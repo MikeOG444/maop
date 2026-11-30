@@ -673,6 +673,8 @@ export interface PurgeResult {
   taskIds: string[]
   counts: Record<string, number>
   skipped: { id: string; reason: string }[]
+  /** The project the purge was limited to; null = every project. */
+  project?: string | null
 }
 
 // ---------------------------------------------------------------------------
@@ -702,6 +704,8 @@ export const EVENT = {
   POOL_BLOCKED: 'pool.blocked',
   RUN_RECORDED: 'run.recorded',
   PURGE: 'purge',
+  // One cleanup apply (records, stale workers, workspaces), task_id null.
+  CLEANUP: 'cleanup',
   // Project registry rows (task_id null).
   PROJECT_REGISTERED: 'project.registered',
   PROJECT_UPDATED: 'project.updated',

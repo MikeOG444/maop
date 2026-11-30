@@ -9,3 +9,4 @@ export { loadConfig, MaopConfigSchema, type MaopConfig, type PlanningLimits } fr
 export { ProjectRegistry, SETTING, slugify, type Project, type ProjectSource, type ProjectStatus } from './registry.ts'
 export * from './projects.ts'
 export * from './metrics.ts'
+export * from './cleanup.ts'

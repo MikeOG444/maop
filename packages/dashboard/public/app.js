@@ -12,6 +12,8 @@ import { esc, hasData, jsonDetails, relTime, shortId, timeSpan } from './util.js
 import { askText, findByKey, identity, needsYouHtml, poolBannerHtml, preserveUi, stateTag, statusLine, statusTag, STATUS_CLS } from './ui.js'
 import { focusDecision, initDecisions, renderDecisions } from './decisions.js'
 import { initPrd, prdCardsHtml, renderPrdView } from './prd.js'
+import { initProjects, loadProjects, renderProjectsView, withProject } from './projects.js'
+import { initNewPrd } from './newprd.js'
 
 // ---------------------------------------------------------------------------
 // State groupings
@@ -43,7 +45,7 @@ const SUMMARY_GROUPS = [
 ]
 
 const TERMINAL = new Set(['done', 'failed', 'canceled', 'superseded'])
-const VIEWS = ['board', 'prd', 'decisions', 'workers', 'roles', 'metrics']
+const VIEWS = ['board', 'prd', 'projects', 'decisions', 'workers', 'roles', 'metrics']
 
 // ---------------------------------------------------------------------------
 // App state + routing
@@ -154,7 +156,7 @@ function taskCard(t) {
 }
 
 async function renderBoard(epoch) {
-  const b = await api('/api/board')
+  const b = await api(withProject('/api/board'))
   if (epoch !== viewEpoch || state.view !== 'board') return
   const tasks = b.tasks ?? []
   if (tasks.length === 0) {
@@ -814,6 +816,7 @@ async function ackTask(id, btn) {
 const RENDERERS = {
   board: renderBoard,
   prd: renderPrd,
+  projects: (epoch) => renderProjectsView($view, () => epoch === viewEpoch && state.view === 'projects'),
   decisions: renderDecisionsView,
   workers: renderWorkers,
   roles: renderRoles,
@@ -988,6 +991,9 @@ initPrd({
     if (state.route.view === 'prd') state.route = { ...state.route, arg: id }
   },
 })
+// the header project filter (projects.js) narrows the list views; Projects and New PRD changes refresh them
+initProjects({ onFilterChange: () => scheduleRefresh(), onChanged: () => scheduleRefresh() })
+initNewPrd({ onChanged: () => { loadProjects().catch(() => {}); scheduleRefresh() } })
 refreshSummary().catch(() => {})
 route()
 connectStream()

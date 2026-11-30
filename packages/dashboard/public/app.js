@@ -40,7 +40,7 @@ const STATE_GROUP_CLS = {
 }
 
 const TERMINAL = new Set(['done', 'failed', 'canceled', 'superseded'])
-const VIEWS = ['board', 'decisions', 'workers', 'roles', 'metrics']
+const VIEWS = ['board', 'map', 'decisions', 'workers', 'roles', 'metrics']
 
 function stateTag(state) {
   const cls = STATE_GROUP_CLS[state] ?? ''
@@ -731,11 +731,71 @@ async function ackTask(id) {
 
 const RENDERERS = {
   board: renderBoard,
+  map: renderMap,
   decisions: renderDecisions,
   workers: renderWorkers,
   roles: renderRoles,
   metrics: renderMetrics,
 }
+
+// ---------------------------------------------------------------------------
+// Map view: the work tree of a released PRD (GET /api/trees, /api/tasks/:id/tree)
+// ---------------------------------------------------------------------------
+
+let mapRoot = null
+
+function treeNode(n) {
+  const t = n.task
+  const kind = t.kind === 'root' ? 'PRD' : t.kind
+  const plan = n.plan
+    ? `<span class="chip" title="${esc(n.plan.rationale)}">${esc(n.plan.size)} plan${n.plan.status !== 'applied' ? ` · ${esc(n.plan.status)}` : ''}</span>`
+    : ''
+  const closing = t.closing ? `<span class="chip">${esc(t.closing)}</span>` : ''
+  const waits = n.waitingOn.length
+    ? `<div style="font-size:12px" class="muted">waits for ${n.waitingOn.map((w) => `<button class="link" data-open-task="${esc(w.id)}">${esc(w.title)}</button> (${esc(w.state)})`).join(', ')}</div>`
+    : ''
+  const decisions = n.pendingDecisions.length
+    ? `<div style="font-size:12px"><a href="#decisions"><b>decision needed:</b> ${n.pendingDecisions.map((d) => esc(d.title)).join('; ')}</a></div>`
+    : ''
+  const blocker = t.blockedReason ? `<div style="font-size:12px;color:var(--attention)">${esc(t.blockedReason)}</div>` : ''
+  const gaps = n.handoffGaps.length ? `<div style="font-size:12px;color:var(--attention)">handoff incomplete: ${esc(n.handoffGaps.join('; '))}</div>` : ''
+  const verified = n.verified
+    ? `<a class="pill pass" href="${esc(n.verified.href)}" target="_blank" rel="noopener" title="verification ${esc(n.verified.verificationId)}">verified result</a>`
+    : ''
+  return `
+  <li style="margin:6px 0">
+    <span class="chip">${esc(kind)}</span>
+    <button class="link" data-open-task="${esc(t.id)}"><b>${esc(t.title)}</b></button>
+    ${stateTag(t.state)} ${t.role ? `<span class="chip">${esc(t.role)}</span>` : ''} ${closing} ${plan} ${verified}
+    ${waits}${decisions}${blocker}${gaps}
+    ${n.children.length ? `<ul style="list-style:none;padding-left:22px;border-left:1px solid var(--border, #ccc);margin-left:6px">${n.children.map(treeNode).join('')}</ul>` : ''}
+  </li>`
+}
+
+async function renderMap(epoch) {
+  const trees = await api('/api/trees')
+  if (epoch !== viewEpoch || state.view !== 'map') return
+  if (!trees.length) {
+    $view.innerHTML = `<div class="empty">No planned work yet. Release a PRD with <code>maop intake &lt;file&gt; --dispatch</code>; its work tree appears here as it is planned.</div>`
+    return
+  }
+  if (!mapRoot || !trees.some((t) => t.id === mapRoot)) mapRoot = trees[trees.length - 1].id
+  const tree = await api(`/api/tasks/${encodeURIComponent(mapRoot)}/tree`)
+  if (epoch !== viewEpoch || state.view !== 'map') return
+  const picker = trees.map((t) => `
+    <button class="${t.id === mapRoot ? 'primary' : ''}" data-map-root="${esc(t.id)}">${esc(t.title)}
+      <span class="muted" style="font-size:12px">${Number(t.descendants)} · ${esc(t.state)}</span></button>`).join(' ')
+  $view.innerHTML = `
+  <div style="margin-bottom:10px">${picker}</div>
+  <ul style="list-style:none;padding-left:0">${treeNode(tree)}</ul>`
+}
+
+document.addEventListener('click', (e) => {
+  const el = e.target.closest?.('[data-map-root]')
+  if (!el) return
+  mapRoot = el.dataset.mapRoot
+  renderCurrentView()
+})
 
 function currentView() {
   const h = location.hash.replace(/^#/, '')

@@ -5,6 +5,8 @@ import { Hono, type Context } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import {
   explainWaiting,
+  listTrees,
+  workTree,
   HandoffAuthorityError,
   TASK_STATES,
   unreportedPinnedRoles,
@@ -177,6 +179,15 @@ export function createApp(opts: ApiOptions): Hono {
       verifications: store.listVerifications(delivery.taskId).filter((v) => v.deliveryId === delivery.id),
     })
   })
+
+  // The work tree a task belongs to (the dashboard workflow map).
+  app.get('/api/tasks/:id/tree', (c) => {
+    const id = c.req.param('id')
+    if (!store.getTask(id)) return c.json({ error: 'not found' }, 404)
+    return c.json(workTree(store, store.rootOf(id).id))
+  })
+
+  app.get('/api/trees', (c) => c.json(listTrees(store)))
 
   app.get('/api/tasks/:id/cost', (c) => {
     const cost = store.taskCost(c.req.param('id'))

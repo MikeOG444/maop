@@ -117,7 +117,22 @@ export async function prepareVerifyWorkspace(task: Task, delivery: Delivery, con
     }
   }
   if (!(await hasCommit(dir, sha))) {
-    throw new Error(`commit ${sha} is not available in ${repo} or in the task's execution workspace; the delivery cannot be verified at its recorded version`)
+    // project code is saved to the project's hub before its delivery is recorded
+    const hub = join(config.workspacesDir, '_hub', `${task.project}.git`)
+    if (existsSync(join(hub, 'HEAD'))) {
+      try {
+        await git(['fetch', '--quiet', '--no-tags', hub, sha], dir)
+      } catch {
+        try {
+          await git(['fetch', '--quiet', '--no-tags', hub, '+refs/maop/commits/*:refs/maop/commits/*'], dir)
+        } catch {
+          // fall through to the availability check below
+        }
+      }
+    }
+  }
+  if (!(await hasCommit(dir, sha))) {
+    throw new Error(`commit ${sha} is not available in ${repo}, the project hub or the task's execution workspace; the delivery cannot be verified at its recorded version`)
   }
   await git(['checkout', '--quiet', '--detach', sha], dir)
   const head = (await git(['rev-parse', 'HEAD'], dir)).stdout.trim()

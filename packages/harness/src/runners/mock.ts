@@ -1,6 +1,7 @@
 import { PLANNER_ROLE, type WorkerOutcome } from '@maop/core'
 import type { RunContext, Runner, RunResult } from './types.ts'
 import { sleep } from './util.ts'
+import { commitFiles } from '../hub.ts'
 
 interface MockScope {
   execute?: WorkerOutcome
@@ -15,6 +16,12 @@ interface MockScope {
   plan?: WorkerOutcome
   /** Replayed for execute once the task carries an approved decision (resuming after awaiting_approval). */
   afterApproval?: WorkerOutcome
+  /**
+   * Execute only: make a real commit in the workspace and deliver it as a git
+   * artifact. `files` are written whole, `append` is added to the end of a
+   * file (so a dependent task visibly builds on its prerequisite's version).
+   */
+  commit?: { files?: Record<string, string>; append?: Record<string, string>; message?: string; summary?: string }
   /** Simulated work duration in ms (default 50, capped at 60s). Lets the demo show real execution overlap. */
   delayMs?: number
 }
@@ -60,6 +67,23 @@ export class MockRunner implements Runner {
           ? mock?.plan ?? mock?.execute
           : mock?.execute
     if (canned) return { outcome: withRunnerUsage(canned) }
+
+    if (claim.step === 'execute' && claim.role !== PLANNER_ROLE && mock?.commit) {
+      const c = mock.commit
+      const sha = await commitFiles(ctx.workspaceDir, c.files ?? {}, c.message ?? `${task.title}`, { append: c.append })
+      return {
+        outcome: withRunnerUsage({
+          status: 'delivered',
+          artifact: {
+            kind: 'git',
+            commit: sha,
+            paths: [...Object.keys(c.files ?? {}), ...Object.keys(c.append ?? {})],
+            summary: c.summary ?? `mock commit for ${task.title}`,
+          },
+          checks: [{ name: 'mock-check', status: 'pass' }],
+        }),
+      }
+    }
 
     if (claim.step === 'verify') {
       return {

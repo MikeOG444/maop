@@ -242,10 +242,17 @@ export async function releaseTarget(store: Store, projectId: string): Promise<Re
   return target
 }
 
-/** The scope keys a release pins on the root task (consumed by the harness). */
-function pinnedScope(scope: Record<string, unknown>, project: Project, base: ReleaseBase | null): Record<string, unknown> {
+/**
+ * The scope keys a release pins on the root task (consumed by the harness).
+ * The repository is the project's path at release time: a draft saved before
+ * a relink carries the old path, which is replaced, so the base and the
+ * repository always come from the same place. An explicit other repository
+ * is kept.
+ */
+function pinnedScope(store: Store, scope: Record<string, unknown>, project: Project, base: ReleaseBase | null): Record<string, unknown> {
   const next: Record<string, unknown> = { ...scope }
-  if (project.path && !next['repo']) next['repo'] = project.path
+  const repo = store.git.currentRepo(project, typeof next['repo'] === 'string' ? next['repo'] : undefined)
+  if (repo) next['repo'] = repo
   if (base) {
     if (base.branch) next['baseBranch'] = base.branch
     else delete next['baseBranch']
@@ -397,7 +404,7 @@ export async function intakeDocument(store: Store, config: Pick<MaopConfig, 'pro
     deliverable: draft.deliverable,
     // extra criteria (no source) go in as text: the store numbers them
     acceptanceCriteria: draft.criteria.map((c) => (c.source === null ? c.text : { ...c, source: c.source.replace(placeholder, docRef) })),
-    scope: input.dispatch ? pinnedScope(scope, project, target.base) : scope,
+    scope: input.dispatch ? pinnedScope(store, scope, project, target.base) : scope,
     project: project.id,
     context: [docRef],
   } as TaskSpecInput
@@ -433,7 +440,7 @@ export async function releaseDraft(store: Store, taskId: string, actor: string):
   const { task, target, gaps, problems } = await draftReleaseTarget(store, taskId)
   if (problems.length) throw new IntakeError(problems, target, gaps)
   const project = store.projects.get(task.project)!
-  const revised = store.reviseTask(task.id, { scope: pinnedScope(task.scope, project, target.base) } as Partial<TaskSpecInput>, 'released', actor, {
+  const revised = store.reviseTask(task.id, { scope: pinnedScope(store, task.scope, project, target.base) } as Partial<TaskSpecInput>, 'released', actor, {
     eventData: releaseEventData(target),
   })
   if (!revised) throw new IntakeError([{ code: 'not-a-draft', message: `${task.id} can no longer be released` }], target)

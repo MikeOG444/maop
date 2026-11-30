@@ -15,6 +15,8 @@ import {
   previewIntake,
   releaseDraft,
   releaseTarget,
+  relinkProject,
+  setupProject,
   SETTING,
   Store,
   UNCOMMITTED_NOTICE,
@@ -201,5 +203,41 @@ describe('intake', () => {
     expect(p.draft.gaps.map((g) => g.field).sort()).toEqual(['outcome', 'owner'])
     expect(p.target.base?.branch).toBe('main')
     expect(store.listTasks()).toHaveLength(0)
+  })
+})
+
+describe('a project relinked between save and release', () => {
+  const FULL = { title: 'PRD', outcome: 'o', owner: 'human:m', acceptanceCriteria: ['c'], deliverable: 'd', scope: { notes: 'n' } }
+
+  it('a draft saved before the relink releases against the new repository, base and path alike', async () => {
+    const p1 = makeRepo('p1')
+    const p2 = makeRepo('p2')
+    commit(p2, 'second')
+    const ctx = { registry: store.projects, workspacesDir: join(dir, 'ws'), cwd: dir }
+    const { project } = await setupProject(ctx, { mode: 'open', path: p1 }, 'human:m')
+    const draft = store.createTask({ ...FULL, project: project.id }, 'human:m', { hold: true })
+    expect(draft.scope.repo).toBe(p1)
+    await relinkProject(ctx, project.id, p2, 'human:m')
+    const { task } = await releaseDraft(store, draft.id, 'human:m')
+    expect(task.scope.repo).toBe(p2)
+    expect(task.scope['baseCommit']).toBe(git(['rev-parse', 'HEAD'], p2))
+    expect(store.git.repoProject(task)?.id).toBe(project.id)
+  })
+
+  it('in-flight work recorded with the old path keeps its project (integration and publication are not lost)', async () => {
+    const p1 = makeRepo('p1')
+    const p2 = makeRepo('p2')
+    const ctx = { registry: store.projects, workspacesDir: join(dir, 'ws'), cwd: dir }
+    const { project } = await setupProject(ctx, { mode: 'open', path: p1 }, 'human:m')
+    const t = store.createTask({ ...FULL, project: project.id }, 'human:m')
+    await relinkProject(ctx, project.id, p2, 'human:m')
+    expect(store.git.repoProject(store.getTask(t.id)!)?.path).toBe(p2)
+    // an explicit, unrelated repository still keeps the plain clone
+    const other = makeRepo('elsewhere')
+    const explicit = store.createTask({ ...FULL, project: project.id, scope: { notes: 'n', repo: other } }, 'human:m')
+    expect(store.git.repoProject(explicit)).toBeNull()
+    // once another registered project lives at the old path, the old path is that project's
+    store.projects.register({ id: 'newcomer', name: 'Newcomer', path: p1, source: 'opened' }, 'human:m')
+    expect(store.git.repoProject(store.getTask(t.id)!)).toBeNull()
   })
 })

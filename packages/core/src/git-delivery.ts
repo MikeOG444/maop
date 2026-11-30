@@ -128,13 +128,36 @@ export class GitDeliveries {
    * The registered project whose repository this task's code work belongs to,
    * or null: no registered project, a project without a repository, or a
    * scope.repo that points somewhere else (that work keeps the plain clone).
+   * A scope.repo that is one of the project's earlier paths (recorded before
+   * a relink) still belongs to the project — the work continues in the
+   * project's current repository — unless another registered project now
+   * lives at that path.
    */
   repoProject(task: Pick<Task, 'project' | 'scope'>): Project | null {
     const project = this.store.projects.get(task.project)
     if (!project?.path) return null
     const repo = task.scope.repo
-    if (repo && !samePath(repo, project.path)) return null
+    if (repo && !samePath(repo, project.path) && !this.isFormerPath(project, repo)) return null
     return project
+  }
+
+  /** `repo` is a path `project` had before a relink, and no other registered project lives there now. */
+  isFormerPath(project: Project, repo: string): boolean {
+    if (!this.store.projects.pathHistory(project.id).includes(repo)) return false
+    const other = this.store.projects.getByPath(repo)
+    return !other || other.id === project.id
+  }
+
+  /**
+   * The scope.repo a task of `project` should carry now: the project's
+   * current path when the recorded one is empty, the current path, or an
+   * earlier path of the same project (auto-filled before a relink); otherwise
+   * the explicit repository it names, unchanged.
+   */
+  currentRepo(project: Project, repo: string | undefined): string | undefined {
+    if (!project.path) return repo
+    if (!repo || samePath(repo, project.path) || this.isFormerPath(project, repo)) return project.path
+    return repo
   }
 
   /** The base pinned on the task's root (scope.baseBranch / scope.baseCommit), or null. */

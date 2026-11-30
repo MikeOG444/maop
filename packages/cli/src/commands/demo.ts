@@ -16,13 +16,13 @@ import { createApp, Orchestrator, WorkerPool } from '@maop/orchestrator'
 import { Worker } from '@maop/harness'
 import { CliError, parseArgs } from '../args.ts'
 import { evaluatePoolRun, evaluateTreeRun } from '../demo-evidence.ts'
-import { demoLive, demoLiveTree } from './demo-live.ts'
+import { demoLive, demoLiveSizing, demoLiveTree } from './demo-live.ts'
 import { openContext, type Catalog } from '../context.ts'
 import { bold, dim, renderEvent, shortId, table } from '../output.ts'
 
 const HELP = `${bold('maop demo')} — deterministic end-to-end proof with the mock runner
 
-Usage: maop demo [--pool | --tree | --live [--tree]]
+Usage: maop demo [--pool | --tree | --live [--tree | --sizing]]
 
 Without --pool: fully in-process. Creates three tasks (A research →
 B implement → C ship, C requires a human ack), then drives one
@@ -93,12 +93,15 @@ function pickRole(available: string[], ...preferred: string[]): string {
 }
 
 export async function cmdDemo(argv: string[]): Promise<number> {
-  const args = parseArgs(argv, { pool: 'boolean', live: 'boolean', tree: 'boolean' }, 'demo')
+  const args = parseArgs(argv, { pool: 'boolean', live: 'boolean', tree: 'boolean', sizing: 'boolean' }, 'demo')
   if (args.helpRequested) {
     console.log(HELP)
     return 0
   }
-  if (args.bool('live')) return args.bool('tree') ? demoLiveTree(REPO_ROOT) : demoLive(REPO_ROOT)
+  if (args.bool('live')) {
+    if (args.bool('sizing')) return demoLiveSizing(REPO_ROOT)
+    return args.bool('tree') ? demoLiveTree(REPO_ROOT) : demoLive(REPO_ROOT)
+  }
   if (args.bool('tree')) return demoTree()
   if (args.bool('pool')) return demoPool()
 

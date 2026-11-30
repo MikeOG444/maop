@@ -11,9 +11,12 @@ Usage:
                                                    checkout or when conflicts would need resolving)
   maop result <prd-id> push [--remote r] [--by n]  Push the published branch to the project's remote
   maop result <prd-id> remote add <name> <url>     Add a remote to the project repository
+  maop result <prd-id> publish [--by name]         Retry a failed publication of the verified result now
 
 The verified result is published automatically as a local branch maop/<prd>-<id>
 in the project repository (your working tree and current branch are never touched).
+A failed publication is retried automatically (after 1 min, doubling, at most 1 h
+apart, up to 10 attempts); publish retries it right away.
 Merge, push and adding a remote happen only when you ask: each is recorded as an
 approved decision and an outbox action, and is never repeated blindly.
 Any task id of the PRD's tree resolves to its PRD.`
@@ -26,6 +29,8 @@ function printView(v: ResultView, withDiff: boolean): void {
   if (v.base) console.log(`  base:      ${v.base.branch ?? '(detached)'}@${v.base.commit.slice(0, 12)}`)
   if (v.commit) console.log(`  commit:    ${v.commit}${v.hubBranch ? dim(`  (MAOP hub ${v.hubBranch})`) : ''}`)
   if (v.published) console.log(`  branch:    ${bold(v.published.branch)}`)
+  if (v.merged) console.log(`  merged:    into ${v.merged.into} at ${v.merged.commit.slice(0, 12)}${v.merged.fastForward ? ' (fast-forward)' : ''}`)
+  for (const p of v.pushed) console.log(`  pushed:    ${p.branch} → ${p.remote}`)
   if (v.verification) console.log(`  verified:  ${v.verification.verdict} by ${v.verification.by} at ${v.verification.at}`)
   for (const c of v.verification?.criteria ?? []) console.log(`    ${c.status.padEnd(9)} ${c.criterion}${c.evidence ? dim(` — ${c.evidence}`) : ''}`)
   for (const c of v.checks) console.log(`  check:     ${c.name} ${c.status}${c.detail ? dim(` — ${c.detail}`) : ''}`)
@@ -35,7 +40,10 @@ function printView(v: ResultView, withDiff: boolean): void {
   }
   if (v.conflict) {
     console.log(`  conflict:  ${v.conflict.children.map((c) => `'${c.title}' (${c.taskId})`).join(', ')} in ${v.conflict.files.join(', ')}`)
-    if (v.conflict.decisionId) console.log(`  decide:    maop decide ${v.conflict.decisionId} approve   ${dim('(retry the integration)')}`)
+    for (const c of v.conflict.commands) {
+      console.log(`  resolve:   ${c}   ${dim(c.includes(' rework ') ? '(redo that child on top of the other’s verified work)' : '(split the work differently)')}`)
+    }
+    if (v.conflict.decisionId) console.log(`  decide:    maop decide ${v.conflict.decisionId} approve   ${dim('(retry the integration unchanged)')}`)
   }
   if (v.workspace) console.log(`  workspace: ${v.workspace}${/\.integrate\/?$/.test(v.workspace) ? dim(' (rebuilt by MAOP on each attempt — don’t edit here)') : ''}`)
   if (v.remotes.length) console.log(`  remotes:   ${v.remotes.map((r) => `${r.name} ${r.url}`).join(', ')}`)
@@ -61,7 +69,7 @@ export async function cmdResult(argv: string[]): Promise<number> {
     return 0
   }
   const [id, verb, ...rest] = args.positionals
-  if (!id) throw new CliError('usage: maop result <prd-id> [merge|push|remote add <name> <url>] [--diff]')
+  if (!id) throw new CliError('usage: maop result <prd-id> [merge|push|publish|remote add <name> <url>] [--diff]')
   const { store, config } = openContext()
   try {
     if (!store.getTask(id)) throw new CliError(`no task with id '${id}'`)
@@ -75,12 +83,13 @@ export async function cmdResult(argv: string[]): Promise<number> {
     const by = asActor(args.str('by'))
     let out
     try {
-      if (verb === 'merge') out = await delivery.request(id, 'merge', by)
+      if (verb === 'publish') out = await delivery.retryPublish(id, by)
+      else if (verb === 'merge') out = await delivery.request(id, 'merge', by)
       else if (verb === 'push') out = await delivery.request(id, 'push', by, { remote: args.str('remote') })
       else if (verb === 'remote') {
         if (rest[0] !== 'add' || !rest[1] || !rest[2]) throw new CliError('usage: maop result <prd-id> remote add <name> <url>')
         out = await delivery.request(id, 'remote', by, { name: rest[1], url: rest[2] })
-      } else throw new CliError(`unknown result action '${verb}' (merge, push, remote add)`)
+      } else throw new CliError(`unknown result action '${verb}' (merge, push, publish, remote add)`)
     } catch (err) {
       if (err instanceof ResultActionError) throw new CliError(err.message)
       throw err
@@ -88,9 +97,10 @@ export async function cmdResult(argv: string[]): Promise<number> {
     const a = out.action
     const r = (a.result ?? {}) as Record<string, unknown>
     if (a.status === 'succeeded') {
-      console.log(`${bold(verb)} ${out.reused ? 'already done' : 'done'} ${dim(`(action ${a.id}, decision ${a.decisionId})`)}`)
+      console.log(`${bold(verb)} ${out.reused ? 'already done' : 'done'} ${dim(`(action ${a.id}${a.decisionId ? `, decision ${a.decisionId}` : ''})`)}`)
       if (verb === 'merge') console.log(`  ${String(r['branch'])} is now ${String(r['mergedAs']).slice(0, 12)}${r['fastForward'] ? ' (fast-forward)' : ''}`)
       if (verb === 'push') console.log(`  ${String(r['branch'])} → ${String(r['remote'])}`)
+      if (verb === 'publish') console.log(`  published as ${String(r['branch'])}`)
       return 0
     }
     if (a.status === 'failed') {

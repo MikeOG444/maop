@@ -82,6 +82,7 @@ describe('external action outbox', () => {
 
     // a: in_flight (claimed, outcome pending); b: unknown after a crash; c: succeeded; d: untouched pending
     store.db.prepare(`UPDATE external_actions SET status = 'in_flight' WHERE id = ?`).run(a.id)
+    store.db.prepare(`UPDATE external_actions SET status = 'in_flight' WHERE id = ?`).run(b.id)
     store.resolveExternalAction(b.id, 'unknown')
     store.db.prepare(`UPDATE external_actions SET status = 'in_flight' WHERE id = ?`).run(c.id)
     store.resolveExternalAction(c.id, 'succeeded', { ok: true })
@@ -90,6 +91,28 @@ describe('external action outbox', () => {
     expect(new Set(unreconciled.map((x) => x.id))).toEqual(new Set([a.id, b.id]))
     expect(unreconciled.every((x) => x.status === 'in_flight' || x.status === 'unknown')).toBe(true)
     expect(unreconciled.map((x) => x.id)).not.toContain(d.id)
+  })
+
+  it('resolveExternalAction resolves only an open action: a late failed never overwrites succeeded', () => {
+    const action = store.enqueueExternalAction({ kind: 'email', payload: {}, idempotencyKey: 'once' })!
+    expect(store.resolveExternalAction(action.id, 'failed', { error: 'not claimed' })).toBe(false) // still pending
+    store.claimNextExternalAction()
+    expect(store.resolveExternalAction(action.id, 'succeeded', { ok: true })).toBe(true)
+    expect(store.resolveExternalAction(action.id, 'failed', { error: 'late duplicate' })).toBe(false)
+    expect(store.getExternalActionByKey('once')).toMatchObject({ status: 'succeeded', result: { ok: true } })
+    expect(store.listEvents({ limit: 1000 }).filter((e) => e.type === EVENT.ACTION_RESOLVED)).toHaveLength(1)
+  })
+
+  it('reclaimExternalAction is a compare-and-set: only one taker of an abandoned action', () => {
+    const action = store.enqueueExternalAction({ kind: 'email', payload: {}, idempotencyKey: 'abandoned' })!
+    store.claimNextExternalAction()
+    store.db.prepare(`UPDATE external_actions SET updated_at = '2000-01-01T00:00:00.000Z' WHERE id = ?`).run(action.id)
+    const seen = store.getExternalActionByKey('abandoned')!
+    const first = store.reclaimExternalAction(seen)
+    expect(first).toMatchObject({ id: action.id, status: 'in_flight' })
+    expect(first!.updatedAt).not.toBe(seen.updatedAt)
+    expect(store.reclaimExternalAction(seen)).toBeNull() // a second process read the same row: it loses
+    expect(store.reclaimExternalAction({ ...seen, status: 'pending' })).toBeNull() // pending is claimed, not reclaimed
   })
 
   it('carries taskId and decisionId through the record', () => {

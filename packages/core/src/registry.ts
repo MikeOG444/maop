@@ -120,6 +120,33 @@ export class ProjectRegistry {
     return r ? rowToProject(r) : undefined
   }
 
+  /**
+   * Every repository path the project has had, oldest first, the current one
+   * last: the path it was registered with and each relink (from the
+   * project.registered / project.updated events).
+   */
+  pathHistory(id: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT type, data FROM events WHERE task_id IS NULL AND type IN (?, ?) AND json_extract(data, '$.projectId') = ? ORDER BY seq ASC`
+      )
+      .all(EVENT.PROJECT_REGISTERED, EVENT.PROJECT_UPDATED, id) as { type: string; data: string }[]
+    const out: string[] = []
+    const add = (p: unknown) => {
+      if (typeof p !== 'string' || !p) return
+      const i = out.indexOf(p)
+      if (i >= 0) out.splice(i, 1)
+      out.push(p)
+    }
+    for (const r of rows) {
+      const d = JSON.parse(r.data) as { path?: unknown; patch?: { path?: unknown } }
+      add(r.type === EVENT.PROJECT_REGISTERED ? d.path : d.patch?.path)
+    }
+    const cur = this.get(id)?.path
+    if (cur) add(cur)
+    return out
+  }
+
   /** A free id derived from `name`: the slug, then slug-2, slug-3, … */
   freeId(name: string): string {
     const base = slugify(name)

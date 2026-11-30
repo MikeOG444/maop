@@ -60,3 +60,66 @@ it('shows where the result is and posts merge only when the owner clicks it', as
   await vi.waitFor(() => expect(posts).toEqual([{ by: 'human:owner' }]))
   await vi.waitFor(() => expect(document.getElementById('code-result').textContent).toContain('merged'))
 })
+
+it('once merged and pushed, merge and push are no longer offered and the merge is shown', async () => {
+  const done = {
+    ...VIEW,
+    remotes: [{ name: 'origin', url: '/remote.git' }],
+    merged: { into: 'main', commit: 'c'.repeat(40), fastForward: true, at: 'now' },
+    pushed: [{ remote: 'origin', branch: 'maop/greeting-abc123', at: 'now' }],
+    commands: { ...VIEW.commands, merge: null, push: null },
+  }
+  vi.stubGlobal('fetch', vi.fn((url) => (url === '/api/prds/t_root/result' ? json(done) : json({ error: 'not found' }, 404))))
+  const { resultSlotHtml, refreshResult } = await import('../public/result.js')
+  document.getElementById('view').innerHTML = resultSlotHtml('t_root')
+  await refreshResult('t_root', true)
+  const el = document.getElementById('code-result')
+  expect(el.querySelector('[data-result-action="merge"]')).toBeNull()
+  expect(el.querySelector('[data-result-action="push"]')).toBeNull()
+  expect(el.textContent).toContain('Merged into main at cccccccccccc (fast-forward).')
+  expect(el.textContent).toContain('Pushed maop/greeting-abc123 to origin.')
+})
+
+it('a PRD that finished with an inline result says it made no code changes', async () => {
+  const noCode = { ...VIEW, status: 'no-code', message: 'This PRD finished with an inline result; it made no code changes (see Results above).' }
+  vi.stubGlobal('fetch', vi.fn((url) => (url === '/api/prds/t_root/result' ? json(noCode) : json({ error: 'not found' }, 404))))
+  const { resultSlotHtml, refreshResult } = await import('../public/result.js')
+  document.getElementById('view').innerHTML = resultSlotHtml('t_root')
+  await refreshResult('t_root', true)
+  const el = document.getElementById('code-result')
+  expect(el.textContent).toContain('it made no code changes')
+  expect(el.textContent).not.toContain('pending')
+  expect(el.querySelector('[data-result-action]')).toBeNull()
+})
+
+it('a failed publication shows why and offers Retry publish, posting it only on click', async () => {
+  const failed = {
+    ...VIEW,
+    status: 'verified',
+    message: 'Verified, but publishing to /repo failed (attempt 2): disk full.',
+    published: null,
+    publication: { status: 'failed', attempts: 2, error: 'disk full', nextRetryAt: '2026-11-29T01:00:00.000Z' },
+    commands: { ...VIEW.commands, switch: null, diff: null, merge: null, push: null, publish: 'maop result t_root publish' },
+  }
+  const retried = []
+  vi.stubGlobal('fetch', vi.fn((url, init) => {
+    if (url === '/api/prds/t_root/result') return json(failed)
+    if (url === '/api/prds/t_root/result/publish') {
+      retried.push(JSON.parse(String(init.body)))
+      return json({ action: { status: 'succeeded', result: { branch: 'maop/greeting-abc123' } }, reused: false, result: VIEW })
+    }
+    return json({ error: 'not found' }, 404)
+  }))
+  const { resultSlotHtml, refreshResult } = await import('../public/result.js')
+  document.getElementById('view').innerHTML = resultSlotHtml('t_root')
+  await refreshResult('t_root', true)
+  const el = document.getElementById('code-result')
+  expect(el.textContent).toContain('disk full')
+  expect(el.textContent).toContain('Attempt 2 failed')
+  expect(el.querySelector('[data-result-action="merge"]')).toBeNull()
+  expect(retried).toEqual([])
+  el.querySelector('[data-result-action="publish"]').click()
+  // (an earlier test's module instance also listens on the shared document)
+  await vi.waitFor(() => expect(retried[0]).toEqual({ by: 'human:owner' }))
+  await vi.waitFor(() => expect(document.getElementById('code-result').querySelector('[data-result-action="publish"]')).toBeNull())
+})

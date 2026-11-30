@@ -30,6 +30,7 @@ import {
   type ExternalAction,
   type IntegrationPlan,
   type MaopConfig,
+  type PublishCandidate,
   type Store,
   type Task,
 } from '@maop/core'
@@ -67,8 +68,8 @@ export class ResultActionError extends Error {
 export interface ResultView {
   prd: { id: string; title: string; state: string }
   project: { id: string; name: string; path: string | null } | null
-  /** inline: no repository. pending: no code result yet. conflict: integration stopped for the owner. verifying: delivered, not yet verified. verified: passed, publication pending. published: in the project repo. */
-  status: 'inline' | 'pending' | 'conflict' | 'verifying' | 'verified' | 'published'
+  /** inline: no repository. pending: no code result yet. conflict: integration stopped for the owner. verifying: delivered, not yet verified. verified: passed, publication pending. published: in the project repo. no-code: the PRD finished with a verified inline (text) result and made no code changes. */
+  status: 'inline' | 'pending' | 'conflict' | 'verifying' | 'verified' | 'published' | 'no-code'
   message: string
   repo: string | null
   base: BaseRef | null
@@ -76,6 +77,12 @@ export interface ResultView {
   /** The branch the result lives on in MAOP's hub (task/… or maop/integrate/…). */
   hubBranch: string | null
   published: { branch: string; commit: string; at: string } | null
+  /** The owner's succeeded merge of this result commit, if any (then merge is not offered again). */
+  merged: { into: string; commit: string; fastForward: boolean; at: string } | null
+  /** The remotes this result branch was pushed to at this commit (push is offered only while some remote lacks it). */
+  pushed: { remote: string; branch: string; at: string }[]
+  /** The publication of the verified result: latest attempt, how many, why the last failed, when MAOP tries again (null: it does not). */
+  publication: { status: string; attempts: number; error: string | null; nextRetryAt: string | null } | null
   delivery: { id: string; summary: string; attempt: number; links: { taskId: string; title: string; deliveryId: string; summary: string }[] } | null
   verification: {
     id: string
@@ -89,9 +96,10 @@ export interface ResultView {
   diff: DiffView | null
   workspace: string | null
   remotes: { name: string; url: string }[]
-  conflict: { decisionId: string | null; children: { taskId: string; title: string }[]; files: string[]; reason: string } | null
+  /** An integration conflict: who, where, and the exact commands that resolve it (`maop task rework <child>` per child, `maop task replan <parent>`). */
+  conflict: { decisionId: string | null; children: { taskId: string; title: string }[]; files: string[]; reason: string; commands: string[] } | null
   actions: { id: string; kind: string; status: string; key: string; result: unknown; createdAt: string; updatedAt: string }[]
-  commands: { switch: string | null; diff: string | null; log: string | null; open: string | null; merge: string | null; push: string | null }
+  commands: { switch: string | null; diff: string | null; log: string | null; open: string | null; merge: string | null; push: string | null; publish: string | null }
 }
 
 /** Single-quote a shell argument when it needs it. */
@@ -101,7 +109,6 @@ function q(s: string): string {
 
 export class ProjectDelivery {
   private chain: Promise<unknown> = Promise.resolve()
-  private readonly startedAt = Date.now()
   private readonly noted = new Set<string>()
 
   constructor(private readonly opts: { store: Store; config: MaopConfig; log?: (msg: string) => void }) {}
@@ -137,24 +144,47 @@ export class ProjectDelivery {
           this.noteOnce(plan.parent.id, `integrate:${plan.key}`, `Integration could not run: ${String(err).slice(0, 600)}. It is retried on the next pass.`)
         }
       }
-      for (const c of this.store.git.publishCandidates()) {
-        this.store.enqueueExternalAction({
-          kind: RESULT_ACTION.PUBLISH,
-          idempotencyKey: c.key,
-          taskId: c.root.id,
-          payload: {
-            action: 'publish',
-            projectId: c.project.id,
-            repo: c.project.path,
-            commit: c.commit,
-            branch: resultBranchName(c.root),
-            rootId: c.root.id,
-            deliveryId: c.verified.delivery.id,
-            verificationId: c.verified.verification.id,
-          },
-        })
-      }
+      for (const c of this.store.git.publishCandidates()) this.enqueuePublish(c, c.key)
       await this.drainActions()
+    })
+  }
+
+  private enqueuePublish(c: Omit<PublishCandidate, 'key'>, key: string): ExternalAction | null {
+    return this.store.enqueueExternalAction({
+      kind: RESULT_ACTION.PUBLISH,
+      idempotencyKey: key,
+      taskId: c.root.id,
+      payload: {
+        action: 'publish',
+        projectId: c.project.id,
+        repo: c.project.path,
+        commit: c.commit,
+        branch: resultBranchName(c.root),
+        rootId: c.root.id,
+        deliveryId: c.verified.delivery.id,
+        verificationId: c.verified.verification.id,
+      },
+    })
+  }
+
+  /**
+   * The owner asks to publish a verified result again after a failed
+   * attempt: enqueued right away (past the automatic backoff and attempt
+   * limit) and dispatched. A publication that is pending, running or done is
+   * returned as is (`reused`).
+   */
+  retryPublish(prdId: string, by: string): Promise<{ action: ExternalAction; reused: boolean }> {
+    return this.serial(async () => {
+      const root = this.root(prdId)
+      if (!this.store.git.repoProject(root)?.path) throw new ResultActionError(`${root.title} belongs to a project without a repository; its results are inline text`)
+      const result = this.store.git.rootResult(root.id)
+      if (!result) throw new ResultActionError(`${root.title} has no verified code result yet`)
+      const key = this.store.git.publishKey(root.id, result.commit, { force: true })
+      if (!key) return { action: this.store.git.publication(root.id, result.commit)!, reused: true }
+      this.store.appendNote(root.id, by, `Asked to publish the verified result again (${key.split('#')[1] ? `attempt ${key.split('#')[1]}` : 'first attempt'}).`)
+      this.enqueuePublish(result, key)
+      await this.drainActions()
+      return { action: this.store.getExternalActionByKey(key)!, reused: false }
     })
   }
 
@@ -183,12 +213,18 @@ export class ProjectDelivery {
   // -- the result-action dispatcher ------------------------------------------------
 
   private async drainActions(): Promise<void> {
-    // in doubt (a process died mid-action): reconcile against the repository, never blindly repeat
+    // In doubt (a process died mid-action): reconcile against the repository,
+    // never blindly repeat. An in_flight action may belong to another live
+    // process (the orchestrator while `maop result` runs, or the other way
+    // round), so only one older than STALE_IN_FLIGHT_MS is presumed abandoned
+    // — however recently this process started — and it is taken over with a
+    // compare-and-set so two processes never both reconcile it.
     const now = Date.now()
     for (const a of this.store.listUnreconciledActions()) {
       if (!RESULT_ACTION_KINDS.includes(a.kind)) continue
-      const updated = Date.parse(a.updatedAt)
-      if (a.status === 'unknown' || updated < this.startedAt || now - updated > STALE_IN_FLIGHT_MS) await this.execute(a, true)
+      if (a.status !== 'unknown' && now - Date.parse(a.updatedAt) <= STALE_IN_FLIGHT_MS) continue
+      const mine = this.store.reclaimExternalAction(a)
+      if (mine) await this.execute(mine, true)
     }
     for (;;) {
       const a = this.store.claimNextExternalAction([...RESULT_ACTION_KINDS])
@@ -209,6 +245,13 @@ export class ProjectDelivery {
    */
   private async execute(a: ExternalAction, reconciling: boolean): Promise<void> {
     const p = (a.payload ?? {}) as Record<string, string>
+    // the outcome is recorded only while the action is still open; a late
+    // duplicate (another process resolved it first) records and notes nothing
+    const resolve = (status: 'succeeded' | 'failed', result: unknown): boolean => {
+      const ok = this.store.resolveExternalAction(a.id, status, result)
+      if (!ok) this.log(`${a.kind} ${a.idempotencyKey}: already resolved elsewhere; outcome ${status} not recorded`)
+      return ok
+    }
     try {
       switch (a.kind) {
         case RESULT_ACTION.PUBLISH: {
@@ -216,18 +259,18 @@ export class ProjectDelivery {
           if (!project?.path) throw new Error(`project ${p.projectId} has no repository`)
           const hub = await ensureHub(this.opts.config, project)
           const out = await publishResult(project.path, hub, p.commit!, p.branch!)
-          this.store.resolveExternalAction(a.id, 'succeeded', { ...out, reconciled: reconciling || undefined })
-          this.store.git.noteResult(a.taskId, EVENT.RESULT_PUBLISHED, ACTOR, { repo: project.path, branch: out.branch, commit: out.commit, actionId: a.id })
+          if (resolve('succeeded', { ...out, reconciled: reconciling || undefined })) {
+            this.store.git.noteResult(a.taskId, EVENT.RESULT_PUBLISHED, ACTOR, { repo: project.path, branch: out.branch, commit: out.commit, actionId: a.id })
+          }
           return
         }
         case RESULT_ACTION.MERGE: {
           const out = await mergeResult(p.repo!, p.targetBranch!, p.sourceCommit!, `Merge ${p.sourceBranch} (MAOP verified result of ${p.taskId})`)
           if (!out.ok) {
-            this.store.resolveExternalAction(a.id, 'failed', { refused: out.refused })
-            this.store.appendNote(a.taskId, ACTOR, `Merge into ${p.targetBranch} refused: ${out.refused}`)
+            if (resolve('failed', { refused: out.refused })) this.store.appendNote(a.taskId, ACTOR, `Merge into ${p.targetBranch} refused: ${out.refused}`)
             return
           }
-          this.store.resolveExternalAction(a.id, 'succeeded', { ...out, reconciled: reconciling || undefined })
+          if (!resolve('succeeded', { ...out, reconciled: reconciling || undefined })) return
           this.store.appendNote(
             a.taskId,
             ACTOR,
@@ -239,25 +282,23 @@ export class ProjectDelivery {
         }
         case RESULT_ACTION.PUSH: {
           if (await remoteHas(p.repo!, p.remote!, p.branch!, p.commit!)) {
-            this.store.resolveExternalAction(a.id, 'succeeded', { remote: p.remote, branch: p.branch, commit: p.commit, alreadyPushed: true })
+            resolve('succeeded', { remote: p.remote, branch: p.branch, commit: p.commit, alreadyPushed: true })
             return
           }
           const out = await pushResult(p.repo!, p.remote!, p.branch!)
-          this.store.resolveExternalAction(a.id, 'succeeded', out)
-          this.store.appendNote(a.taskId, ACTOR, `Pushed ${p.branch} to ${p.remote} (${out.commit.slice(0, 12)}).`)
+          if (resolve('succeeded', out)) this.store.appendNote(a.taskId, ACTOR, `Pushed ${p.branch} to ${p.remote} (${out.commit.slice(0, 12)}).`)
           return
         }
         case RESULT_ACTION.REMOTE: {
           const out = await addRemote(p.repo!, p.name!, p.url!)
-          this.store.resolveExternalAction(a.id, 'succeeded', out)
-          this.store.appendNote(a.taskId, ACTOR, `Added remote ${p.name} (${p.url}) to ${p.repo}.`)
+          if (resolve('succeeded', out)) this.store.appendNote(a.taskId, ACTOR, `Added remote ${p.name} (${p.url}) to ${p.repo}.`)
           return
         }
       }
-      this.store.resolveExternalAction(a.id, 'failed', { error: `unknown result action kind ${a.kind}` })
+      resolve('failed', { error: `unknown result action kind ${a.kind}` })
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
-      this.store.resolveExternalAction(a.id, 'failed', { error: message.slice(0, 2000) })
+      resolve('failed', { error: message.slice(0, 2000) })
       this.log(`${a.kind} ${a.idempotencyKey} failed: ${message}`)
     }
   }
@@ -298,6 +339,10 @@ export class ProjectDelivery {
         if (!result) throw new ResultActionError(`${root.title} has no verified code result yet`)
         const pub = this.store.git.publication(root.id, result.commit)
         const published = pub?.status === 'succeeded' ? (pub.result as { branch: string }) : null
+        if (!published && pub?.status === 'failed') {
+          const why = (pub.result as { error?: string; refused?: string } | null)?.error ?? (pub.result as { refused?: string } | null)?.refused ?? 'see maop events'
+          throw new ResultActionError(`publishing the verified result of ${root.title} to ${repo} failed (${why}); retry it first: maop result ${root.id} publish`)
+        }
         if (!published) throw new ResultActionError(`the verified result of ${root.title} is not published to ${repo} yet; it is published automatically within a few seconds of verification`)
         if (kind === 'merge') {
           const base = result.verified.delivery.artifact.base ?? this.store.git.base(root.id) ?? null
@@ -365,6 +410,9 @@ export class ProjectDelivery {
       commit: null,
       hubBranch: null,
       published: null,
+      merged: null,
+      pushed: [],
+      publication: null,
       delivery: null,
       verification: null,
       checks: [],
@@ -373,7 +421,7 @@ export class ProjectDelivery {
       remotes: [],
       conflict: null,
       actions: [],
-      commands: { switch: null, diff: null, log: null, open: null, merge: null, push: null },
+      commands: { switch: null, diff: null, log: null, open: null, merge: null, push: null, publish: null },
     }
     if (!repoProject?.path) {
       view.status = 'inline'
@@ -400,7 +448,17 @@ export class ProjectDelivery {
     if (verified) {
       const v = verified.verified.verification
       view.verification = { id: v.id, verdict: v.verdict, by: v.createdBy, at: v.createdAt, evidence: v.evidence, criteria: v.criteria }
+      const attempts = this.store.git.publishAttempts(root.id, verified.commit)
       const pub = this.store.git.publication(root.id, verified.commit)
+      if (pub) {
+        const r = (pub.result ?? null) as { error?: string; refused?: string } | null
+        view.publication = {
+          status: pub.status,
+          attempts: attempts.length,
+          error: pub.status === 'failed' ? (r?.error ?? r?.refused ?? 'unknown error') : null,
+          nextRetryAt: pub.status === 'failed' ? this.store.git.nextPublishAt(attempts) : null,
+        }
+      }
       if (pub?.status === 'succeeded') {
         const r = pub.result as { branch: string; commit: string }
         view.published = { branch: r.branch, commit: r.commit, at: pub.updatedAt }
@@ -408,20 +466,36 @@ export class ProjectDelivery {
         view.message = `Verified and published to ${repo} as ${r.branch}. Your working tree and current branch were not touched.`
       } else {
         view.status = 'verified'
-        view.message =
-          pub?.status === 'failed'
-            ? `Verified, but publishing to ${repo} failed: ${(pub.result as { error?: string; refused?: string } | null)?.error ?? 'see the actions below'}`
-            : `Verified; publishing to ${repo} as ${resultBranchName(root)}.`
+        if (pub?.status === 'failed') {
+          const next = view.publication!.nextRetryAt
+          view.message =
+            `Verified, but publishing to ${repo} failed (attempt ${attempts.length}): ${view.publication!.error}. ` +
+            `${next ? `MAOP retries automatically at ${next}; ` : 'MAOP stopped retrying automatically; '}retry now with maop result ${root.id} publish.`
+          view.commands.publish = `maop result ${root.id} publish`
+        } else {
+          view.message = `Verified; publishing to ${repo} as ${resultBranchName(root)}.`
+        }
       }
     } else if (root.state === 'blocked' && root.blockedReason?.startsWith(INTEGRATION_CONFLICT)) {
       view.status = 'conflict'
       view.message = root.blockedReason
       const d = this.store.listDecisions({ taskId: root.id, limit: 50 }).find((x) => (x.payload as { type?: string } | null)?.type === 'integration_conflict')
       const payload = (d?.payload ?? {}) as { children?: { taskId: string; title: string }[]; files?: string[] }
-      view.conflict = { decisionId: d?.status === 'pending' ? d.id : null, children: payload.children ?? [], files: payload.files ?? [], reason: root.blockedReason }
+      const children = payload.children ?? []
+      view.conflict = {
+        decisionId: d?.status === 'pending' ? d.id : null,
+        children,
+        files: payload.files ?? [],
+        reason: root.blockedReason,
+        commands: [...children.map((c) => `maop task rework ${c.taskId}`), `maop task replan ${root.id} --reason "split the conflicting work"`],
+      }
     } else if (delivery && (root.state === 'delivered' || root.state === 'verifying')) {
       view.status = 'verifying'
       view.message = `Code result ${view.commit?.slice(0, 12)} delivered; an independent verifier is checking it.`
+    } else if (['verified', 'presented', 'done'].includes(root.state) && this.store.git.verifiedDelivery(root.id)?.delivery.artifact.kind !== 'git') {
+      // the PRD finished with a verified inline (text) result: there is no code result to wait for
+      view.status = 'no-code'
+      view.message = 'This PRD finished with an inline result; it made no code changes (see Results above).'
     } else {
       view.message = 'No code result yet: the result appears here once the PRD’s work is integrated and verified.'
     }
@@ -445,15 +519,32 @@ export class ProjectDelivery {
       createdAt: a.createdAt,
       updatedAt: a.updatedAt,
     }))
+    // what the owner already did with this exact result: done actions are not offered again
+    if (view.commit) {
+      const done = this.store.git.resultActions(root.id).filter((a) => a.status === 'succeeded')
+      const merge = done.filter((a) => a.kind === RESULT_ACTION.MERGE && (a.payload as { sourceCommit?: string } | null)?.sourceCommit === view.commit).at(-1)
+      if (merge) {
+        const p = merge.payload as { targetBranch: string }
+        const r = (merge.result ?? {}) as { mergedAs?: string; fastForward?: boolean; alreadyMerged?: boolean }
+        view.merged = { into: p.targetBranch, commit: r.mergedAs ?? view.commit, fastForward: !!r.fastForward, at: merge.updatedAt }
+      }
+      for (const a of done.filter((x) => x.kind === RESULT_ACTION.PUSH && (x.payload as { commit?: string } | null)?.commit === view.commit)) {
+        const p = a.payload as { remote: string; branch: string }
+        if (!view.pushed.some((x) => x.remote === p.remote)) view.pushed.push({ remote: p.remote, branch: p.branch, at: a.updatedAt })
+      }
+    }
     const branch = view.published?.branch
     if (branch && view.base) {
       const baseRef = view.base.commit.slice(0, 12)
       view.commands.switch = `git -C ${q(repo)} switch ${q(branch)}`
       view.commands.diff = `git -C ${q(repo)} diff ${baseRef}..${q(branch)}`
       view.commands.log = `git -C ${q(repo)} log --oneline ${baseRef}..${q(branch)}`
-      view.commands.merge = `maop result ${root.id} merge`
-      view.commands.push = `maop result ${root.id} push`
+      if (!view.merged) view.commands.merge = `maop result ${root.id} merge`
+      // pushed to every remote there is: nothing left to push
+      if (view.remotes.length === 0 || view.remotes.some((r) => !view.pushed.some((p) => p.remote === r.name))) view.commands.push = `maop result ${root.id} push`
     }
+    if (view.merged) view.message += ` Merged into ${view.merged.into} at ${view.merged.commit.slice(0, 12)}${view.merged.fastForward ? ' (fast-forward)' : ''}.`
+    for (const p of view.pushed) view.message += ` Pushed ${p.branch} to ${p.remote}.`
     if (view.workspace) view.commands.open = `code ${q(view.workspace)}`
     return view
   }

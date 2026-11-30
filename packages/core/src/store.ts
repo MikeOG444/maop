@@ -581,8 +581,35 @@ export class Store {
     return changed > 0 ? this.getTask(id)! : null
   }
 
-  /** Amend the spec: bumps revision, snapshots it, and re-routes via `tasked`. */
-  reviseTask(id: string, patch: Partial<TaskSpecInput>, reason: string, actor: string, opts: { eventData?: Record<string, unknown> } = {}): Task | null {
+  /**
+   * A draft: created held in 'intake' (opts.hold — intake without dispatch)
+   * and never released since (every revision kept it in 'intake'). Only
+   * release (intake.ts releaseDraft) dispatches a draft.
+   */
+  isDraft(taskId: string): boolean {
+    const task = this.getTask(taskId)
+    if (!task || task.state !== 'intake') return false
+    const rows = this.db
+      .prepare(`SELECT type, data FROM events WHERE task_id = ? AND type IN (?, ?) ORDER BY seq ASC`)
+      .all(taskId, EVENT.TASK_CREATED, EVENT.TASK_REVISED) as { type: string; data: string }[]
+    const created = rows.find((r) => r.type === EVENT.TASK_CREATED)
+    if (!created || J.parse<{ hold?: boolean }>(created.data, {}).hold !== true) return false
+    return rows.every((r) => r.type !== EVENT.TASK_REVISED || J.parse<{ state?: string }>(r.data, {}).state === 'intake')
+  }
+
+  /**
+   * Amend the spec: bumps revision, snapshots it, and re-routes via `tasked`
+   * — except a draft, which stays in 'intake' until it is released
+   * (`opts.release`, used only by intake.ts releaseDraft). A scope patch that
+   * names no repository keeps the project's (as createTask fills it).
+   */
+  reviseTask(
+    id: string,
+    patch: Partial<TaskSpecInput>,
+    reason: string,
+    actor: string,
+    opts: { eventData?: Record<string, unknown>; release?: boolean } = {}
+  ): Task | null {
     const task = this.getTask(id)
     if (!task || TERMINAL_STATES.includes(task.state)) return null
     const parsedPatch = TaskSpecInputSchema.partial().parse(patch)
@@ -613,6 +640,9 @@ export class Store {
       ...patch,
       acceptanceCriteria: patchCriteria?.criteria ?? task.acceptanceCriteria,
     })
+    // a scope patch replaces the scope: keep the project's repository when it names none (as createTask fills it)
+    const project = this.projects.get(merged.project)
+    if (parsedPatch.scope && project?.path && !merged.scope.repo) merged.scope = { ...merged.scope, repo: project.path }
     const mergedCriteria = criteriaFromRow(merged.acceptanceCriteria)
     const now = nowIso()
     const revision = task.revision + 1
@@ -621,7 +651,10 @@ export class Store {
     const gaps = assessHandoff({ ...merged, id, acceptanceCriteria: mergedCriteria }, merged.role ? 'execute' : 'plan', {
       depExists: (d) => this.getTask(d) !== undefined,
     })
-    const state: TaskState = gaps.length === 0 ? 'tasked' : 'intake'
+    // a draft stays parked however complete it gets: only its release
+    // dispatches it (base pinned, target checked — intake.ts releaseDraft)
+    const held = !opts.release && this.isDraft(id)
+    const state: TaskState = gaps.length === 0 && !held ? 'tasked' : 'intake'
     this.db.transaction(() => {
       // Retire any active claims first: the work they fence belongs to a dead
       // revision. Mirrors releaseClaim, including the execute-attempt refund,
@@ -2045,12 +2078,15 @@ export class Store {
         }
         counts[t.name] = n
       }
-      if (!dryRun) {
+      // a purge that deleted nothing leaves no event: nothing was cleaned up
+      if (!dryRun && taskIds.length > 0) {
         this.event(null, EVENT.PURGE, actor, {
           tasks: taskIds.length,
           cutoff: opts.before,
           states: [...states],
           counts,
+          // the projects it deleted from (their watermarks advance below)
+          projects: projectsHit,
           ...(opts.project !== undefined ? { project: opts.project } : {}),
         })
         for (const p of projectsHit) {
@@ -2256,19 +2292,48 @@ export class Store {
       sql += ` ORDER BY created_at ASC LIMIT 1`
       const r = this.db.prepare(sql).get(...params) as Record<string, unknown> | undefined
       if (!r) return null
-      this.db.prepare(`UPDATE external_actions SET status = 'in_flight', updated_at = ? WHERE id = ?`).run(nowIso(), r.id)
-      return this.rowToAction({ ...r, status: 'in_flight' })
+      const now = nowIso()
+      // compare-and-set: only a still-pending action is claimed, so two processes never both run it
+      const moved = this.db.prepare(`UPDATE external_actions SET status = 'in_flight', updated_at = ? WHERE id = ? AND status = 'pending'`).run(now, r.id)
+      if (moved.changes === 0) return null
+      return this.rowToAction({ ...r, status: 'in_flight', updated_at: now })
     }).immediate()
   }
 
-  resolveExternalAction(id: string, status: 'succeeded' | 'failed' | 'unknown', result?: unknown): void {
-    this.db
-      .prepare(`UPDATE external_actions SET status = ?, result = ?, updated_at = ? WHERE id = ?`)
+  /**
+   * Take over an action for reconciliation (compare-and-set): an `unknown`
+   * one, or an `in_flight` one whose process is presumed dead, exactly as it
+   * was read (same status and updated_at). Refreshes it to in_flight under
+   * this process; null when another process got there first or it moved on.
+   */
+  reclaimExternalAction(action: Pick<ExternalAction, 'id' | 'status' | 'updatedAt'>): ExternalAction | null {
+    if (action.status !== 'in_flight' && action.status !== 'unknown') return null
+    const now = nowIso()
+    const moved = this.db
+      .prepare(`UPDATE external_actions SET status = 'in_flight', updated_at = ? WHERE id = ? AND status = ? AND updated_at = ?`)
+      .run(now, action.id, action.status, action.updatedAt)
+    if (moved.changes === 0) return null
+    const r = this.db.prepare(`SELECT * FROM external_actions WHERE id = ?`).get(action.id) as Record<string, unknown>
+    return this.rowToAction(r)
+  }
+
+  /**
+   * Record an action's outcome. Only an action still in flight (or in
+   * doubt, `unknown`) is resolved: a late or duplicate resolution never
+   * overwrites a recorded outcome (a `failed` can never replace a
+   * `succeeded`). Returns false, writing nothing, when the action was not
+   * open.
+   */
+  resolveExternalAction(id: string, status: 'succeeded' | 'failed' | 'unknown', result?: unknown): boolean {
+    const moved = this.db
+      .prepare(`UPDATE external_actions SET status = ?, result = ?, updated_at = ? WHERE id = ? AND status IN ('in_flight','unknown')`)
       .run(status, J.str(result ?? null), nowIso(), id)
+    if (moved.changes === 0) return false
     const r = this.db.prepare(`SELECT task_id, kind FROM external_actions WHERE id = ?`).get(id) as
       | { task_id: string | null; kind: string }
       | undefined
     this.event(r?.task_id ?? null, EVENT.ACTION_RESOLVED, 'system', { actionId: id, status, kind: r?.kind })
+    return true
   }
 
   /** Actions needing reconciliation after a crash: in_flight or unknown. */

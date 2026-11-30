@@ -46,6 +46,8 @@ export const RESULT_ACTION = {
   REMOTE: 'maop.remote',
 } as const
 export const RESULT_ACTION_KINDS: readonly string[] = Object.values(RESULT_ACTION)
+/** Automatic re-publication after a failed attempt: 1 min, doubling, capped at 1 h, at most 10 attempts. */
+export const PUBLISH_RETRY = { firstDelayMs: 60_000, maxDelayMs: 60 * 60_000, maxAttempts: 10 } as const
 export type OwnerResultAction = 'merge' | 'push' | 'remote'
 
 /** The commit (and branch, when known) a tree's code work starts from. */
@@ -128,13 +130,36 @@ export class GitDeliveries {
    * The registered project whose repository this task's code work belongs to,
    * or null: no registered project, a project without a repository, or a
    * scope.repo that points somewhere else (that work keeps the plain clone).
+   * A scope.repo that is one of the project's earlier paths (recorded before
+   * a relink) still belongs to the project — the work continues in the
+   * project's current repository — unless another registered project now
+   * lives at that path.
    */
   repoProject(task: Pick<Task, 'project' | 'scope'>): Project | null {
     const project = this.store.projects.get(task.project)
     if (!project?.path) return null
     const repo = task.scope.repo
-    if (repo && !samePath(repo, project.path)) return null
+    if (repo && !samePath(repo, project.path) && !this.isFormerPath(project, repo)) return null
     return project
+  }
+
+  /** `repo` is a path `project` had before a relink, and no other registered project lives there now. */
+  isFormerPath(project: Project, repo: string): boolean {
+    if (!this.store.projects.pathHistory(project.id).includes(repo)) return false
+    const other = this.store.projects.getByPath(repo)
+    return !other || other.id === project.id
+  }
+
+  /**
+   * The scope.repo a task of `project` should carry now: the project's
+   * current path when the recorded one is empty, the current path, or an
+   * earlier path of the same project (auto-filled before a relink); otherwise
+   * the explicit repository it names, unchanged.
+   */
+  currentRepo(project: Project, repo: string | undefined): string | undefined {
+    if (!project.path) return repo
+    if (!repo || samePath(repo, project.path) || this.isFormerPath(project, repo)) return project.path
+    return repo
   }
 
   /** The base pinned on the task's root (scope.baseBranch / scope.baseCommit), or null. */
@@ -175,13 +200,27 @@ export class GitDeliveries {
   }
 
   /**
-   * The verified git commits of a task's satisfied dependencies in the same
-   * project, in dependency order: what its workspace must contain before its
-   * agent starts (a combined parent's children are dependencies too).
+   * The verified git commits a task's workspace must contain before its agent
+   * starts, in dependency order: first everything its parent chain was
+   * promised (each ancestor's satisfied non-child dependencies, outermost
+   * ancestor first: a sub-task of a parent that depends on a code task builds
+   * on that commit too), then the task's own satisfied dependencies (a
+   * combined parent's children are dependencies too). Same project only; each
+   * task at most once.
    */
   prerequisiteCommits(task: Task): VerifiedCommit[] {
+    const chain: Task[] = []
+    for (let p = task.parentId ? this.store.getTask(task.parentId) : undefined; p; p = p.parentId ? this.store.getTask(p.parentId) : undefined) {
+      chain.unshift(p)
+    }
+    const depIds: string[] = []
+    for (const a of chain) for (const d of a.deps) if (this.store.getTask(d)?.parentId !== a.id) depIds.push(d)
+    depIds.push(...task.deps)
     const out: VerifiedCommit[] = []
-    for (const depId of task.deps) {
+    const seen = new Set<string>()
+    for (const depId of depIds) {
+      if (seen.has(depId)) continue
+      seen.add(depId)
       const dep = this.store.getTask(depId)
       if (!dep || dep.project !== task.project || !DEP_SATISFIED_STATES.includes(dep.state)) continue
       const v = this.verifiedDelivery(dep.id)
@@ -191,10 +230,20 @@ export class GitDeliveries {
     return out
   }
 
-  /** An assemble parent in a repository project whose verified children include code: integrated, not text-assembled. */
+  /** The deps of `task` that are its own children: the set an assemble parent closes over. */
+  private childDeps(task: Task): string[] {
+    return task.deps.filter((d) => this.store.getTask(d)?.parentId === task.id)
+  }
+
+  /**
+   * An assemble parent in a repository project whose verified children
+   * include code: integrated, not text-assembled. Only children count (the
+   * same set integrationPlan merges), so a parent that keeps a non-child code
+   * dependency but has text-only children is text-assembled, not stuck.
+   */
   needsIntegration(task: Task): boolean {
     if (task.closing !== 'assemble' || !this.repoProject(task)) return false
-    return task.deps.some((d) => this.verifiedDelivery(d)?.delivery.artifact.kind === 'git')
+    return this.childDeps(task).some((d) => this.verifiedDelivery(d)?.delivery.artifact.kind === 'git')
   }
 
   /**
@@ -329,9 +378,11 @@ export class GitDeliveries {
       if (!plan || plan.key !== key) return
       const files = conflict.files.length ? conflict.files.join(', ') : '(files not reported)'
       const who = names(conflict.children)
+      const rework = conflict.children.map((c) => `maop task rework ${c.taskId}`).join(' or ')
       const reason =
         `${INTEGRATION_CONFLICT} the verified work of ${who} conflicts in ${files}. ` +
-        `Fix one of them (maop task revise <child>) and approve the retry in Needs you, or replan this task (maop task replan ${parentId}).`
+        `Rework one of them on top of the other (${rework}): MAOP replaces it with a new task that starts from the other's verified commit. ` +
+        `Or replan this task (maop task replan ${parentId} --reason "split the conflicting work").`
       const moved = this.store.transition(parentId, ['tasked'], 'blocked', actor, {
         blockedReason: reason,
         data: { reason: 'integration_conflict', key, children: conflict.children.map((c) => c.taskId), files: conflict.files },
@@ -344,9 +395,10 @@ export class GitDeliveries {
         title: `Integration conflict in '${plan.parent.title}'`,
         description:
           `MAOP could not combine the verified work of ${who}: they change the same lines in ${files}. ` +
-          `Nothing was merged and the task stays open. Either fix one of the children so they no longer overlap ` +
-          `(revise it: maop task revise <child-id>) and approve this to retry the integration, or replan the task ` +
-          `(maop task replan ${parentId}) to split the work differently.`,
+          `Nothing was merged and the task stays open. Rework one of them on top of the other (${rework}): ` +
+          `MAOP replaces it with a new task with the same spec that starts from the other's verified commit, and integrates the replacement. ` +
+          `Or replan the task (maop task replan ${parentId} --reason "split the conflicting work") to split the work differently. ` +
+          `Approving this only retries the integration as it is.`,
         payload: { type: 'integration_conflict', parentId, key, children: conflict.children, files: conflict.files },
         requestedBy: actor,
       })
@@ -380,6 +432,96 @@ export class GitDeliveries {
     return retried
   }
 
+  /**
+   * The owner's exit from an integration conflict: replace one conflicting
+   * verified child with a new task that has the same spec, a note naming the
+   * conflict, and the other conflicting children as dependencies — so it
+   * starts from their verified commits (prerequisite hand-down) and its work
+   * merges cleanly on top of them. The old child is superseded (its verified
+   * record stays), the replacement takes its place in the parent's deps and
+   * plan key (a later replan reuses it), the parent goes back to 'tasked' to
+   * wait for it, and the open conflict decision is withdrawn. Throws an Error
+   * naming why when `childId` is not a child in a current integration
+   * conflict.
+   */
+  reworkConflictChild(childId: string, actor: string): { replacement: Task; superseded: Task; parent: Task } {
+    let out: { replacement: Task; superseded: Task; parent: Task } | null = null
+    this.store.db.transaction(() => {
+      const child = this.store.getTask(childId)
+      if (!child) throw new Error(`no task ${childId}`)
+      const parent = child.parentId ? this.store.getTask(child.parentId) : undefined
+      if (!parent || parent.state !== 'blocked' || !parent.blockedReason?.startsWith(INTEGRATION_CONFLICT)) {
+        throw new Error(`${childId} is not part of an integration conflict: only a child of a parent blocked by an integration conflict can be reworked`)
+      }
+      if (parent.owner.trim() && actor !== parent.owner) throw new Error(`only the owner ${parent.owner} can rework the children of ${parent.id}`)
+      const decision = this.store
+        .listDecisions({ taskId: parent.id, limit: 50 })
+        .find((d) => (d.payload as { type?: string } | null)?.type === 'integration_conflict')
+      const payload = (decision?.payload ?? {}) as { children?: { taskId: string; title: string }[]; files?: string[] }
+      const involved = payload.children ?? []
+      if (!involved.some((c) => c.taskId === childId)) {
+        throw new Error(`${childId} is not one of the conflicting children of ${parent.id} (${involved.map((c) => c.taskId).join(', ') || 'none recorded'})`)
+      }
+      if (!DEP_SATISFIED_STATES.includes(child.state)) throw new Error(`${childId} is ${child.state}, not verified`)
+      const others = involved.filter((c) => c.taskId !== childId && parent.deps.includes(c.taskId))
+      const files = (payload.files ?? []).join(', ') || '(files not reported)'
+      const note =
+        `Rework after an integration conflict: the verified work of '${child.title}' (${child.id}) conflicted with ` +
+        `${names(others)} in ${files}. This task starts from ${others.length === 1 ? 'that task’s' : 'their'} verified commit${others.length === 1 ? '' : 's'}: ` +
+        `make the same change on top of ${others.length === 1 ? 'it' : 'them'}, keeping what ${others.length === 1 ? 'it' : 'they'} did.`
+      const scope = { ...(child.scope as Record<string, unknown>) }
+      scope['notes'] = [typeof scope['notes'] === 'string' ? scope['notes'] : '', note].filter(Boolean).join('\n\n')
+      const replacement = this.store.createTask(
+        {
+          project: child.project,
+          parentId: parent.id,
+          title: child.title,
+          outcome: child.outcome,
+          owner: child.owner,
+          role: child.role,
+          verifyRole: child.verifyRole,
+          acceptanceCriteria: child.acceptanceCriteria,
+          deliverable: child.deliverable,
+          scope,
+          deps: [...new Set([...child.deps, ...others.map((o) => o.taskId)])],
+          context: child.context,
+          priority: child.priority,
+          maxAttempts: child.maxAttempts,
+          requiresAck: child.requiresAck,
+        } as Parameters<Store['createTask']>[0],
+        actor,
+        { requirements: child.lineage?.requirements ?? [], eventData: { reworkOf: child.id, conflict: { parentId: parent.id, files: payload.files ?? [] } } }
+      )
+      // the replacement takes the old child's place: plan key (a replan reuses it) and parent dep
+      const keys = this.store.db.prepare(`SELECT plan_key, plan_spec_hash FROM tasks WHERE id = ?`).get(child.id) as { plan_key: string | null; plan_spec_hash: string | null }
+      this.store.db.prepare(`UPDATE tasks SET plan_key = NULL WHERE id = ?`).run(child.id)
+      this.store.db.prepare(`UPDATE tasks SET plan_key = ?, plan_spec_hash = ? WHERE id = ?`).run(keys.plan_key, keys.plan_spec_hash, replacement.id)
+      const deps = parent.deps.map((d) => (d === child.id ? replacement.id : d))
+      this.store.db.prepare(`UPDATE tasks SET deps = ?, updated_at = ? WHERE id = ?`).run(JSON.stringify(deps), nowIso(), parent.id)
+      // unfinished siblings that waited on the old child wait on the replacement
+      for (const s of this.store.listTasks({ parentId: parent.id, limit: 2000 })) {
+        if (s.id === replacement.id || !s.deps.includes(child.id) || ['done', 'failed', 'canceled', 'superseded'].includes(s.state)) continue
+        const next = s.deps.map((d) => (d === child.id ? replacement.id : d))
+        this.store.db.prepare(`UPDATE tasks SET deps = ?, updated_at = ? WHERE id = ?`).run(JSON.stringify(next), nowIso(), s.id)
+      }
+      // a verified child is terminal or nearly: superseding it is the one
+      // terminal-to-terminal edge (state-machine.md), its record stays intact
+      const superseded = this.store.transition(child.id, ['verified', 'presented', 'done'], 'superseded', actor, {
+        data: { byTaskId: replacement.id, reason: 'conflict_rework' },
+      })
+      if (!superseded) throw new Error(`${childId} changed state; try again`)
+      this.store.db.prepare(`UPDATE tasks SET superseded_by = ? WHERE id = ?`).run(replacement.id, child.id)
+      const back = this.store.transition(parent.id, ['blocked'], 'tasked', actor, { data: { reason: 'conflict_rework', reworked: child.id, replacement: replacement.id } })
+      if (!back) throw new Error(`${parent.id} changed state; try again`)
+      if (decision?.status === 'pending') {
+        this.store.resolveDecision(decision.id, 'denied', actor, `withdrawn: '${child.title}' is being reworked on top of ${names(others)} (${replacement.id})`)
+      }
+      this.store.appendNote(replacement.id, actor, note)
+      out = { replacement: this.store.getTask(replacement.id)!, superseded: this.store.getTask(child.id)!, parent: this.store.getTask(parent.id)! }
+    }).immediate()
+    return out!
+  }
+
   // -- result publication and owner actions -----------------------------------
 
   /** The verified code result of a root, when it has one. */
@@ -393,17 +535,69 @@ export class GitDeliveries {
     return verified && commit ? { root, project, verified, commit } : null
   }
 
-  /** Verified root results not yet handed to publication (the outbox dedupes by key). */
-  publishCandidates(): PublishCandidate[] {
+  /**
+   * Verified root results due for (another) publication attempt: never
+   * attempted, or whose latest attempt failed and whose backoff has elapsed
+   * (the outbox dedupes by key).
+   */
+  publishCandidates(now = Date.now()): PublishCandidate[] {
     const out: PublishCandidate[] = []
     for (const root of this.store.listTasks({ rootsOnly: true, state: ['verified', 'presented', 'done'], newestFirst: true, limit: 2000 })) {
       const r = this.rootResult(root.id)
       if (!r) continue
-      const key = `publish:${root.id}:${r.commit}`
-      if (this.store.getExternalActionByKey(key)) continue
-      out.push({ ...r, key })
+      const key = this.publishKey(root.id, r.commit, { now })
+      if (key) out.push({ ...r, key })
     }
     return out
+  }
+
+  /** Every publication attempt of a root's result commit, first attempt first (`publish:<root>:<commit>`, then `#2`, `#3`, …). */
+  publishAttempts(rootId: string, commit: string): ExternalAction[] {
+    const base = `publish:${rootId}:${commit}`
+    const n = (k: string) => (k === base ? 1 : Number(k.slice(base.length + 1)))
+    return (
+      this.store.db
+        .prepare(`SELECT idempotency_key FROM external_actions WHERE task_id = ? AND kind = ?`)
+        .all(rootId, RESULT_ACTION.PUBLISH) as { idempotency_key: string }[]
+    )
+      .map((r) => r.idempotency_key)
+      .filter((k) => k === base || (k.startsWith(`${base}#`) && Number.isInteger(n(k))))
+      .sort((a, b) => n(a) - n(b))
+      .map((k) => this.store.getExternalActionByKey(k)!)
+      .filter(Boolean)
+  }
+
+  /**
+   * When the next automatic publication attempt is due after `attempts`
+   * (the latest one failed): 1 minute after the first failure, doubling, at
+   * most an hour apart; null once PUBLISH_RETRY.maxAttempts have failed (the
+   * owner can still retry).
+   */
+  nextPublishAt(attempts: ExternalAction[]): string | null {
+    const latest = attempts.at(-1)
+    if (!latest || latest.status !== 'failed' || attempts.length >= PUBLISH_RETRY.maxAttempts) return null
+    const delay = Math.min(PUBLISH_RETRY.firstDelayMs * 2 ** (attempts.length - 1), PUBLISH_RETRY.maxDelayMs)
+    return new Date(Date.parse(latest.updatedAt) + delay).toISOString()
+  }
+
+  /**
+   * The key to enqueue a publication attempt under now, or null when none is
+   * due: the base key when never attempted; `<base>#<n+1>` when the latest of
+   * n attempts failed and its backoff elapsed (`force`, the owner's retry:
+   * right away, past the automatic limit). Null while an attempt is pending,
+   * running or succeeded.
+   */
+  publishKey(rootId: string, commit: string, opts: { now?: number; force?: boolean } = {}): string | null {
+    const base = `publish:${rootId}:${commit}`
+    const attempts = this.publishAttempts(rootId, commit)
+    const latest = attempts.at(-1)
+    if (!latest) return base
+    if (latest.status !== 'failed' || attempts.some((a) => a.status === 'succeeded')) return null
+    if (!opts.force) {
+      const due = this.nextPublishAt(attempts)
+      if (!due || Date.parse(due) > (opts.now ?? Date.now())) return null
+    }
+    return `${base}#${attempts.length + 1}`
   }
 
   /** Result actions recorded for a root, oldest first. */
@@ -417,10 +611,10 @@ export class GitDeliveries {
     return ids.map((k) => this.store.getExternalActionByKey(k)!).filter(Boolean)
   }
 
-  /** The succeeded publication of a root's current result, if any. */
+  /** The publication of a root's result commit: the succeeded attempt if any, else the latest attempt, else null. */
   publication(rootId: string, commit: string): ExternalAction | null {
-    const a = this.store.getExternalActionByKey(`publish:${rootId}:${commit}`)
-    return a ?? null
+    const attempts = this.publishAttempts(rootId, commit)
+    return attempts.find((a) => a.status === 'succeeded') ?? attempts.at(-1) ?? null
   }
 
   /**

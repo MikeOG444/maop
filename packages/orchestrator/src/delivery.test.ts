@@ -76,7 +76,7 @@ const child = (key: string, title: string, mock: unknown, dependsOn: string[] = 
   dependsOn,
 })
 
-function releasePrd(project: Project, title: string, children: unknown[]): Task {
+function releasePrd(project: Project, title: string, children: unknown[], size: 'flat' | 'oversized' = 'flat'): Task {
   return store.createTask(
     {
       project: project.id,
@@ -87,7 +87,7 @@ function releasePrd(project: Project, title: string, children: unknown[]): Task 
       deliverable: 'An integrated, verified commit',
       scope: {
         notes: 'the app repo',
-        mock: { plan: { status: 'delivered', plan: { assessment: { size: 'flat', rationale: 'two related code changes' }, parent: { mode: 'assemble' }, children } } },
+        mock: { plan: { status: 'delivered', plan: { assessment: { size, rationale: 'two related code changes' }, parent: { mode: 'assemble' }, children } } },
       },
     },
     'human:mike'
@@ -218,6 +218,102 @@ describe('one PRD, two related code changes, one verified integrated result', ()
     expect([after.id, after.status, (after.result as { reconciled?: boolean }).reconciled]).toEqual([action.id, 'succeeded', true])
     expect(git(project.path!, 'rev-parse', view.published!.branch)).toBe(view.commit)
   })
+
+  it('a second process (maop result) never re-runs an action another live process has in flight', async () => {
+    const project = await start('create', join(dir, 'two-procs'))
+    const root = store.createTask(
+      {
+        project: project.id,
+        title: 'Solo change',
+        outcome: 'one file',
+        owner: 'human:mike',
+        role: 'implementer',
+        acceptanceCriteria: ['the file exists'],
+        deliverable: 'A commit',
+        scope: { notes: 'root only', mock: { commit: { files: { 'solo.txt': 'solo\n' } } } },
+      },
+      'human:mike'
+    )
+    await drive(() => state(root.id) === 'done' && store.git.publication(root.id, store.git.rootResult(root.id)?.commit ?? '')?.status === 'succeeded')
+    const commit = store.git.rootResult(root.id)!.commit
+    const action = store.git.publication(root.id, commit)!
+    const branch = (action.result as { branch: string }).branch
+    // the orchestrator is (still) publishing: in flight, updated a moment ago
+    git(project.path!, 'branch', '-D', branch)
+    store.db.prepare(`UPDATE external_actions SET status = 'in_flight', result = NULL, updated_at = ? WHERE id = ?`).run(new Date().toISOString(), action.id)
+    const { ProjectDelivery } = await import('./delivery.ts')
+    await new ProjectDelivery({ store, config, log: () => {} }).tick() // a fresh process, e.g. the CLI
+    expect(store.git.publication(root.id, commit)!.status).toBe('in_flight')
+    expect(git(project.path!, 'branch', '--list', branch)).toBe('') // not re-run
+    // the live process finishes: its outcome stands, and a late failure from anyone cannot replace it
+    expect(store.resolveExternalAction(action.id, 'succeeded', { branch, commit })).toBe(true)
+    expect(store.resolveExternalAction(action.id, 'failed', { error: 'late' })).toBe(false)
+    expect(store.git.publication(root.id, commit)!.status).toBe('succeeded')
+  })
+})
+
+describe('a sub-parent that depends on a sibling code task', () => {
+  const textKid = (key: string) => ({
+    key,
+    kind: 'task',
+    title: `Doc ${key}`,
+    role: 'implementer',
+    outcome: `doc ${key}`,
+    owner: 'human:mike',
+    acceptanceCriteria: [`${key} written`],
+    deliverable: 'text',
+    scope: { notes: 'docs' },
+  })
+  const brief = (key: string, title: string, children: unknown[], dependsOn: string[]) => ({
+    key,
+    kind: 'brief',
+    title,
+    outcome: `${title} done`,
+    owner: 'human:mike',
+    acceptanceCriteria: [`${title} done`],
+    deliverable: 'the sub-results',
+    dependsOn,
+    scope: { notes: 'sub', mock: { plan: { status: 'delivered', plan: { assessment: { size: 'flat', rationale: 'r' }, parent: { mode: 'assemble' }, children } } } },
+  })
+  const api = child('api', 'API code', { files: { 'src/api.js': 'export const api = 1\n' } })
+
+  it('with text-only children is text-assembled instead of stuck in tasked (needsIntegration counts only children)', async () => {
+    const project = await start('create', join(dir, 'text-sub'))
+    const root = releasePrd(project, 'Greeting feature', [api, brief('docs', 'Docs', [textKid('a'), textKid('b')], ['api'])], 'oversized')
+    await drive(() => state(root.id) === 'done' && store.git.publication(root.id, store.git.rootResult(root.id)?.commit ?? '')?.status === 'succeeded', 80)
+    const docs = kids(root).find((k) => k.planKey === 'docs')!
+    expect(state(docs.id)).toBe('done')
+    expect(store.git.needsIntegration(store.getTask(docs.id)!)).toBe(false)
+    expect(store.git.verifiedDelivery(docs.id)!.delivery.artifact.kind).toBe('text')
+    expect(state(root.id)).toBe('done')
+  })
+
+  it('a PRD in a repository project that delivered only text finishes as no-code, not pending forever', async () => {
+    const project = await start('create', join(dir, 'text-only'))
+    const root = releasePrd(project, 'Greeting feature', [textKid('a'), textKid('b')])
+    await drive(() => state(root.id) === 'done')
+    const view = await orch.delivery.result(root.id)
+    expect(view.status).toBe('no-code')
+    expect(view.message).toBe('This PRD finished with an inline result; it made no code changes (see Results above).')
+    expect(view.commands.merge).toBeNull()
+  })
+
+  it("sub-tasks receive the commit their parent depends on (ancestors' non-child deps are handed down)", async () => {
+    const project = await start('create', join(dir, 'code-sub'))
+    const root = releasePrd(project, 'Greeting feature', [
+      api,
+      brief('ext', 'Extend the API', [child('use', 'Use the API', { files: { 'src/use.js': "import './api.js'\n" } })], ['api']),
+    ], 'oversized')
+    await drive(() => state(root.id) === 'done' && store.git.publication(root.id, store.git.rootResult(root.id)?.commit ?? '')?.status === 'succeeded', 80)
+    const apiTask = kids(root).find((k) => k.planKey === 'api')!
+    const ext = kids(root).find((k) => k.planKey === 'ext')!
+    const use = store.listTasks({ parentId: ext.id })[0]!
+    expect(store.git.prerequisiteCommits(use).map((p) => p.taskId)).toEqual([apiTask.id])
+    const apiCommit = store.git.verifiedDelivery(apiTask.id)!.delivery.artifact.commit!
+    const useCommit = store.git.verifiedDelivery(use.id)!.delivery.artifact.commit!
+    expect(git(project.path!, 'merge-base', '--is-ancestor', apiCommit, useCommit)).toBe('') // exit 0: built on the API
+    expect(state(root.id)).toBe('done')
+  })
 })
 
 describe('a merge conflict keeps the parent open and asks the owner', () => {
@@ -256,12 +352,58 @@ describe('a merge conflict keeps the parent open and asks the owner', () => {
     await orch.delivery.tick()
     expect(store.listEvents({ taskId: root.id, limit: 1000 }).filter((e) => e.type === 'integration.conflict')).toHaveLength(2)
     expect(state(root.id)).toBe('blocked')
+    // the lifecycle edges of state-machine.md #12g / #12h, by the integrator, with their reasons
+    const moves = store
+      .listEvents({ taskId: root.id, limit: 1000 })
+      .filter((e) => e.type === 'task.state' && e.actor === 'maop:integrator')
+      .map((e) => `${(e.data['from'] as string[] | string | undefined)?.toString()}→${e.data['to'] as string}:${e.data['reason'] as string}`)
+    expect(moves).toEqual(['tasked→blocked:integration_conflict', 'blocked→tasked:integration_retry', 'tasked→blocked:integration_conflict'])
     expect(store.listDecisions({ taskId: root.id, status: 'pending' })).toHaveLength(1)
 
     // replanning moves the parent on: the open question is withdrawn from Needs you
     expect(store.requestReplan(root.id, 'human:mike', 'split the banner work')).not.toBeNull()
     await orch.delivery.tick()
     expect(store.listDecisions({ taskId: root.id, status: 'pending' })).toHaveLength(0)
+  })
+
+  it('the owner reworks one child on top of the other: the replacement starts from its verified commit and the parent integrates it', async () => {
+    const project = await start('create', join(dir, 'rework'))
+    const root = releasePrd(project, 'Banner', CONFLICTING)
+    await drive(() => state(root.id) === 'blocked')
+    const [red, blue] = kids(root)
+    // the guidance names commands that work: children are done, so rework (not revise)
+    const reason = store.getTask(root.id)!.blockedReason!
+    expect(reason).toContain(`maop task rework ${red!.id} or maop task rework ${blue!.id}`)
+    expect(reason).toContain(`maop task replan ${root.id} --reason`)
+    expect(reason).not.toContain('task revise')
+    const needs = new ProgressContext(store, config).needsYou(root.id)
+    expect(needs[0]!.description).toContain(`maop task rework ${blue!.id}`)
+    const view = await orch.delivery.result(root.id)
+    expect(view.conflict!.commands).toEqual([`maop task rework ${red!.id}`, `maop task rework ${blue!.id}`, `maop task replan ${root.id} --reason "split the conflicting work"`])
+
+    const app = createApp({ config, store, catalog, delivery: orch.delivery })
+    const post = (path: string, body: unknown) => app.request(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+    expect((await post(`/api/tasks/${blue!.id}/rework`, { by: 'human:other' })).status).toBe(403)
+    expect((await post(`/api/tasks/${root.id}/rework`, { by: 'human:mike' })).status).toBe(409) // not a conflicting child
+    const res = await post(`/api/tasks/${blue!.id}/rework`, { by: 'human:mike' })
+    expect(res.status).toBe(200)
+    const out = (await res.json()) as { replacement: Task; superseded: Task; parent: Task }
+    expect(out.superseded).toMatchObject({ id: blue!.id, state: 'superseded', supersededBy: out.replacement.id })
+    expect(out.replacement).toMatchObject({ title: blue!.title, parentId: root.id, planKey: 'blue' })
+    expect(out.replacement.deps).toContain(red!.id)
+    expect(out.replacement.scope.notes).toMatch(/Rework after an integration conflict: .*'Make the banner red'.* in src\/banner\.js/)
+    expect(out.parent.state).toBe('tasked')
+    expect(store.getTask(root.id)!.deps).toEqual([red!.id, out.replacement.id])
+    expect(store.listDecisions({ taskId: root.id, status: 'pending' })).toHaveLength(0) // the question is withdrawn
+
+    await drive(() => state(root.id) === 'done' && store.git.publication(root.id, store.git.rootResult(root.id)?.commit ?? '')?.status === 'succeeded')
+    const redCommit = store.git.verifiedDelivery(red!.id)!.delivery.artifact.commit!
+    const newCommit = store.git.verifiedDelivery(out.replacement.id)!.delivery.artifact.commit!
+    expect(git(project.path!, 'merge-base', '--is-ancestor', redCommit, newCommit)).toBe('') // started from red's verified commit
+    const done = await orch.delivery.result(root.id)
+    expect(done.status).toBe('published')
+    expect(git(project.path!, 'show', `${done.published!.branch}:src/banner.js`)).toBe("export const color = 'blue'")
+    expect(store.getTask(root.id)!.state).toBe('done')
   })
 
   it('a dependent task whose prerequisites conflict is blocked naming them, before its agent runs', async () => {
@@ -276,6 +418,65 @@ describe('a merge conflict keeps the parent open and asks the owner', () => {
     expect(f.state).toBe('blocked')
     expect(store.getTask(f.id)!.blockedReason).toMatch(/^Prerequisite conflict: the verified commits of 'Make the banner red' \(t_\w+\), 'Make the banner blue' \(t_\w+\) conflict in src\/banner\.js/)
     expect(store.listDeliveries(f.id)).toHaveLength(0)
+  })
+})
+
+describe('a failed publication', () => {
+  it('is retried with backoff, shows why in the result view, and the owner can retry it now', async () => {
+    const project = await start('create', join(dir, 'pub-fail'))
+    const root = store.createTask(
+      {
+        project: project.id,
+        title: 'Solo change',
+        outcome: 'one file',
+        owner: 'human:mike',
+        role: 'implementer',
+        acceptanceCriteria: ['the file exists'],
+        deliverable: 'A commit',
+        scope: { notes: 'root only', mock: { commit: { files: { 'solo.txt': 'solo\n' } } } },
+      },
+      'human:mike'
+    )
+    await drive(() => state(root.id) === 'done' && store.git.publication(root.id, store.git.rootResult(root.id)?.commit ?? '')?.status === 'succeeded')
+    const commit = store.git.rootResult(root.id)!.commit
+    const first = store.git.publication(root.id, commit)!
+    const branch = (first.result as { branch: string }).branch
+    // pretend the first attempt failed just now (and its branch never appeared)
+    git(project.path!, 'branch', '-D', branch)
+    store.db.prepare(`UPDATE external_actions SET status = 'failed', result = ?, updated_at = ? WHERE id = ?`).run(JSON.stringify({ error: 'disk full' }), new Date().toISOString(), first.id)
+
+    let view = await orch.delivery.result(root.id)
+    expect(view.status).toBe('verified')
+    expect(view.message).toMatch(/publishing to .* failed \(attempt 1\): disk full\. MAOP retries automatically at .*; retry now with maop result t_\w+ publish\./)
+    expect(view.publication).toMatchObject({ status: 'failed', attempts: 1, error: 'disk full' })
+    expect(view.commands.publish).toBe(`maop result ${root.id} publish`)
+
+    // not yet due: nothing is enqueued, merge/push explain the failure
+    await orch.delivery.tick()
+    expect(store.git.publishAttempts(root.id, commit)).toHaveLength(1)
+    await expect(orch.delivery.request(root.id, 'merge', 'human:mike')).rejects.toThrow(/failed \(disk full\); retry it first: maop result .* publish/)
+
+    // the backoff elapsed: the next pass publishes under #2
+    store.db.prepare(`UPDATE external_actions SET updated_at = ? WHERE id = ?`).run(new Date(Date.now() - 61_000).toISOString(), first.id)
+    await orch.delivery.tick()
+    const second = store.git.publication(root.id, commit)!
+    expect([second.idempotencyKey, second.status]).toEqual([`publish:${root.id}:${commit}#2`, 'succeeded'])
+    expect(git(project.path!, 'rev-parse', branch)).toBe(commit)
+    expect((await orch.delivery.result(root.id)).status).toBe('published')
+
+    // the owner's retry after another failure: right away, through the API
+    git(project.path!, 'branch', '-D', branch)
+    store.db.prepare(`UPDATE external_actions SET status = 'failed', result = ?, updated_at = ? WHERE id = ?`).run(JSON.stringify({ error: 'again' }), new Date().toISOString(), second.id)
+    const app = createApp({ config, store, catalog, delivery: orch.delivery })
+    const res = await app.request(`/api/prds/${root.id}/result/publish`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ by: 'human:mike' }) })
+    const body = (await res.json()) as Record<string, any>
+    expect(res.status).toBe(200)
+    expect([body.action.idempotencyKey, body.action.status, body.reused]).toEqual([`publish:${root.id}:${commit}#3`, 'succeeded', false])
+    expect(body.result.status).toBe('published')
+    // asking again once published is the same publication
+    view = await orch.delivery.result(root.id)
+    const again = await orch.delivery.retryPublish(root.id, 'human:mike')
+    expect([again.reused, again.action.id]).toEqual([true, body.action.id])
   })
 })
 
@@ -330,6 +531,11 @@ describe('explicit result actions', () => {
 
     const res = await app.request(`/api/prds/${root.id}/result?diff=1`)
     const view = (await res.json()) as Record<string, any>
+    // done is done: merge and push are no longer offered, and the view says what happened
+    expect(view.merged).toMatchObject({ into: 'main', commit, fastForward: true })
+    expect(view.pushed).toEqual([expect.objectContaining({ remote: 'origin', branch })])
+    expect([view.commands.merge, view.commands.push]).toEqual([null, null])
+    expect(view.message).toContain(`Merged into main at ${commit.slice(0, 12)} (fast-forward).`)
     expect(view.actions.map((a: { kind: string; status: string }) => `${a.kind}:${a.status}`)).toEqual([
       'maop.publish:succeeded',
       'maop.merge:failed',

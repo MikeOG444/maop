@@ -92,7 +92,7 @@ export async function previewRelink(ctx: SetupContext, id: string, path: string)
   }
   const unfinished = ctx.registry.activeTaskCount(id)
   if (unfinished > 0 && project.path) {
-    warnings.push(`${unfinished} unfinished task(s) were recorded against ${displayPath(project.path)}; work released from now on uses the new path.`)
+    warnings.push(`${unfinished} unfinished task(s) were recorded against ${displayPath(project.path)}; their code work continues in the new repository, and drafts pick up the new path when released.`)
   }
   const ok = problems.length === 0
   const actions = ok

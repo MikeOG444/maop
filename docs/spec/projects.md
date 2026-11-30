@@ -36,7 +36,9 @@ This document is the normative specification for MAOP projects: the registry of 
 
 ### 2.4 Relink, rename, archive
 
-**[Implemented — v0.4]** Relink attaches or replaces a project's repository path (`previewRelink` / `relinkProject`): the same checks as open (§2.1), plus the path MUST NOT be another project's. The project's own previous path never counts against it. A relink with unfinished work warns that already-recorded tasks keep the path they were recorded with.
+**[Implemented — v0.4]** Relink attaches or replaces a project's repository path (`previewRelink` / `relinkProject`): the same checks as open (§2.1), plus the path MUST NOT be another project's. The project's own previous path never counts against it. A relink with unfinished work warns that those tasks were recorded against the old path.
+
+**[Implemented — v0.4]** Which repository a task's code work belongs to (`GitDeliveries.repoProject`): the task's registered project, when it has a path and the task's `scope.repo` is empty, the project's current path, **or one of the project's earlier paths** (`ProjectRegistry.pathHistory`: the registered path and every relink, from the `project.registered` / `project.updated` events) that no other registered project lives at now. Such a task works, integrates and publishes in the project's current repository, so a relink never silently drops in-flight work out of integration and publication. A `scope.repo` naming any other repository is explicit: that work keeps the plain clone and is not integrated or published.
 
 **[Implemented — v0.4]** Archive (`ProjectRegistry.archive`) removes a project from the active view and from the pool's served set (§4); every record stays and unarchive reverses it. Archive MUST be refused while the project has unfinished (non-terminal) tasks, with the count and what to do. Intake into an archived project is refused (§3.3).
 
@@ -50,7 +52,7 @@ This document is the normative specification for MAOP projects: the registry of 
 
 ### 3.2 What a release pins
 
-**[Implemented — v0.4]** The base is the committed `HEAD` of the project repository **at release time**. A release MUST record it on the **root** task's scope as `scope.baseBranch` (the current branch; omitted when HEAD is detached) and `scope.baseCommit` (the full commit id), and MUST set `scope.repo` to the project path when the scope names none. The harness (task-records.md, harness.md) consumes exactly these keys. Children planned under the root inherit its project; they do not re-pin a base.
+**[Implemented — v0.4]** The base is the committed `HEAD` of the project repository **at release time**. A release MUST record it on the **root** task's scope as `scope.baseBranch` (the current branch; omitted when HEAD is detached) and `scope.baseCommit` (the full commit id), and MUST set `scope.repo` to the project's path at release time when the scope names none or names one of the project's earlier paths (a draft saved — and auto-filled — before a relink releases against the new repository, so base and repository always come from the same place; `GitDeliveries.currentRepo`). An explicit other repository is kept. The harness (task-records.md, harness.md) consumes exactly these keys. Children planned under the root inherit its project; they do not re-pin a base.
 
 **[Implemented — v0.4]** The base is also recorded on the event that released the task: `data.release = { project, repo, baseBranch, baseCommit }` on `task.created` (released at intake) or on `task.revised` with `reason: "released"` (a draft released later).
 

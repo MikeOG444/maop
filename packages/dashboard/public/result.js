@@ -1,8 +1,8 @@
 // The PRD's code result on the PRD page: repository, published branch, base,
 // integrated commit, diff stat + diff, verification evidence, workspace and
 // ready-to-copy commands, plus the owner's explicit actions (merge, push, add
-// remote). Fed by GET /api/prds/:id/result; actions POST to
-// /api/prds/:id/result/<merge|push|remote>. prd.js paints the slot from the
+// remote, retry a failed publication). Fed by GET /api/prds/:id/result;
+// actions POST to /api/prds/:id/result/<merge|push|remote|publish>. prd.js paints the slot from the
 // cache on every refresh, then this module refreshes it in place.
 
 import { api, toast } from './api.js'
@@ -60,7 +60,7 @@ export function isRebuiltWorkspace(path) {
 
 function viewHtml({ view: v, diff, open }) {
   const head = `<h2 id="code-h">Code result</h2>`
-  if (v.status === 'inline') return `${head}<div class="muted">${esc(v.message)}</div>`
+  if (v.status === 'inline' || v.status === 'no-code') return `${head}<div class="muted">${esc(v.message)}</div>`
   const pill = {
     published: '<span class="pill pass">published</span>',
     verified: '<span class="pill pass">verified</span>',
@@ -71,7 +71,7 @@ function viewHtml({ view: v, diff, open }) {
   const rows = [
     ['Repository', v.repo],
     ['Base', v.base ? `${v.base.branch ?? '(detached)'} @ ${v.base.commit.slice(0, 12)}` : null],
-    ['Commit', v.commit ? `${v.commit.slice(0, 12)}${v.hubBranch ? ` · MAOP branch ${v.hubBranch}` : ''}` : null],
+    ['Commit', v.commit ? `${v.commit.slice(0, 12)}${v.hubBranch ? ` · MAOP hub branch ${v.hubBranch}` : ''}` : null],
     ['Published as', v.published?.branch ?? null],
     ['Workspace', v.workspace ? `${v.workspace}${isRebuiltWorkspace(v.workspace) ? ` (${REBUILT_LABEL})` : ''}` : null],
   ].filter(([, x]) => x)
@@ -80,7 +80,8 @@ function viewHtml({ view: v, diff, open }) {
     : ''
   const conflict = v.conflict
     ? `<div class="res-combined bad"><b>${esc(v.conflict.children.map((c) => c.title).join(' and '))}</b> change the same lines in
-        <span class="mono">${esc(v.conflict.files.join(', '))}</span>. The task stays open; the decision is in Needs you.</div>`
+        <span class="mono">${esc(v.conflict.files.join(', '))}</span>. The task stays open. Rework one child on top of the other's verified work, or replan:</div>
+      ${(v.conflict.commands ?? []).map((cmd) => copyRow(cmd.includes(' rework ') ? 'rework' : 'replan', cmd)).join('')}`
     : ''
   const ver = v.verification
     ? `<details class="res-preview"><summary>Verification ${esc(ver_(v.verification))}</summary>
@@ -106,10 +107,23 @@ function viewHtml({ view: v, diff, open }) {
     v.commands.open && isRebuiltWorkspace(v.workspace) ? `<div class="muted">That folder is ${esc(REBUILT_LABEL)}: to change the result, revise a task instead.</div>` : '',
   ].join('')
   const canAct = v.status === 'published'
-  const actions = canAct
+  const pubFailed = v.publication?.status === 'failed'
+  const retry = pubFailed
     ? `<div class="res-actions">
-        <button type="button" data-result-action="merge">Merge into ${esc(v.base?.branch ?? 'base')}</button>
-        <button type="button" data-result-action="push" ${v.remotes.length ? '' : 'disabled title="No remote configured: add one first"'}>Push ${esc(v.published.branch)}${v.remotes.length ? '' : ''}</button>
+        <button type="button" data-result-action="publish">Retry publish</button>
+        <span class="muted">Attempt ${esc(String(v.publication.attempts))} failed: ${esc(v.publication.error ?? 'unknown error')}.
+          ${v.publication.nextRetryAt ? `MAOP retries automatically at ${esc(new Date(v.publication.nextRetryAt).toLocaleString())}.` : 'MAOP stopped retrying automatically.'}</span>
+      </div>`
+    : ''
+  // merge / push are offered only while not done for this result (commands.merge / commands.push)
+  const merged = v.merged
+    ? `<div class="res-done">Merged into <b>${esc(v.merged.into)}</b> at <span class="mono">${esc(v.merged.commit.slice(0, 12))}</span>${v.merged.fastForward ? ' (fast-forward)' : ''}.</div>`
+    : ''
+  const pushed = (v.pushed ?? []).map((p) => `<div class="res-done">Pushed <span class="mono">${esc(p.branch)}</span> to <b>${esc(p.remote)}</b>.</div>`).join('')
+  const actions = canAct
+    ? `${merged}${pushed}<div class="res-actions">
+        ${v.commands.merge ? `<button type="button" data-result-action="merge">Merge into ${esc(v.base?.branch ?? 'base')}</button>` : ''}
+        ${v.commands.push ? `<button type="button" data-result-action="push" ${v.remotes.length ? '' : 'disabled title="No remote configured: add one first"'}>Push ${esc(v.published.branch)}</button>` : ''}
         <button type="button" class="ghost" data-result-action="remote">Add remote…</button>
         <span class="muted">Nothing is merged or pushed unless you ask; each action is recorded.</span>
       </div>`
@@ -124,7 +138,7 @@ function viewHtml({ view: v, diff, open }) {
     : ''
   return `${head}
     <div class="res-combined ${v.status === 'published' || v.status === 'verified' ? 'ok' : v.status === 'conflict' ? 'bad' : 'pending'}">${pill} ${esc(v.message)}</div>
-    ${conflict}${facts}${parts}${stat}${ver}${cmds}${actions}${log}`
+    ${conflict}${facts}${parts}${stat}${ver}${cmds}${retry}${actions}${log}`
 }
 
 function ver_(v) {

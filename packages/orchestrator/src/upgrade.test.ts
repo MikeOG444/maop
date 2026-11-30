@@ -14,6 +14,7 @@ import { createApp } from './api.ts'
 import { Orchestrator } from './orchestrator.ts'
 import { WorkerPool } from './pool.ts'
 import { inProcessSpawn } from './pool.harness.ts'
+import { ANY_VERSION, READY_HANDOFF } from '../../core/test/helpers.ts'
 
 const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url))
 const OLD = 'agent:w-1'
@@ -41,7 +42,7 @@ beforeEach(() => {
   // an older harness registered without role versions
   store.upsertWorker({ id: OLD, name: 'w-1', roles: ['implementer', 'verifier'], runner: 'mock', projects: ['pinned'] })
   task = store.createTask(
-    { project: 'pinned', title: 'Pinned job', outcome: 'O', owner: 'human:mike', role: 'implementer', acceptanceCriteria: ['done'] },
+    { ...READY_HANDOFF, project: 'pinned', title: 'Pinned job', outcome: 'O', owner: 'human:mike', role: 'implementer', acceptanceCriteria: ['done'] },
     'human:mike'
   )
 })
@@ -72,7 +73,7 @@ describe('upgrade check: pinned roles and workers that predate version reporting
   it('keeps the requirement and says, on the job and the worker, that a restart or upgrade is needed', async () => {
     const orchestrator = new Orchestrator({ config, store, catalog })
     orchestrator.tick() // tasked -> ready
-    expect(store.claimNext({ agentId: OLD, roles: ['implementer'], project: 'pinned' })).toBeNull()
+    expect(store.claimNext({ roleVersions: ANY_VERSION, agentId: OLD, roles: ['implementer'], project: 'pinned' })).toBeNull()
 
     expect((await api(`/api/tasks/${task.id}`)).waitingOn).toEqual({ message: VERSION_UNREPORTED, workers: [OLD] })
     const [row] = await api('/api/workers')

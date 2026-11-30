@@ -1,6 +1,6 @@
 import { beforeEach, afterEach, describe, expect, it } from 'vitest'
 import { EVENT, payloadHash, Store } from '../src/index.ts'
-import { claimExecute, eventTypes, expectOk, readyTask } from './helpers.ts'
+import { claimExecute, eventTypes, expectOk, readyTask, ANY_VERSION } from './helpers.ts'
 
 let store: Store
 
@@ -82,7 +82,7 @@ describe('resolveDecision', () => {
     expect(eventTypes(store, task.id)).toContain(EVENT.DECISION_RESOLVED)
 
     // the approval rides along on the next assignment
-    const asg = store.claimNext({ agentId: 'agent:w2', roles: ['implementer'] })
+    const asg = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w2', roles: ['implementer'] })
     expect(asg?.task.id).toBe(task.id)
     expect(asg?.approvals.map((d) => d.id)).toContain(decision.id)
   })

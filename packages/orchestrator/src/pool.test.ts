@@ -30,6 +30,7 @@ import {
   WorkerPool,
   type PoolView,
 } from './pool.ts'
+import { ANY_VERSION, READY_HANDOFF } from '../../core/test/helpers.ts'
 
 const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url))
 
@@ -360,7 +361,7 @@ describe('WorkerPool status + GET /api/pool', () => {
     expect(events).toHaveLength(1)
     expect(events[0]!.taskId).toBeNull()
     // blocked pool never spawns, even with claimable demand on the record
-    store.createTask({ title: 'T', outcome: 'O', owner: 'human:mike' }, 'human:mike')
+    store.createTask({ ...READY_HANDOFF, title: 'T', outcome: 'O', owner: 'human:mike' }, 'human:mike')
     pool.tick()
     expect(pool.status().managed).toEqual([])
     await pool.stop()
@@ -444,7 +445,7 @@ describe('WorkerPool process paths (injected spawnFn)', () => {
 
   /** One planning task = claimable demand of 1 under the planner role. */
   function addPlanningDemand(): void {
-    const t = store.createTask({ title: 'P', outcome: 'O', owner: 'human:mike' }, 'human:mike')
+    const t = store.createTask({ ...READY_HANDOFF, title: 'P', outcome: 'O', owner: 'human:mike' }, 'human:mike')
     store.transition(t.id, ['tasked'], 'planning', 'test')
   }
 
@@ -565,7 +566,7 @@ describe('WorkerPool process paths (injected spawnFn)', () => {
     pool.tick()
     const first = `agent:${pool.status().managed[0]!.workerId}`
     store.upsertWorker({ id: first, name: first, roles: ['planner'], runner: 'mock' })
-    expect(store.claimNext({ agentId: first, roles: ['planner'] })).not.toBeNull()
+    expect(store.claimNext({ roleVersions: ANY_VERSION, agentId: first, roles: ['planner'] })).not.toBeNull()
     addPlanningDemand() // an independent job becomes ready
     pool.tick()
     expect(pool.status().managed).toHaveLength(2)
@@ -577,7 +578,7 @@ describe('WorkerPool process paths (injected spawnFn)', () => {
     const pool = new WorkerPool({ config, store, catalog, repoRoot: REPO_ROOT, spawnFn: (() => {
       throw new Error('must not spawn')
     }) as unknown as typeof spawn })
-    const t = store.createTask({ title: 'Docs', outcome: 'O', owner: 'human:mike', role: 'tech-writer' }, 'human:mike')
+    const t = store.createTask({ ...READY_HANDOFF, title: 'Docs', outcome: 'O', owner: 'human:mike', role: 'tech-writer' }, 'human:mike')
     store.transition(t.id, ['tasked'], 'ready', 'test')
     pool.tick()
     pool.tick()
@@ -595,7 +596,7 @@ describe('WorkerPool process paths (injected spawnFn)', () => {
     const pool = new WorkerPool({ config, store, catalog, repoRoot: REPO_ROOT, spawnFn: (() => {
       throw new Error('must not spawn')
     }) as unknown as typeof spawn })
-    const t = store.createTask({ title: 'Check', outcome: 'O', owner: 'human:mike', role: 'verifier' }, 'human:mike')
+    const t = store.createTask({ ...READY_HANDOFF, title: 'Check', outcome: 'O', owner: 'human:mike', role: 'verifier' }, 'human:mike')
     store.transition(t.id, ['tasked'], 'ready', 'test')
     pool.tick()
     expect(pool.status().unservable[0]!.missing).toContain('pool.roles')
@@ -604,7 +605,7 @@ describe('WorkerPool process paths (injected spawnFn)', () => {
   it('an idle hand-started worker for another role does not stop the pool starting one that can take the job', () => {
     const pool = makePool(() => new FakeChild(2600 + children.length))
     store.upsertWorker({ id: 'agent:hand-1', name: 'hand', roles: ['verifier'], runner: 'mock', projects: ['default'] })
-    const t = store.createTask({ title: 'Impl', outcome: 'O', owner: 'human:mike', role: 'implementer' }, 'human:mike')
+    const t = store.createTask({ ...READY_HANDOFF, title: 'Impl', outcome: 'O', owner: 'human:mike', role: 'implementer' }, 'human:mike')
     store.transition(t.id, ['tasked'], 'ready', 'test')
     pool.tick()
     expect(children).toHaveLength(1)

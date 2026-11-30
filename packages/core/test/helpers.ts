@@ -18,6 +18,16 @@ export const GIT_ARTIFACT: ArtifactRef = {
   summary: 'Implemented the widget on the task branch',
 }
 
+/** The handoff fields every claimable task needs, for tests that build specs inline. */
+export const READY_HANDOFF = {
+  acceptanceCriteria: ['it is done'],
+  deliverable: 'Inline text',
+  scope: { notes: 'test scope' },
+}
+
+/** What a code delivery must record alongside its commit. */
+export const GIT_CHECKS = [{ name: 'tsc', status: 'pass' as const }]
+
 /** A spec complete enough to land in `tasked` (title + outcome + owner). */
 export function fullSpec(overrides: Partial<TaskSpecInput> = {}): TaskSpecInput {
   return {
@@ -27,6 +37,8 @@ export function fullSpec(overrides: Partial<TaskSpecInput> = {}): TaskSpecInput 
     role: 'implementer',
     verifyRole: 'verifier',
     acceptanceCriteria: ['code compiles', 'tests pass'],
+    deliverable: 'A commit on the task branch',
+    scope: { notes: 'The widget module only' },
     ...overrides,
   }
 }
@@ -39,14 +51,33 @@ export function readyTask(store: Store, overrides: Partial<TaskSpecInput> = {}):
   return moved
 }
 
+/** One result with evidence per fullSpec criterion: what a complete verification looks like. */
+export const PASS_VERIFICATION = {
+  verdict: 'pass' as const,
+  criteria: [
+    { criterion: 'code compiles', status: 'pass' as const, evidence: 'tsc --noEmit clean' },
+    { criterion: 'tests pass', status: 'pass' as const, evidence: 'vitest 12 passed' },
+  ],
+}
+export const FAIL_VERIFICATION = {
+  verdict: 'fail' as const,
+  criteria: [
+    { criterion: 'code compiles', status: 'pass' as const, evidence: 'tsc --noEmit clean' },
+    { criterion: 'tests pass', status: 'fail' as const, evidence: '2 failing' },
+  ],
+}
+
+/** Reports a version for any role: tests that are not about pins need every claim to carry one. */
+export const ANY_VERSION: Record<string, string> = new Proxy({}, { get: (_t, key) => (typeof key === 'string' ? 'v-test' : undefined) })
+
 export function claimExecute(store: Store, roles: string[] = ['implementer'], agentId = 'agent:w1'): Assignment {
-  const asg = store.claimNext({ agentId, roles })
+  const asg = store.claimNext({ agentId, roles, roleVersions: ANY_VERSION })
   if (!asg) throw new Error('expected an execute claim, got null')
   return asg
 }
 
 export function claimVerify(store: Store, roles: string[] = ['verifier'], agentId = 'agent:v1'): Assignment {
-  const asg = store.claimNext({ agentId, roles })
+  const asg = store.claimNext({ agentId, roles, roleVersions: ANY_VERSION })
   if (!asg) throw new Error('expected a verify claim, got null')
   return asg
 }

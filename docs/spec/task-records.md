@@ -31,7 +31,23 @@ This document is the normative contract for MAOP's task and result records: the 
 
 ## 2. Complete enough to dispatch
 
-**[Implemented — v0.2]** A spec is **complete** exactly when `title`, `outcome`, and `owner` are all non-blank after trimming. `Store.createTask` places a complete spec in `tasked` and an incomplete one in `intake`; `Store.reviseTask` applies the same gate, so a partial revision can never let a task escape `intake` with an empty outcome or owner. The CLI's intake path (docs/intake.md) MAY park a complete spec in `intake` deliberately (`createTask`'s `hold` option); `--dispatch` refuses an incomplete spec.
+**[Implemented — v0.3]** **The handoff contract** (`packages/core/src/handoff.ts`, `assessHandoff`). A task is claimable only when its handoff is complete for the claim it leads to. Every handoff records:
+- a title, an outcome (what done means), and an accountable owner;
+- at least one observable acceptance criterion, each with a stable id (`AC-n`, or `PRD-n` for criteria intake took from the PRD, with the source line);
+- a scope statement (`scope.notes`, `repo`, `paths`, `constraints` or `workspace`);
+- every `doc:` source reference pinned to its content (`doc:<path>@sha256:<hex>`);
+- every prerequisite in `deps` resolving to a task record.
+
+Execution additionally needs a catalog `role` and an expected `deliverable`. Planning does not: a brief is ready for a scoped planning assignment before its implementation role is known. Verification needs recorded criteria. The one contract applies everywhere:
+- **creation and revision:** `Store.createTask` and `reviseTask` put an incomplete spec in `intake`;
+- **plan application:** a plan with any incomplete child is rejected whole, creating nothing, and the planning attempt retries;
+- **holding:** `Store.holdIncompleteHandoffs`, run by the orchestrator each tick, returns incomplete queued work (`tasked`, `ready`, `planning`) to `intake`, and blocks delivered work with no recorded criteria;
+- **demand:** `demandSummary` does not count incomplete work;
+- **claiming:** `claimNext` refuses it, and also refuses a claim that reports no version for its role, recording the reported version on the claim.
+
+Each gap names who can resolve it (the owner) and the next action, and appears in `GET /api/tasks/:id` as `handoff.gaps` and on the dashboard task view. Material changes (outcome, criteria, owner) require the accountable owner (`HandoffAuthorityError`, HTTP 403). A planned child may reference a criterion of the source PRD by id (`{ "ref": "PRD-2" }`); the store resolves it to text and persists it on the child's revision.
+
+**Legacy recovery.** Active work recorded without criteria keeps running. Its owner confirms the criteria with `maop task confirm-criteria` (`Store.confirmCriteria`), a criteria-only revision (`task_revisions.kind = 'criteria'`). That revision keeps claims, checkpoints and deliveries, and the saved output is then verified against the confirmed criteria. (Before v0.3, completeness was only title, outcome and owner; intake had no way to record criteria, and the prompt told an agent to proceed without them.)
 
 **[Implemented — v0.2]** Completeness makes a task *routable*, not executable. To be claimable for execution it MUST additionally have a valid `role` and satisfied `deps` (state-machine.md); a role-less complete task is the planner's input, not a worker's. Acceptance criteria are not required to dispatch, but a task without them SHOULD be routed through planning, since the verifier otherwise has nothing to check against.
 

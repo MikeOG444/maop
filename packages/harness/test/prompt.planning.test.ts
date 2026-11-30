@@ -30,3 +30,33 @@ describe('planner handoff', () => {
     expect(buildPrompt(assignment('implementer'), role, { availableRoles })).not.toContain('dependsOn')
   })
 })
+
+describe('handoff in the prompt', () => {
+  const withCriteria = (claimRole: string, step: 'execute' | 'verify') => {
+    const a = assignment(claimRole)
+    ;(a.claim as { step: string }).step = step
+    ;(a.task as { acceptanceCriteria: unknown }).acceptanceCriteria = [
+      { id: 'PRD-1', text: 'At most 300 words', source: 'doc:/p.md@sha256:x#L3' },
+      { id: 'AC-2', text: 'Links resolve', source: null },
+    ]
+    return a
+  }
+
+  it('lists each criterion with its id, and never tells a worker to proceed without criteria', () => {
+    const prompt = buildPrompt(withCriteria('implementer', 'execute'), role)
+    expect(prompt).toContain('[PRD-1] At most 300 words')
+    expect(prompt).toContain('[AC-2] Links resolve')
+    expect(buildPrompt(assignment('implementer'), role)).not.toMatch(/deliver against the outcome/i)
+  })
+
+  it('tells the verifier to report one result per recorded id and never invent criteria', () => {
+    const prompt = buildPrompt(withCriteria('verifier', 'verify'), role)
+    expect(prompt).toContain('exactly one result per criterion id')
+    expect(prompt).toMatch(/do not add, rename, or drop criteria/i)
+  })
+
+  it('gives the planner the required child fields and the PRD criteria it may reference', () => {
+    const prompt = buildPrompt(withCriteria('planner', 'execute'), role, { availableRoles })
+    for (const needle of ['deliverable', 'scope', '{ "ref": "PRD-1" }']) expect(prompt).toContain(needle)
+  })
+})

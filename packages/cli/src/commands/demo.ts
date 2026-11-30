@@ -70,7 +70,8 @@ function mockScope(execute: WorkerOutcome, criteria: string[]): Record<string, u
       criteria: criteria.map((criterion) => ({ criterion, status: 'pass', evidence: 'checked by mock verifier' })),
     },
   }
-  return { mock: { execute, verify } }
+  // a recorded scope is part of every complete handoff (core/handoff.ts)
+  return { notes: 'Demo work: mock runner, inline artifacts only', mock: { execute, verify } }
 }
 
 function pickRole(available: string[], ...preferred: string[]): string {
@@ -135,6 +136,7 @@ export async function cmdDemo(argv: string[]): Promise<number> {
         role: researchRole,
         verifyRole,
         acceptanceCriteria: criteriaA,
+        deliverable: 'The artifact the mock runner replays for this task',
         project: config.project,
         scope: mockScope(
           {
@@ -165,6 +167,7 @@ export async function cmdDemo(argv: string[]): Promise<number> {
         role: implementRole,
         verifyRole,
         acceptanceCriteria: criteriaB,
+        deliverable: 'The artifact the mock runner replays for this task',
         deps: [a.id],
         project: config.project,
         scope: mockScope(
@@ -197,6 +200,7 @@ export async function cmdDemo(argv: string[]): Promise<number> {
         role: implementRole,
         verifyRole,
         acceptanceCriteria: criteriaC,
+        deliverable: 'The artifact the mock runner replays for this task',
         deps: [b.id],
         requiresAck: true, // the one human touchpoint: presented until acked
         project: config.project,
@@ -417,6 +421,7 @@ async function demoPool(): Promise<number> {
       role: researchRole,
       verifyRole,
       acceptanceCriteria: criteriaA,
+      deliverable: 'The artifact the mock runner replays for this task',
       scope: pooledScope(
         {
           status: 'delivered',
@@ -444,6 +449,7 @@ async function demoPool(): Promise<number> {
       role: implementRole,
       verifyRole,
       acceptanceCriteria: criteriaB,
+      deliverable: 'The artifact the mock runner replays for this task',
       scope: pooledScope(
         {
           status: 'delivered',
@@ -472,6 +478,7 @@ async function demoPool(): Promise<number> {
       role: implementRole,
       verifyRole,
       acceptanceCriteria: criteriaC,
+      deliverable: 'The artifact the mock runner replays for this task',
       scope: pooledScope(
         {
           status: 'delivered',
@@ -528,6 +535,7 @@ async function demoPool(): Promise<number> {
         owner: DEMO_ACTOR,
         verifyRole,
         acceptanceCriteria: parentCriteria,
+        deliverable: 'The artifact the mock runner replays for this task',
         requiresAck: true, // the one human touchpoint: presented until acked
         project: config.project,
         scope: parentScope,

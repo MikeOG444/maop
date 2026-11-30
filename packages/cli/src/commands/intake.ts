@@ -1,6 +1,6 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { basename, dirname, extname, join } from 'node:path'
-import type { Task, TaskSpecInput } from '@maop/core'
+import { assessHandoff, describeGaps, versionedDocRef, type Criterion, type Task, type TaskSpecInput } from '@maop/core'
 import { CliError, parseArgs } from '../args.ts'
 import { asActor, openContext, rethrowValidation } from '../context.ts'
 import { bold, dim } from '../output.ts'
@@ -13,11 +13,18 @@ Options:
   --title T       Task title (default: first '# ' heading in the file, else the filename)
   --outcome O     What done means, in prose
   --owner X       Accountable owner, e.g. human:mike (bare names get human:)
+  --criterion C   An observable acceptance criterion (repeatable). Added to the
+                  criteria found in the document's "Acceptance criteria" or
+                  "Acceptance checks" section, which are recorded as PRD-1, PRD-2…
+  --scope S       What is in and out of bounds (default: the "Scope" section)
+  --deliverable D The expected deliverable (default: the "Deliverables" or
+                  "What to produce" section)
   --project p     Project name (default from config)
   --priority n    Higher runs first (default 0)
   --dispatch      Queue for planning now; without it the task parks in intake.
-                  Refused unless title, outcome and owner are all present;
-                  dispatch never sends an underspecified task
+                  Refused unless the handoff is complete (title, outcome, owner,
+                  acceptance criteria, scope): dispatch never sends an
+                  underspecified task
 
 The document does not need to be ready. Without --dispatch the task always
 parks in 'intake' — a durable state the orchestrator never dispatches — even
@@ -42,6 +49,62 @@ export function extractH1(text: string): string | undefined {
     if (line.startsWith('# ')) return line.slice(2).trim()
   }
   return undefined
+}
+
+/** The body of each '## ' section, keyed by lower-cased heading, with the line each body starts after. */
+function sections(text: string): Map<string, { line: number; body: string[] }> {
+  const out = new Map<string, { line: number; body: string[] }>()
+  let current: { line: number; body: string[] } | null = null
+  let inFence = false
+  text.split('\n').forEach((line, i) => {
+    if (/^\s*```/.test(line)) inFence = !inFence
+    const h = !inFence && /^#{2,3}\s+(.+?)\s*#*\s*$/.exec(line)
+    if (h) {
+      current = { line: i + 1, body: [] }
+      out.set(h[1]!.replace(/\*\*/g, '').trim().toLowerCase(), current)
+    } else if (/^#\s/.test(line) && !inFence) {
+      current = null
+    } else if (current) {
+      ;(current as { body: string[] }).body.push(line)
+    }
+  })
+  return out
+}
+
+function paragraph(sec: { body: string[] } | undefined): string {
+  return (sec?.body ?? []).join('\n').trim().replace(/\n{2,}/g, '\n')
+}
+
+/**
+ * The handoff a PRD records about itself: its acceptance criteria (list items
+ * or table rows of an "Acceptance criteria" / "Acceptance checks" section,
+ * recorded as PRD-n with the source line), its scope, and its deliverables.
+ */
+export function extractHandoff(text: string, docRef: string): { criteria: Criterion[]; scope: string; deliverable: string } {
+  const secs = sections(text)
+  const criteria: Criterion[] = []
+  for (const name of ['acceptance criteria', 'acceptance checks']) {
+    const sec = secs.get(name)
+    if (!sec) continue
+    sec.body.forEach((raw, k) => {
+      const lineNo = sec.line + 1 + k
+      const clean = (s: string) => s.replace(/\*\*|__|`/g, '').replace(/<br\s*\/?>/gi, ' ').replace(/\s+/g, ' ').trim()
+      let item: string | null = null
+      const li = /^\s*(?:[-*+]|\d+[.)])\s+(.*)$/.exec(raw)
+      if (li) item = clean(li[1]!)
+      else if (/^\s*\|/.test(raw) && !/^\s*\|[\s|:-]+\|\s*$/.test(raw)) {
+        const cells = raw.trim().replace(/^\||\|$/g, '').split('|').map(clean)
+        const header = sec.body.slice(0, k).every((l) => !/^\s*\|/.test(l))
+        if (!header && cells.some(Boolean)) item = cells.length > 1 ? `${cells[0]}: ${cells.slice(1).join(' ')}` : cells[0]!
+      }
+      if (item) criteria.push({ id: `PRD-${criteria.length + 1}`, text: item, source: `${docRef}#L${lineNo}` })
+    })
+  }
+  return {
+    criteria,
+    scope: paragraph(secs.get('scope')),
+    deliverable: paragraph(secs.get('deliverables') ?? secs.get('deliverable') ?? secs.get('what to produce')),
+  }
 }
 
 /** The two refinement paths, shown whenever a spec is not ready to dispatch. */
@@ -73,6 +136,9 @@ export async function cmdIntake(argv: string[]): Promise<number> {
       title: 'string',
       outcome: 'string',
       owner: 'string',
+      criterion: 'list',
+      scope: 'string',
+      deliverable: 'string',
       project: 'string',
       priority: 'number',
       dispatch: 'boolean',
@@ -100,15 +166,30 @@ export async function cmdIntake(argv: string[]): Promise<number> {
   const ownerFlag = args.str('owner')
   const owner = ownerFlag ? asActor(ownerFlag) : ''
 
-  const missing: string[] = []
-  if (title === '') missing.push('title')
-  if (outcome === '') missing.push('outcome')
-  if (owner === '') missing.push('owner')
+  // The document's own criteria, scope and deliverables, pinned to the exact
+  // content intake copies below (the hash is of these bytes).
+  const bytes = readFileSync(file)
+  const pending = extractHandoff(text, versionedDocRef('<copy>', bytes))
+  const criteria = [...pending.criteria, ...args.list('criterion').map((c) => c.trim()).filter(Boolean)]
+  const scope = (args.str('scope') ?? pending.scope).trim()
+  const deliverable = (args.str('deliverable') ?? pending.deliverable).trim()
+  const draft = {
+    title,
+    outcome,
+    owner,
+    deliverable,
+    acceptanceCriteria: criteria.map((c, i) => (typeof c === 'string' ? { id: `AC-${i + 1}`, text: c, source: null } : c)),
+    scope: scope ? { notes: scope } : {},
+    context: [],
+    deps: [],
+  }
+  const gaps = assessHandoff(draft, 'plan', { depExists: () => true })
+  const missing = gaps.map((g) => g.field)
 
-  if (args.bool('dispatch') && missing.length > 0) {
+  if (args.bool('dispatch') && gaps.length > 0) {
     throw new CliError(
       [
-        `--dispatch refused: missing ${missing.join(', ')} — dispatch never sends an underspecified task to the planner.`,
+        `--dispatch refused: ${describeGaps(gaps)} — dispatch never sends an underspecified task to the planner.`,
         '',
         ...refinementGuidance(undefined),
       ].join('\n')
@@ -128,14 +209,21 @@ export async function cmdIntake(argv: string[]): Promise<number> {
     copyFileSync(file, copyPath)
     // Absolute path on purpose: workers run in <workspacesDir>/<taskId>, not config.root,
     // and v0.2 is single-machine, so an absolute path is readable by every local worker.
-    const docRef = copyPath
+    // Versioned: the reference names the exact bytes copied.
+    const docRef = versionedDocRef(copyPath, bytes)
+    const placeholder = versionedDocRef('<copy>', bytes)
 
     const spec: TaskSpecInput = {
       title,
       outcome,
       owner,
+      deliverable,
+      acceptanceCriteria: criteria.map((c) =>
+        typeof c === 'string' ? c : { ...c, source: c.source?.replace(placeholder, docRef) ?? null }
+      ),
+      ...(scope ? { scope: { notes: scope } } : {}),
       project: args.str('project') ?? config.project,
-      context: [`doc:${docRef}`],
+      context: [docRef],
     }
     const priority = args.int('priority')
     if (priority !== undefined) spec.priority = priority
@@ -151,7 +239,7 @@ export async function cmdIntake(argv: string[]): Promise<number> {
     }
 
     console.log(`created ${bold(task.id)} (${task.state})`)
-    console.log(dim(`  doc: ${docRef} (recorded in the task's context for the planner)`))
+    console.log(dim(`  ${docRef} (recorded in the task's context, pinned to this exact content)`))
 
     if (task.state === 'intake') {
       console.log('')

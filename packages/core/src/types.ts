@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import type { ClaimCandidate } from './eligibility.ts'
+import { CriterionInputSchema, type Criterion } from './handoff.ts'
 
 // ---------------------------------------------------------------------------
 // Task lifecycle
@@ -64,7 +65,10 @@ export const TaskSpecInputSchema = z.object({
   role: z.string().optional(),
   /** Role that verifies this task's deliveries. */
   verifyRole: z.string().default('verifier'),
-  acceptanceCriteria: z.array(z.string()).default([]),
+  /** Observable acceptance criteria; the store gives each a stable id (handoff.ts). */
+  acceptanceCriteria: z.array(CriterionInputSchema).default([]),
+  /** The expected deliverable, in prose: required before execution (handoff.ts). */
+  deliverable: z.string().default(''),
   scope: TaskScopeSchema.default({}),
   /** Task ids this task depends on. */
   deps: z.array(z.string()).default([]),
@@ -78,7 +82,8 @@ export const TaskSpecInputSchema = z.object({
 export type TaskSpecInput = z.input<typeof TaskSpecInputSchema>
 export type TaskSpec = z.output<typeof TaskSpecInputSchema>
 
-export interface Task extends TaskSpec {
+export interface Task extends Omit<TaskSpec, 'acceptanceCriteria'> {
+  acceptanceCriteria: Criterion[]
   id: string
   revision: number
   state: TaskState
@@ -138,7 +143,9 @@ export const CheckResultSchema = z.object({
 export type CheckResult = z.infer<typeof CheckResultSchema>
 
 export const CriterionResultSchema = z.object({
-  criterion: z.string(),
+  /** The recorded criterion's id (handoff.ts). Results without one are matched by exact text. */
+  id: z.string().optional(),
+  criterion: z.string().default(''),
   status: z.enum(['pass', 'fail', 'unchecked']),
   evidence: z.string().optional(),
 })
@@ -410,12 +417,27 @@ export interface Delivery {
   createdAt: string
 }
 
+/** The exact version a verification checked. */
+export interface VerificationSubject {
+  deliveryId: string
+  revision: number
+  attempt: number
+  kind: string
+  /** sha256 of the stored inline content (text deliveries). */
+  contentSha256: string | null
+  /** The commit SHA (code deliveries). */
+  commit: string | null
+  /** The checks recorded with the delivery. */
+  checks: CheckResult[]
+}
+
 export interface VerificationRecord {
   id: string
   taskId: string
   deliveryId: string | null
   verdict: 'pass' | 'fail'
   criteria: CriterionResult[]
+  subject: VerificationSubject | null
   evidence: string | null
   createdBy: string
   createdAt: string

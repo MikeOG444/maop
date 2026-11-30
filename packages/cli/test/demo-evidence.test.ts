@@ -3,6 +3,7 @@ import { EVENT, MaopConfigSchema, Store, type WorkerOutcome } from '@maop/core'
 import type { Catalog } from '@maop/catalog'
 import { createApp } from '@maop/orchestrator'
 import { evaluatePoolRun } from '../src/demo-evidence.ts'
+import { ANY_VERSION, READY_HANDOFF } from '../../core/test/helpers.ts'
 
 const A = 'agent:pool-1-aaaa'
 const B = 'agent:pool-2-bbbb'
@@ -22,7 +23,11 @@ afterEach(() => {
 const delivered: WorkerOutcome = { status: 'delivered', artifact: { kind: 'text', summary: 's', content: 'c' } }
 /** A child's deliverable: its summary names it, so expected-artifact matching can find it. */
 const deliverable = (name: string): WorkerOutcome => ({ status: 'delivered', artifact: { kind: 'text', summary: name, content: `${name} body` } })
-const passed: WorkerOutcome = { status: 'delivered', verification: { verdict: 'pass', criteria: [] } }
+/** Every task here records READY_HANDOFF's single criterion. */
+const passed: WorkerOutcome = {
+  status: 'delivered',
+  verification: { verdict: 'pass', criteria: [{ criterion: 'it is done', status: 'pass', evidence: 'checked' }] },
+}
 
 /** Pin a claim's start, its run's end, and any verification to the fake clock. */
 function stamp(table: string, column: string, where: string, id: string): void {
@@ -31,7 +36,7 @@ function stamp(table: string, column: string, where: string, id: string): void {
 }
 
 function claim(taskId: string, agentId: string) {
-  const asg = store.claimNext({ agentId, roles: ['planner', 'implementer', 'verifier'], taskId })
+  const asg = store.claimNext({ roleVersions: ANY_VERSION, agentId, roles: ['planner', 'implementer', 'verifier'], taskId })
   if (!asg) throw new Error(`no claim on ${taskId} for ${agentId}`)
   stamp('claims', 'claimed_at', 'id', asg.claim.id)
   return asg.claim
@@ -70,9 +75,9 @@ function run({ parallel = true, dependencies = true, exit = { code: 0, signal: n
     store.upsertWorker({ id, name: id, roles: ['planner', 'implementer', 'verifier'], runner: 'mock' })
     poolEvent(EVENT.POOL_WORKER_STARTED, { workerId: id.slice('agent:'.length) })
   }
-  const parent = store.createTask({ title: 'PRD', outcome: 'O', owner: 'human:demo' }, 'human:demo')
+  const parent = store.createTask({ ...READY_HANDOFF, title: 'PRD', outcome: 'O', owner: 'human:demo' }, 'human:demo')
   store.transition(parent.id, ['tasked'], 'planning', 'orchestrator')
-  const spec = { outcome: 'O', owner: 'human:demo', role: 'implementer' }
+  const spec = { ...READY_HANDOFF, outcome: 'O', owner: 'human:demo', role: 'implementer' }
   finish(claim(parent.id, A), {
     status: 'delivered',
     plan: {
@@ -165,6 +170,15 @@ describe('evaluatePoolRun (demo pass criteria)', () => {
   it('fails when two expected deliverables could only be the same artifact', async () => {
     const expected = [{ name: 'first', pattern: /^one$/m }, { name: 'also first', pattern: /^one$/m }]
     expect(await failures(run(), expected)).toEqual(['parent-links'])
+  })
+
+  it('fails when a verification was recorded against criteria the task never recorded', async () => {
+    const parentId = run()
+    const kid = store.listTasks({ parentId })[0]!
+    store.db
+      .prepare(`UPDATE verifications SET criteria = ? WHERE task_id = ?`)
+      .run(JSON.stringify([{ id: 'AC-9', criterion: 'Derived: looks nice', status: 'pass', evidence: 'e' }]), kid.id)
+    expect(await failures(parentId)).toEqual(['handoff'])
   })
 
   it('fails when a planned job ended up outside the parent project', async () => {

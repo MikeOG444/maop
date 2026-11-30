@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { PLANNER_ROLE, type Assignment, type Delivery, type PinnedRole, type VerificationRecord } from '@maop/core'
 
 /**
@@ -24,7 +25,11 @@ function planningContract(roles: { name: string; description: string }[]): strin
     'Set plan.role (required): the role that closes out this parent task after every child is verified.',
     '',
     'Each entry in plan.children is a task with these fields:',
-    '- title, outcome (what done means, in prose), role, acceptanceCriteria: [string]',
+    'Every child is a complete handoff, or the whole plan is rejected:',
+    '- title, outcome (what done means, in prose), role',
+    '- deliverable: the expected artifact, in prose (for example "the command reference as Markdown text in artifact.content")',
+    '- scope: { "notes": "what is in and out of bounds" } (plus repo, paths or constraints where they apply)',
+    '- acceptanceCriteria: observable checks, each a string or a reference to one of THIS task\'s criteria by id, such as { "ref": "PRD-1" }',
     '- owner: copy the accountable owner of this task. A child without an owner is never dispatched.',
     "- context: a child sees only its own spec, so copy in every context reference it needs (such as this task's doc: path).",
     "- project: leave it out; children inherit this task's project.",
@@ -86,7 +91,7 @@ const OUTCOME_FIELDS = [
   '- checks: checks you ran — [{ name, status: "pass"|"fail"|"skipped", detail? }]',
   '- unresolved: open items the verifier or next worker must know — [string]',
   '- evidence: prose or pointers backing your checks',
-  '- verification: verify step only — { verdict: "pass"|"fail", criteria: [{ criterion, status: "pass"|"fail"|"unchecked", evidence? }] }',
+  '- verification: verify step only — { verdict: "pass"|"fail", criteria: [{ id, status: "pass"|"fail"|"unchecked", evidence }] }, one entry per recorded criterion id',
   '- blocker: required with status "blocked" — { reason, needs?, ownerHint?, revisitAt? }',
   '- approval: required with status "awaiting_approval" — { title, description, kind: "external_action"|"decision", payload? }',
   '- plan: planner role only — { children: [task specs], role?, notes? }',
@@ -144,10 +149,11 @@ export function buildPrompt(assignment: Assignment, role: PinnedRole, extras: Pr
     `- Accountable owner: ${task.owner || 'unassigned'}`,
   ]))
 
-  const criteria = task.acceptanceCriteria.length
-    ? task.acceptanceCriteria.map((c, i) => `${i + 1}. ${c}`)
-    : ['None recorded — deliver against the outcome statement above and say what you checked.']
+  // Never empty: the handoff contract keeps a task without recorded criteria
+  // from being claimed. Each criterion carries its stable id.
+  const criteria = task.acceptanceCriteria.map((c) => `- [${c.id}] ${c.text}${c.source ? ` (source: ${c.source})` : ''}`)
   lines.push(...section('Acceptance criteria', criteria))
+  if (task.deliverable) lines.push(...section('Expected deliverable', [task.deliverable]))
 
   const scopeLines: string[] = []
   if (task.scope.repo) scopeLines.push(`- Repository: ${task.scope.repo}`)
@@ -198,12 +204,24 @@ export function buildPrompt(assignment: Assignment, role: PinnedRole, extras: Pr
   if (step === 'execute' && claim.role === PLANNER_ROLE) {
     lines.push(...section('Your step: plan', planningContract(extras.availableRoles ?? [])))
   }
+  if (step === 'verify' && extras.deliveryToVerify) {
+    const d = extras.deliveryToVerify
+    const version =
+      d.artifact.kind === 'git'
+        ? `commit ${d.artifact.commit ?? '(none)'} with checks ${d.checks.map((c) => `${c.name}=${c.status}`).join(', ') || '(none)'}`
+        : d.artifact.content !== undefined
+          ? `stored content sha256 ${createHash('sha256').update(d.artifact.content).digest('hex')}`
+          : `artifact kind ${d.artifact.kind}`
+    lines.push(...section('Exact version under verification', [`- Delivery ${d.id} (revision ${d.revision}, attempt ${d.attempt}): ${version}`]))
+  }
 
   if (step === 'verify') {
     const verifyLines = [
       'You are VERIFYING a delivery, not fixing it. Do not modify the deliverable.',
       'Read the delivered version from its source, confirm it belongs to this task revision, and check it against EACH acceptance criterion listed above.',
-      'Record a criterion-level result for every criterion (pass / fail / unchecked, with evidence).',
+      'Report exactly one result per criterion id listed above: { "id": "<id>", "status": "pass" | "fail" | "unchecked", "evidence": "<what you observed in THIS delivery>" }.',
+      'Do not add, rename, or drop criteria, and do not derive new ones from the outcome or the source document. If a criterion cannot be checked, mark it unchecked and say why: the task then cannot be verified.',
+      'Evidence must come from the exact delivery below: its stored content for inline text, its commit for code.',
       'Finish with status "delivered" and a `verification` object carrying your verdict and per-criterion results.',
     ]
     if (extras.deliveryToVerify) {

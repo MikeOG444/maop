@@ -2,7 +2,7 @@
  * SQLite schema for the shared task record.
  * Everything agents coordinate through lives here (guiding principle 3).
  */
-export const SCHEMA_VERSION = 2
+export const SCHEMA_VERSION = 3
 
 export const SCHEMA_SQL = /* sql */ `
 CREATE TABLE IF NOT EXISTS meta (
@@ -187,3 +187,15 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE INDEX IF NOT EXISTS idx_runs_task ON runs(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_runs_role ON runs(role, created_at);
 `
+
+/**
+ * Columns added after a table first shipped. CREATE TABLE IF NOT EXISTS never
+ * alters an existing table, so each is added with a guarded ALTER TABLE on
+ * every open, building fresh and upgraded databases the same way.
+ */
+export const ADDED_COLUMNS: { table: string; column: string; ddl: string }[] = [
+  // v3: the handoff contract
+  { table: 'tasks', column: 'deliverable', ddl: `deliverable TEXT NOT NULL DEFAULT ''` },
+  { table: 'task_revisions', column: 'kind', ddl: `kind TEXT NOT NULL DEFAULT 'spec'` },
+  { table: 'verifications', column: 'subject', ddl: `subject TEXT` },
+]

@@ -6,6 +6,8 @@ Slack thread, a one-line idea — all of these are legitimate inputs. Intake
 never demands that a document be finished before it can enter the system; it
 demands only that nothing underspecified ever reaches the planner.
 
+Intake records the full handoff (see task-records.md §2). Acceptance criteria come from the document's own "Acceptance criteria" or "Acceptance checks" section (recorded as `PRD-1`, `PRD-2`… with their source lines) plus any `--criterion` flags. Scope comes from its "Scope" section or `--scope`, and the deliverable from its "Deliverables" or "What to produce" section or `--deliverable`. The verifier checks exactly these criteria and never derives its own. `--dispatch` refuses a handoff with gaps and names each one.
+
 Two things are always true after `maop intake <file>`:
 
 - The document is copied into the state directory (`.maop/docs/` by default)

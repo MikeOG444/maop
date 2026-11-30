@@ -1,6 +1,6 @@
 import { beforeEach, afterEach, describe, expect, it } from 'vitest'
 import { EVENT, MaopConfigSchema, Store } from '../src/index.ts'
-import { claimExecute, driveToDelivered, expectOk, fullSpec, GIT_ARTIFACT, readyTask } from './helpers.ts'
+import { claimExecute, driveToDelivered, expectOk, fullSpec, GIT_ARTIFACT, readyTask, ANY_VERSION, GIT_CHECKS } from './helpers.ts'
 
 let store: Store
 
@@ -45,7 +45,7 @@ describe('claimNext pin guard', () => {
   it('a missing reported version skips the pinned task', () => {
     readyTask(store)
     store.pinRole('implementer', 'sha256:pinned', 'human:mike')
-    expect(store.claimNext({ agentId: 'agent:w1', roles: ['implementer'] })).toBeNull()
+    expect(store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w1', roles: ['implementer'] })).toBeNull()
     expect(store.claimNext({ agentId: 'agent:w1', roles: ['implementer'], roleVersions: {} })).toBeNull()
   })
 
@@ -57,7 +57,7 @@ describe('claimNext pin guard', () => {
     const asg = store.claimNext({
       agentId: 'agent:w1',
       roles: ['implementer', 'reviewer'],
-      roleVersions: { implementer: 'sha256:stale' },
+      roleVersions: { implementer: 'sha256:stale', reviewer: 'sha256:any' },
     })
     expect(asg).not.toBeNull()
     expect(asg!.task.id).toBe(unpinned.id)
@@ -68,7 +68,7 @@ describe('claimNext pin guard', () => {
     driveToDelivered(store)
     store.pinRole('verifier', 'sha256:v-pin', 'human:mike')
     // wrong / missing verifier version: skipped
-    expect(store.claimNext({ agentId: 'agent:v1', roles: ['verifier'] })).toBeNull()
+    expect(store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:v1', roles: ['verifier'] })).toBeNull()
     expect(
       store.claimNext({ agentId: 'agent:v1', roles: ['verifier'], roleVersions: { verifier: 'sha256:other' } })
     ).toBeNull()
@@ -87,7 +87,7 @@ describe('claimNext pin guard', () => {
     const parent = store.createTask(fullSpec({ title: 'Big feature', role: undefined }), 'orchestrator')
     expect(store.transition(parent.id, ['tasked'], 'planning', 'orchestrator')?.state).toBe('planning')
     store.pinRole('planner', 'sha256:plan-pin', 'human:mike')
-    expect(store.claimNext({ agentId: 'agent:planner-1', roles: ['planner'] })).toBeNull()
+    expect(store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:planner-1', roles: ['planner'] })).toBeNull()
     expect(
       store.claimNext({ agentId: 'agent:planner-1', roles: ['planner'], roleVersions: { planner: 'sha256:nope' } })
     ).toBeNull()
@@ -106,13 +106,13 @@ describe('claimNext pin guard', () => {
 describe('claimNext self-verify guard', () => {
   it('the agent that delivered cannot claim the verify step', () => {
     const { task } = driveToDelivered(store) // delivered by agent:w1 (claim actor)
-    expect(store.claimNext({ agentId: 'agent:w1', roles: ['verifier', 'implementer'] })).toBeNull()
+    expect(store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w1', roles: ['verifier', 'implementer'] })).toBeNull()
     expect(store.getTask(task.id)!.state).toBe('delivered')
   })
 
   it('a different agent can claim the verify step', () => {
     const { task } = driveToDelivered(store)
-    const asg = store.claimNext({ agentId: 'agent:v1', roles: ['verifier'] })
+    const asg = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:v1', roles: ['verifier'] })
     expect(asg).not.toBeNull()
     expect(asg!.task.id).toBe(task.id)
     expect(asg!.claim.step).toBe('verify')
@@ -127,18 +127,18 @@ describe('claimNext self-verify guard', () => {
     expectOk(
       store.completeStep(
         asg.claim.token,
-        { status: 'delivered', artifact: GIT_ARTIFACT, checks: [], evidence: 'done' },
+        { status: 'delivered', artifact: GIT_ARTIFACT, checks: GIT_CHECKS, evidence: 'done' },
         'agent:worker-9'
       )
     )
     expect(store.latestDelivery(task.id)!.createdBy).toBe('agent:worker-9')
-    expect(store.claimNext({ agentId: 'agent:worker-9', roles: ['verifier'] })).toBeNull()
-    expect(store.claimNext({ agentId: 'agent:worker-10', roles: ['verifier'] })).not.toBeNull()
+    expect(store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:worker-9', roles: ['verifier'] })).toBeNull()
+    expect(store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:worker-10', roles: ['verifier'] })).not.toBeNull()
   })
 
   it('allowSelfVerify grants the claim and the claim event records selfVerifyWaived', () => {
     const { task } = driveToDelivered(store)
-    const asg = store.claimNext({ agentId: 'agent:w1', roles: ['verifier'], allowSelfVerify: true })
+    const asg = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w1', roles: ['verifier'], allowSelfVerify: true })
     expect(asg).not.toBeNull()
     expect(asg!.claim.step).toBe('verify')
     expect(asg!.claim.agentId).toBe('agent:w1')
@@ -151,7 +151,7 @@ describe('claimNext self-verify guard', () => {
 
   it('an independent verify claim does not carry selfVerifyWaived, even under the flag', () => {
     const { task } = driveToDelivered(store)
-    const asg = store.claimNext({ agentId: 'agent:v1', roles: ['verifier'], allowSelfVerify: true })
+    const asg = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:v1', roles: ['verifier'], allowSelfVerify: true })
     expect(asg).not.toBeNull()
     const claimEvents = store
       .listEvents({ taskId: task.id, limit: 1000 })
@@ -171,13 +171,13 @@ describe('claimNext project-membership guard', () => {
   it('a registered worker is refused a project outside its registration', () => {
     readyTask(store, { project: 'beta' })
     register('agent:w1', ['alpha'])
-    expect(store.claimNext({ agentId: 'agent:w1', roles: ['implementer'], project: 'beta' })).toBeNull()
+    expect(store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w1', roles: ['implementer'], project: 'beta' })).toBeNull()
   })
 
   it('a registered worker claims within its own project', () => {
     const task = readyTask(store, { project: 'alpha' })
     register('agent:w1', ['alpha'])
-    const asg = store.claimNext({ agentId: 'agent:w1', roles: ['implementer'], project: 'alpha' })
+    const asg = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w1', roles: ['implementer'], project: 'alpha' })
     expect(asg).not.toBeNull()
     expect(asg!.task.id).toBe(task.id)
   })
@@ -186,16 +186,16 @@ describe('claimNext project-membership guard', () => {
     const alpha = readyTask(store, { project: 'alpha', title: 'Alpha work' })
     readyTask(store, { project: 'beta', title: 'Beta work' })
     register('agent:w1', ['alpha'])
-    const first = store.claimNext({ agentId: 'agent:w1', roles: ['implementer'] })
+    const first = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w1', roles: ['implementer'] })
     expect(first).not.toBeNull()
     expect(first!.task.id).toBe(alpha.id)
     // the only remaining ready task is in beta: out of scope, so no claim
-    expect(store.claimNext({ agentId: 'agent:w1', roles: ['implementer'] })).toBeNull()
+    expect(store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w1', roles: ['implementer'] })).toBeNull()
   })
 
   it('an unregistered agentId keeps the old unrestricted behavior', () => {
     const task = readyTask(store, { project: 'beta' })
-    const asg = store.claimNext({ agentId: 'agent:untracked', roles: ['implementer'] })
+    const asg = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:untracked', roles: ['implementer'] })
     expect(asg).not.toBeNull()
     expect(asg!.task.id).toBe(task.id)
   })
@@ -203,7 +203,7 @@ describe('claimNext project-membership guard', () => {
   it('a worker registered without projects stays unrestricted (backward compatibility)', () => {
     const task = readyTask(store, { project: 'beta' })
     register('agent:w1') // no projects
-    const asg = store.claimNext({ agentId: 'agent:w1', roles: ['implementer'] })
+    const asg = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w1', roles: ['implementer'] })
     expect(asg).not.toBeNull()
     expect(asg!.task.id).toBe(task.id)
   })
@@ -215,7 +215,7 @@ describe('claimNext project-membership guard', () => {
     register('agent:w1', ['alpha', 'beta'])
     const got = new Set<string>()
     for (;;) {
-      const asg = store.claimNext({ agentId: 'agent:w1', roles: ['implementer'] })
+      const asg = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w1', roles: ['implementer'] })
       if (!asg) break
       got.add(asg.task.project)
     }
@@ -226,7 +226,7 @@ describe('claimNext project-membership guard', () => {
     const beta = readyTask(store, { project: 'beta' })
     register('agent:w1', ['alpha'])
     // the claim-anything form survives only for explicit --task targeting
-    const asg = store.claimNext({ agentId: 'agent:w1', roles: ['implementer'], taskId: beta.id })
+    const asg = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w1', roles: ['implementer'], taskId: beta.id })
     expect(asg).not.toBeNull()
     expect(asg!.task.id).toBe(beta.id)
   })
@@ -236,23 +236,23 @@ describe('claimNext project-membership guard', () => {
     readyTask(store, { project: 'default', title: 'Default work' })
     register('agent:w1', [''])
     // explicit empty-string project: a real (unmatchable) filter, not all-projects scope
-    expect(store.claimNext({ agentId: 'agent:w1', roles: ['implementer'], project: '' })).toBeNull()
+    expect(store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w1', roles: ['implementer'], project: '' })).toBeNull()
     // no project at all: scoped to the registered [''] set, which matches nothing
-    expect(store.claimNext({ agentId: 'agent:w1', roles: ['implementer'] })).toBeNull()
+    expect(store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w1', roles: ['implementer'] })).toBeNull()
     // other projects' tasks were not claimed
     expect(store.listTasks({ state: 'ready' })).toHaveLength(2)
   })
 
   it("an unregistered agent requesting project '' is filtered to project '', not unscoped", () => {
     readyTask(store, { project: 'alpha', title: 'Alpha work' })
-    expect(store.claimNext({ agentId: 'agent:untracked', roles: ['implementer'], project: '' })).toBeNull()
+    expect(store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:untracked', roles: ['implementer'], project: '' })).toBeNull()
     expect(store.listTasks({ state: 'ready' })).toHaveLength(1)
   })
 
   it('normal single-project flow is unchanged by the empty-string guard', () => {
     const task = readyTask(store, { project: 'alpha' })
     register('agent:w1', ['alpha'])
-    const asg = store.claimNext({ agentId: 'agent:w1', roles: ['implementer'], project: 'alpha' })
+    const asg = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w1', roles: ['implementer'], project: 'alpha' })
     expect(asg).not.toBeNull()
     expect(asg!.task.id).toBe(task.id)
   })

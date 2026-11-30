@@ -63,7 +63,8 @@ export class MockRunner implements Runner {
           verification: {
             verdict: 'pass',
             criteria: task.acceptanceCriteria.map((c) => ({
-              criterion: c,
+              id: c.id,
+              criterion: c.text,
               status: 'pass' as const,
               evidence: 'mock',
             })),

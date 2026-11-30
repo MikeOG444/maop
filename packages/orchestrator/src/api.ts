@@ -5,6 +5,7 @@ import { Hono, type Context } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import {
   explainWaiting,
+  HandoffAuthorityError,
   TASK_STATES,
   unreportedPinnedRoles,
   VERSION_UNREPORTED,
@@ -127,7 +128,12 @@ export function createApp(opts: ApiOptions): Hono {
     const parsed = TaskSpecInputSchema.safeParse(body)
     if (!parsed.success) return c.json({ error: parsed.error.message }, 400)
     const actor = typeof body.by === 'string' && body.by !== '' ? body.by : parsed.data.owner || 'api'
-    return c.json(store.createTask(parsed.data, actor), 201)
+    try {
+      const task = store.createTask(parsed.data, actor)
+      return c.json({ ...task, handoffGaps: store.handoffGaps(task) }, 201)
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400)
+    }
   })
 
   app.get('/api/tasks/:id', (c) => {
@@ -145,8 +151,10 @@ export function createApp(opts: ApiOptions): Hono {
       .filter((w) => w.status === 'online')
       .map((w) => workerClaimant(w, opts.config.allowSelfVerify))
     const item = store.demandSummary(task.project).items.find((i) => i.taskId === id)
+    const gaps = store.handoffGaps(task)
     return c.json({
       task,
+      handoff: { ready: gaps.length === 0, gaps },
       waitingOn: item ? explainWaiting(item, online) : null,
       claims: store.listClaims(id),
       deliveries,
@@ -214,9 +222,33 @@ export function createApp(opts: ApiOptions): Hono {
     }
     const patch = TaskPatchSchema.safeParse(body.patch)
     if (!patch.success) return c.json({ error: patch.error.message }, 400)
-    const task = store.reviseTask(id, patch.data as Partial<TaskSpecInput>, body.reason, body.by)
-    if (!task) return c.json({ error: 'task is in a terminal state and cannot be revised' }, 409)
-    return c.json(task)
+    try {
+      const task = store.reviseTask(id, patch.data as Partial<TaskSpecInput>, body.reason, body.by)
+      if (!task) return c.json({ error: 'task is in a terminal state and cannot be revised' }, 409)
+      return c.json(task)
+    } catch (err) {
+      if (err instanceof HandoffAuthorityError) return c.json({ error: err.message }, 403)
+      throw err
+    }
+  })
+
+  // The owner confirms acceptance criteria on a traceable revision, keeping
+  // claims, checkpoints and saved output (legacy work recorded without them).
+  app.post('/api/tasks/:id/confirm-criteria', async (c) => {
+    const id = c.req.param('id')
+    if (!store.getTask(id)) return c.json({ error: 'not found' }, 404)
+    const body = await readJsonObject(c)
+    if (!body || !Array.isArray(body.criteria) || !body.criteria.every((x) => typeof x === 'string') || typeof body.by !== 'string' || body.by === '') {
+      return c.json({ error: 'body must be { criteria: string[], by: string }' }, 400)
+    }
+    try {
+      const task = store.confirmCriteria(id, body.criteria as string[], body.by)
+      if (!task) return c.json({ error: 'task is in a terminal state' }, 409)
+      return c.json(task)
+    } catch (err) {
+      if (err instanceof HandoffAuthorityError) return c.json({ error: err.message }, 403)
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400)
+    }
   })
 
   // -- decisions ----------------------------------------------------------------

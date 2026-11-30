@@ -1,4 +1,5 @@
 import {
+  HandoffAuthorityError,
   TASK_STATES,
   type Task,
   type TaskScope,
@@ -19,6 +20,9 @@ Usage:
   maop task cancel <id> --reason R [--by name]
   maop task ack <id> [--by name]
   maop task revise <id> --file patch.json --reason R [--by name]
+  maop task confirm-criteria <id> --criterion C [--criterion C…] [--by owner]
+      The owner records acceptance criteria on a criteria-only revision,
+      keeping claims, checkpoints and saved output (legacy work).
 
 Create options:
   --title T            Task title (required unless --file provides it)
@@ -45,6 +49,8 @@ export async function cmdTask(argv: string[]): Promise<number> {
       return taskCreate(rest)
     case 'list':
       return taskList(rest)
+    case 'confirm-criteria':
+      return taskConfirmCriteria(rest)
     case 'show':
       return taskShow(rest)
     case 'cancel':
@@ -77,6 +83,8 @@ function buildSpecFromArgs(args: Args, base: Partial<TaskSpecInput>): Partial<Ta
   const role = args.str('role')
   if (role !== undefined) spec.role = role
   if (args.list('criterion').length > 0) spec.acceptanceCriteria = args.list('criterion')
+  const deliverable = args.str('deliverable')
+  if (deliverable !== undefined) spec.deliverable = deliverable
   if (args.list('dep').length > 0) spec.deps = args.list('dep')
   const priority = args.int('priority')
   if (priority !== undefined) spec.priority = priority
@@ -87,10 +95,12 @@ function buildSpecFromArgs(args: Args, base: Partial<TaskSpecInput>): Partial<Ta
   if (project !== undefined) spec.project = project
   const repo = args.str('repo')
   const branch = args.str('branch')
-  if (repo !== undefined || branch !== undefined) {
+  const scopeNotes = args.str('scope')
+  if (repo !== undefined || branch !== undefined || scopeNotes !== undefined) {
     const scope: TaskScope = { ...((spec.scope as TaskScope | undefined) ?? {}) }
     if (repo !== undefined) scope.repo = repo
     if (branch !== undefined) scope.branch = branch
+    if (scopeNotes !== undefined) scope.notes = scopeNotes
     spec.scope = scope
   }
   return spec
@@ -105,6 +115,8 @@ async function taskCreate(argv: string[]): Promise<number> {
       owner: 'string',
       role: 'string',
       criterion: 'list',
+      deliverable: 'string',
+      scope: 'string',
       dep: 'list',
       priority: 'number',
       'max-attempts': 'number',
@@ -258,7 +270,7 @@ async function taskShow(argv: string[]): Promise<number> {
 
     if (task.acceptanceCriteria.length > 0) {
       console.log(`\n${bold('Acceptance criteria')}`)
-      task.acceptanceCriteria.forEach((c, i) => console.log(`  ${i + 1}. ${c}`))
+      task.acceptanceCriteria.forEach((c) => console.log(`  [${c.id}] ${c.text}${c.source ? dim(` (${c.source})`) : ''}`))
     }
 
     if (deps.length > 0) {
@@ -308,9 +320,13 @@ async function taskShow(argv: string[]): Promise<number> {
       console.log(`\n${bold('Verifications')}`)
       for (const v of verifications) {
         console.log(`  ${bold(v.verdict)} by ${v.createdBy} ${dim(age(v.createdAt) + ' ago')}`)
+        if (v.subject) {
+          const ver = v.subject.commit ? `commit ${v.subject.commit}` : v.subject.contentSha256 ? `content ${v.subject.contentSha256.slice(0, 12)}` : v.subject.kind
+          console.log(`    ${dim(`checked delivery ${v.subject.deliveryId} (attempt ${v.subject.attempt}, ${ver})`)}`)
+        }
         for (const c of v.criteria) {
           const mark = c.status === 'pass' ? 'ok ' : c.status === 'fail' ? 'FAIL' : '?  '
-          console.log(`    [${mark}] ${truncate(c.criterion, 60)}${c.evidence ? dim(` — ${truncate(c.evidence, 40)}`) : ''}`)
+          console.log(`    [${mark}] ${c.id ? `${c.id} ` : ''}${truncate(c.criterion, 60)}${c.evidence ? dim(` — ${truncate(c.evidence, 40)}`) : ''}`)
         }
         if (v.evidence) console.log(`    ${dim(truncate(v.evidence, 80))}`)
       }
@@ -401,10 +417,39 @@ async function taskRevise(argv: string[]): Promise<number> {
     try {
       task = ctx.store.reviseTask(id, parsed as Partial<TaskSpecInput>, reason, asActor(args.str('by')))
     } catch (err) {
+      if (err instanceof HandoffAuthorityError) throw new CliError(err.message)
       rethrowValidation(err, 'task patch')
     }
     if (!task) throw new CliError(`task ${id} is terminal and cannot be revised`)
     console.log(`revised ${task.id} → revision ${task.revision} (${task.state})`)
+    return 0
+  } finally {
+    ctx.store.close()
+  }
+}
+
+// -- confirm-criteria -----------------------------------------------------------
+
+async function taskConfirmCriteria(argv: string[]): Promise<number> {
+  const args = parseArgs(argv, { criterion: 'list', by: 'string' }, 'task confirm-criteria')
+  if (args.helpRequested) {
+    console.log(HELP)
+    return 0
+  }
+  const id = args.positionals[0]
+  const criteria = args.list('criterion').map((c) => c.trim()).filter(Boolean)
+  if (!id || criteria.length === 0) throw new CliError(`usage: maop task confirm-criteria <id> --criterion C [--criterion C…] [--by owner]`)
+  const ctx = openContext()
+  try {
+    requireTask(ctx, id)
+    let task: Task | null
+    try {
+      task = ctx.store.confirmCriteria(id, criteria, asActor(args.str('by')))
+    } catch (err) {
+      throw new CliError(err instanceof Error ? err.message : String(err))
+    }
+    if (!task) throw new CliError(`task ${id} is terminal`)
+    console.log(`confirmed ${task.acceptanceCriteria.length} criteria on ${task.id} → revision ${task.revision} (${task.state})`)
     return 0
   } finally {
     ctx.store.close()

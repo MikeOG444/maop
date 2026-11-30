@@ -20,6 +20,7 @@ export interface EvidenceCheck {
     | 'parallel'
     | 'dependency-order'
     | 'independent'
+    | 'handoff'
     | 'parent-links'
     | 'pool-only'
     | 'self-exit'
@@ -155,6 +156,36 @@ export async function evaluatePoolRun(store: Store, parentId: string, opts: Evid
     selfVerified.length
       ? `no independent verification for ${selfVerified.map((t) => `'${t.title}'`).join(', ')}`
       : 'every delivery was verified by a different worker'
+  )
+
+  // The handoff held end to end: every task recorded its criteria, and its
+  // passing verification has exactly one result with evidence per recorded
+  // criterion id, against a named exact version (no derived criteria).
+  const handoffProblems: string[] = []
+  for (const t of tree) {
+    if (t.acceptanceCriteria.length === 0) {
+      handoffProblems.push(`'${t.title}' recorded no acceptance criteria`)
+      continue
+    }
+    const v = store.listVerifications(t.id).filter((x) => x.verdict === 'pass').at(-1)
+    if (!v) continue // reported by 'completed' / 'independent'
+    const ids = v.criteria.map((c) => c.id ?? '')
+    const want = t.acceptanceCriteria.map((c) => c.id)
+    if (JSON.stringify([...ids].sort()) !== JSON.stringify([...want].sort())) {
+      handoffProblems.push(`'${t.title}' was verified against ${ids.join(', ') || 'nothing'}, not its recorded ${want.join(', ')}`)
+    } else if (v.criteria.some((c) => !c.evidence?.trim())) {
+      handoffProblems.push(`'${t.title}' has a criterion verified without evidence`)
+    } else if (!v.subject) {
+      handoffProblems.push(`'${t.title}' verification names no exact version`)
+    }
+  }
+  const criteriaCount = tree.reduce((n, t) => n + t.acceptanceCriteria.length, 0)
+  check(
+    'handoff',
+    handoffProblems.length === 0,
+    handoffProblems.length
+      ? handoffProblems.join('; ')
+      : `${tree.length} task(s) carried ${criteriaCount} recorded criteria; each verification reported one result with evidence per criterion id, against an exact version`
   )
 
   const links = await checkParentLinks(store, parent, kids, opts)

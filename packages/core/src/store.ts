@@ -4,7 +4,20 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { claimEligibility, type ClaimCandidate } from './eligibility.ts'
 import { newId, nowIso } from './ids.ts'
-import { SCHEMA_SQL, SCHEMA_VERSION } from './schema.ts'
+import { ADDED_COLUMNS, SCHEMA_SQL, SCHEMA_VERSION } from './schema.ts'
+import {
+  assessHandoff,
+  checkDeliveryVersion,
+  checkVerification,
+  criteriaFromRow,
+  type Criterion,
+  describeGaps,
+  type HandoffGap,
+  type HandoffPurpose,
+  HandoffAuthorityError,
+  MATERIAL_FIELDS,
+  normalizeCriteria,
+} from './handoff.ts'
 import {
   type ArtifactLink,
   type Assignment,
@@ -30,6 +43,7 @@ import {
   type TaskState,
   TERMINAL_STATES,
   type VerificationRecord,
+  type VerificationSubject,
   type WorkerInfo,
   type WorkerOutcome,
   WorkerOutcomeSchema,
@@ -68,6 +82,15 @@ export function chunk<T>(items: readonly T[], size: number): T[][] {
 
 const PURGE_CHUNK_SIZE = 500
 
+/** blockedReason prefix of a task held because its handoff is incomplete. */
+export const HANDOFF_HOLD = 'Handoff incomplete:'
+
+/** The claim a task's state leads to. */
+function handoffPurposeOf(task: Task): HandoffPurpose {
+  if (task.state === 'delivered' || task.state === 'verifying') return 'verify'
+  return task.role && task.state !== 'planning' ? 'execute' : 'plan'
+}
+
 function rowToTask(r: Record<string, unknown>): Task {
   return {
     id: r.id as string,
@@ -79,7 +102,8 @@ function rowToTask(r: Record<string, unknown>): Task {
     owner: r.owner as string,
     role: (r.role as string | null) ?? undefined,
     verifyRole: r.verify_role as string,
-    acceptanceCriteria: J.parse(r.acceptance_criteria as string, []),
+    acceptanceCriteria: criteriaFromRow(J.parse(r.acceptance_criteria as string, [])),
+    deliverable: (r.deliverable as string | null) ?? '',
     scope: J.parse(r.scope as string, {}),
     deps: J.parse(r.deps as string, []),
     context: J.parse(r.context as string, []),
@@ -231,8 +255,12 @@ export class Store {
     this.db
       .prepare(`INSERT INTO meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO NOTHING`)
       .run(String(SCHEMA_VERSION))
-    // v1 -> v2 adds only the runs table, created additively by IF NOT EXISTS above.
-    if (stored === '1') {
+    for (const { table, column, ddl } of ADDED_COLUMNS) {
+      const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]
+      if (!cols.some((c) => c.name === column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`)
+    }
+    // v1 -> v2 adds only the runs table (IF NOT EXISTS above); v2 -> v3 only ADDED_COLUMNS.
+    if (stored != null && Number(stored) < SCHEMA_VERSION) {
       this.db.prepare(`UPDATE meta SET value = ? WHERE key = 'schema_version'`).run(String(SCHEMA_VERSION))
     }
   }
@@ -284,20 +312,46 @@ export class Store {
 
   // -- tasks ----------------------------------------------------------------
 
+  /**
+   * The handoff gaps for `task` (handoff.ts), for the claim its state leads
+   * to: verify for delivered work, execute when a role is set, else plan.
+   */
+  handoffGaps(task: Task, purpose: HandoffPurpose = handoffPurposeOf(task)): HandoffGap[] {
+    return assessHandoff(task, purpose, { depExists: (id) => this.getTask(id) !== undefined })
+  }
+
+  /**
+   * The criteria of the source PRD a planned child may reference by id: the
+   * root task's criteria, walking up through parent_id.
+   */
+  private sourceCriteria(parentId: string | undefined): (ref: string) => Criterion | undefined {
+    let root = parentId ? this.getTask(parentId) : undefined
+    while (root?.parentId) root = this.getTask(root.parentId) ?? root
+    if (!root) return () => undefined
+    const r = root
+    return (ref) => {
+      const c = r.acceptanceCriteria.find((x) => x.id === ref)
+      return c ? { ...c, source: `${c.id} of ${r.id} rev ${r.revision}` } : undefined
+    }
+  }
+
   createTask(input: TaskSpecInput, actor = 'system', opts: { hold?: boolean } = {}): Task {
-    const spec = TaskSpecInputSchema.parse(input)
+    const parsed = TaskSpecInputSchema.parse(input)
+    const { criteria, unresolved } = normalizeCriteria(parsed.acceptanceCriteria, [], this.sourceCriteria(parsed.parentId))
+    if (unresolved.length) throw new Error(`unknown source criterion reference: ${unresolved.join(', ')}`)
+    const spec = { ...parsed, acceptanceCriteria: criteria }
     const id = newId('t')
     const now = nowIso()
-    const complete = spec.title.trim() !== '' && spec.outcome.trim() !== '' && spec.owner.trim() !== ''
+    const gaps = assessHandoff({ ...spec, id }, spec.role ? 'execute' : 'plan', { depExists: (d) => this.getTask(d) !== undefined })
     // opts.hold parks the task in 'intake' regardless of completeness: intake parking for the CLI's no-dispatch path.
-    const state: TaskState = opts.hold ? 'intake' : complete ? 'tasked' : 'intake'
+    const state: TaskState = opts.hold || gaps.length > 0 ? 'intake' : 'tasked'
     this.db.transaction(() => {
       this.db
         .prepare(
           `INSERT INTO tasks(id, project, parent_id, title, outcome, owner, role, verify_role,
              acceptance_criteria, scope, deps, context, priority, max_attempts, requires_ack,
-             state, created_at, updated_at)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+             state, created_at, updated_at, deliverable)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
         )
         .run(
           id,
@@ -317,16 +371,18 @@ export class Store {
           spec.requiresAck ? 1 : 0,
           state,
           now,
-          now
+          now,
+          spec.deliverable
         )
       this.db
-        .prepare(`INSERT INTO task_revisions(task_id, revision, spec, reason, created_at) VALUES(?,?,?,?,?)`)
+        .prepare(`INSERT INTO task_revisions(task_id, revision, spec, reason, kind, created_at) VALUES(?,?,?,?,'spec',?)`)
         .run(id, 1, J.str(spec), 'created', now)
       this.event(id, EVENT.TASK_CREATED, actor, {
         title: spec.title,
         state,
         role: spec.role ?? null,
         ...(opts.hold ? { hold: true } : {}),
+        ...(gaps.length ? { handoffGaps: gaps.map((g) => g.field) } : {}),
       })
     }).immediate()
     return this.getTask(id)!
@@ -389,6 +445,16 @@ export class Store {
   reviseTask(id: string, patch: Partial<TaskSpecInput>, reason: string, actor: string): Task | null {
     const task = this.getTask(id)
     if (!task || TERMINAL_STATES.includes(task.state)) return null
+    const parsedPatch = TaskSpecInputSchema.partial().parse(patch)
+    const patchCriteria = parsedPatch.acceptanceCriteria
+      ? normalizeCriteria(parsedPatch.acceptanceCriteria, task.acceptanceCriteria, this.sourceCriteria(task.parentId))
+      : undefined
+    if (patchCriteria?.unresolved.length) throw new Error(`unknown source criterion reference: ${patchCriteria.unresolved.join(', ')}`)
+    this.assertOwnerFor(task, actor, {
+      outcome: parsedPatch.outcome,
+      owner: parsedPatch.owner,
+      acceptanceCriteria: patchCriteria?.criteria,
+    })
     const merged = TaskSpecInputSchema.parse({
       project: task.project,
       parentId: task.parentId,
@@ -397,21 +463,25 @@ export class Store {
       owner: task.owner,
       role: task.role,
       verifyRole: task.verifyRole,
-      acceptanceCriteria: task.acceptanceCriteria,
       scope: task.scope,
       deps: task.deps,
       context: task.context,
       priority: task.priority,
       maxAttempts: task.maxAttempts,
       requiresAck: task.requiresAck,
+      deliverable: task.deliverable,
       ...patch,
+      acceptanceCriteria: patchCriteria?.criteria ?? task.acceptanceCriteria,
     })
+    const mergedCriteria = criteriaFromRow(merged.acceptanceCriteria)
     const now = nowIso()
     const revision = task.revision + 1
-    // Same completeness gate as createTask: a partial revision of an intake
-    // task must not let it escape intake with an empty outcome/owner.
-    const complete = merged.title.trim() !== '' && merged.outcome.trim() !== '' && merged.owner.trim() !== ''
-    const state: TaskState = complete ? 'tasked' : 'intake'
+    // The same handoff contract as createTask: a partial revision must not let
+    // a task escape intake incomplete.
+    const gaps = assessHandoff({ ...merged, id, acceptanceCriteria: mergedCriteria }, merged.role ? 'execute' : 'plan', {
+      depExists: (d) => this.getTask(d) !== undefined,
+    })
+    const state: TaskState = gaps.length === 0 ? 'tasked' : 'intake'
     this.db.transaction(() => {
       // Retire any active claims first: the work they fence belongs to a dead
       // revision. Mirrors releaseClaim, including the execute-attempt refund,
@@ -424,7 +494,8 @@ export class Store {
         .prepare(
           `UPDATE tasks SET revision = ?, title = ?, outcome = ?, owner = ?, role = ?, verify_role = ?,
              acceptance_criteria = ?, scope = ?, deps = ?, context = ?, priority = ?, max_attempts = ?,
-             requires_ack = ?, state = ?, verify_attempts = 0, blocked_reason = NULL, run_after = NULL, updated_at = ?
+             requires_ack = ?, state = ?, verify_attempts = 0, blocked_reason = NULL, run_after = NULL, updated_at = ?,
+             deliverable = ?
            WHERE id = ?`
         )
         .run(
@@ -434,7 +505,7 @@ export class Store {
           merged.owner,
           merged.role ?? null,
           merged.verifyRole,
-          J.str(merged.acceptanceCriteria),
+          J.str(mergedCriteria),
           J.str(merged.scope),
           J.str(merged.deps),
           J.str(merged.context),
@@ -443,14 +514,96 @@ export class Store {
           merged.requiresAck ? 1 : 0,
           state,
           now,
+          merged.deliverable,
           id
         )
       this.db
-        .prepare(`INSERT INTO task_revisions(task_id, revision, spec, reason, created_at) VALUES(?,?,?,?,?)`)
-        .run(id, revision, J.str(merged), reason, now)
+        .prepare(`INSERT INTO task_revisions(task_id, revision, spec, reason, kind, created_at) VALUES(?,?,?,?,'spec',?)`)
+        .run(id, revision, J.str({ ...merged, acceptanceCriteria: mergedCriteria }), reason, now)
       this.event(id, EVENT.TASK_REVISED, actor, { revision, reason, state })
     }).immediate()
     return this.getTask(id)!
+  }
+
+  /**
+   * Material changes (handoff.ts MATERIAL_FIELDS: outcome, acceptance
+   * criteria, owner) need the accountable owner. A task with no owner yet may
+   * have one recorded by whoever releases it.
+   */
+  private assertOwnerFor(task: Task, actor: string, change: { outcome?: string; owner?: string; acceptanceCriteria?: Criterion[] }): void {
+    const changed = MATERIAL_FIELDS.filter((f) => {
+      if (change[f] === undefined) return false
+      return JSON.stringify(change[f]) !== JSON.stringify(task[f])
+    })
+    if (changed.length === 0 || task.owner.trim() === '' || actor === task.owner) return
+    throw new HandoffAuthorityError(
+      `${changed.join(', ')} of ${task.id} can only be changed by its owner ${task.owner}, not ${actor}`
+    )
+  }
+
+  /**
+   * The owner confirms acceptance criteria on a traceable revision (kind
+   * 'criteria') WITHOUT discarding work: active claims, checkpoints and
+   * deliveries are kept, and saved output is verified against the confirmed
+   * criteria. This is how legacy work recorded without criteria reaches
+   * verified closure. A task held for an incomplete handoff is released.
+   */
+  confirmCriteria(id: string, inputs: (string | Criterion)[], actor: string): Task | null {
+    const task = this.getTask(id)
+    if (!task || TERMINAL_STATES.includes(task.state)) return null
+    const { criteria, unresolved } = normalizeCriteria(inputs, task.acceptanceCriteria, this.sourceCriteria(task.parentId))
+    if (unresolved.length) throw new Error(`unknown source criterion reference: ${unresolved.join(', ')}`)
+    if (criteria.length === 0) throw new Error('confirm at least one acceptance criterion')
+    if (task.owner.trim() === '' || actor !== task.owner) {
+      throw new HandoffAuthorityError(`acceptance criteria of ${id} can only be confirmed by its owner ${task.owner || '(none recorded)'}, not ${actor}`)
+    }
+    const revision = task.revision + 1
+    const now = nowIso()
+    this.db.transaction(() => {
+      this.db
+        .prepare(`UPDATE tasks SET acceptance_criteria = ?, revision = ?, updated_at = ? WHERE id = ?`)
+        .run(J.str(criteria), revision, now, id)
+      const spec = { ...task, acceptanceCriteria: criteria }
+      this.db
+        .prepare(`INSERT INTO task_revisions(task_id, revision, spec, reason, kind, created_at) VALUES(?,?,?,?,'criteria',?)`)
+        .run(id, revision, J.str(spec), 'criteria confirmed by owner', now)
+      this.event(id, EVENT.TASK_REVISED, actor, { revision, reason: 'criteria confirmed by owner', kind: 'criteria' })
+      if (task.state === 'blocked' && task.blockedReason?.startsWith(HANDOFF_HOLD)) {
+        const back: TaskState = this.latestDelivery(id) ? 'delivered' : 'tasked'
+        this.setState(id, back, actor, 'blocked', { reason: 'criteria_confirmed' })
+      } else if (task.state === 'intake' && this.handoffGaps({ ...task, acceptanceCriteria: criteria }).length === 0) {
+        this.setState(id, 'tasked', actor, 'intake', { reason: 'criteria_confirmed' })
+      }
+    }).immediate()
+    return this.getTask(id)!
+  }
+
+  /**
+   * Hold work whose handoff is incomplete before anyone claims it. Queued
+   * work (tasked / ready / planning) parks in 'intake'; delivered work with no
+   * recorded criteria is blocked until its owner confirms them. Active work
+   * (executing / verifying) is left running; its next step is held instead.
+   * Returns the ids it held.
+   */
+  holdIncompleteHandoffs(actor = 'orchestrator'): string[] {
+    const held: string[] = []
+    for (const task of this.listTasks({ state: ['tasked', 'ready', 'planning', 'delivered'], limit: 2000 })) {
+      const gaps = this.handoffGaps(task)
+      if (gaps.length === 0) continue
+      const summary = describeGaps(gaps)
+      const who = gaps[0]!.resolver
+      if (task.state === 'delivered') {
+        const reason =
+          `${HANDOFF_HOLD} ${summary}. Owner ${who} can resolve it. Next: ${gaps.map((g) => g.nextAction).join('; then ')}`
+        if (this.transition(task.id, ['delivered'], 'blocked', actor, { blockedReason: reason, data: { reason: 'handoff_incomplete', gaps } })) {
+          held.push(task.id)
+        }
+      } else if (this.transition(task.id, [task.state], 'intake', actor, { data: { reason: 'handoff_incomplete', gaps } })) {
+        this.appendNote(task.id, actor, `${HANDOFF_HOLD} ${summary}. ${who} can resolve it. Next: ${gaps.map((g) => g.nextAction).join('; then ')}`)
+        held.push(task.id)
+      }
+    }
+    return held
   }
 
   /**
@@ -550,6 +703,8 @@ export class Store {
     const item = (task: Task, step: 'execute' | 'verify', role: string, deliveredBy: string | null) =>
       items.push({ taskId: task.id, project: task.project, step, role, deliveredBy, pinnedVersion: pins.get(role) ?? null })
     for (const task of candidates) {
+      // the same handoff contract claimNext enforces: incomplete work is not demand
+      if (this.handoffGaps(task).length) continue
       if (task.state === 'delivered') {
         if (activeClaim.get(task.id, 'verify')) continue
         verifyClaimable += 1
@@ -694,6 +849,12 @@ export class Store {
           { agentId: req.agentId, roles, roleVersions: req.roleVersions, allowSelfVerify: req.allowSelfVerify }
         )
         if (!verdict.ok) continue
+        // ROLE CONFIGURATION: the assignment records the exact role version it
+        // runs (pinned roles are checked against their pin above). A request
+        // that reports no version for the role cannot claim it.
+        if (!req.roleVersions?.[role]) continue
+        // HANDOFF: incomplete work is never handed out (handoff.ts).
+        if (this.handoffGaps(task, step === 'verify' ? 'verify' : task.state === 'planning' ? 'plan' : 'execute').length) continue
         const selfVerifyWaived = verdict.selfVerifyWaived
 
         // execute claims count against attempts; verify claims against the
@@ -982,6 +1143,10 @@ export class Store {
       case 'delivered': {
         const isPlanning = claim.role === PLANNER_ROLE && outcome.plan
         if (isPlanning && outcome.plan) {
+          // Validate every child's handoff before creating any: a plan with an
+          // incomplete child is rejected whole, so no partial tree dispatches.
+          const rejected = this.planHandoffProblems(task, outcome.plan.children)
+          if (rejected.length) return this.rejectPlan(claim, task, who, rejected)
           // dependencies first, so a child is born with its sibling deps: it can
           // never be routed or claimed in a state where they are missing
           const specs = outcome.plan.children
@@ -1008,6 +1173,10 @@ export class Store {
           this.event(task.id, EVENT.TASK_STATE, who, { to: 'tasked', from: [from], plan: true, children: childIds })
           if (outcome.artifact) this.recordDelivery(claim, outcome, who)
           return 'planned'
+        }
+        const versionProblems = checkDeliveryVersion(outcome.artifact ?? { kind: 'none' }, outcome.checks)
+        if (versionProblems.length) {
+          return this.completeExecute(claim, task, { ...outcome, status: 'failed', notes: `delivery rejected: ${versionProblems.join('; ')}` }, who)
         }
         this.recordDelivery(claim, outcome, who, { rollUp: true })
         // the step completed: its resume checkpoint is obsolete, and the new
@@ -1047,14 +1216,86 @@ export class Store {
     }
   }
 
+  /** Handoff problems of a plan's children, one line per incomplete child; empty when every child is complete. */
+  private planHandoffProblems(task: Task, children: readonly TaskSpecInput[]): string[] {
+    const resolveRef = this.sourceCriteria(task.id)
+    const problems: string[] = []
+    for (const child of children) {
+      const parsed = TaskSpecInputSchema.parse({ ...child, project: child.project ?? task.project })
+      const { criteria, unresolved } = normalizeCriteria(parsed.acceptanceCriteria, [], resolveRef)
+      const gaps = assessHandoff({ ...parsed, acceptanceCriteria: criteria }, parsed.role ? 'execute' : 'plan', {
+        // a child's deps are wired from dependsOn after creation; plain deps must exist already
+        depExists: (d) => this.getTask(d) !== undefined,
+      })
+      const lines = [
+        ...unresolved.map((r) => `acceptanceCriteria: unknown source criterion ${r}`),
+        ...gaps.map((g) => `${g.field}: ${g.message}`),
+      ]
+      if (lines.length) problems.push(`'${parsed.title}': ${lines.join('; ')}`)
+    }
+    return problems
+  }
+
+  /** A plan with an incomplete child: nothing is created; the planning attempt fails and retries (or fails finally). */
+  private rejectPlan(claim: Claim, task: Task, who: string, problems: string[]): string {
+    const notes = `plan rejected, handoff incomplete for ${problems.join(' | ')}`
+    this.appendNote(task.id, who, notes)
+    if (claim.attempt >= task.maxAttempts) {
+      this.setState(task.id, 'failed', who, 'executing', { reason: 'plan_rejected' }, { blockedReason: notes })
+      return 'failed'
+    }
+    this.setState(task.id, 'planning', who, 'executing', { reason: 'plan_rejected', retry: true }, { runAfter: this.backoffFor(claim.attempt) })
+    return 'plan_rejected'
+  }
+
+  /** The exact version under verification, and why it is stale (if it is). */
+  private verificationSubject(task: Task): { subject: VerificationSubject | null; stale: string | null } {
+    const delivery = this.latestDelivery(task.id)
+    if (!delivery) return { subject: null, stale: 'there is no delivery to verify' }
+    const content = delivery.artifact.content
+    const subject: VerificationSubject = {
+      deliveryId: delivery.id,
+      revision: delivery.revision,
+      attempt: delivery.attempt,
+      kind: delivery.artifact.kind,
+      contentSha256: content !== undefined ? createHash('sha256').update(content).digest('hex') : null,
+      commit: delivery.artifact.kind === 'git' ? (delivery.artifact.commit ?? null) : null,
+      checks: delivery.artifact.kind === 'git' ? delivery.checks : [],
+    }
+    // A material (spec) revision after the delivery makes it evidence of a dead spec.
+    const later = this.db
+      .prepare(`SELECT revision FROM task_revisions WHERE task_id = ? AND revision > ? AND kind = 'spec' LIMIT 1`)
+      .get(task.id, delivery.revision) as { revision: number } | undefined
+    return { subject, stale: later ? `delivery ${delivery.id} is stale: it predates spec revision ${later.revision}` : null }
+  }
+
   private completeVerify(claim: Claim, task: Task, outcome: ParsedWorkerOutcome, who: string): string {
     const from: TaskState = 'verifying'
     const verification = outcome.verification
     if (outcome.status === 'delivered' && verification) {
-      const delivery = this.latestDelivery(task.id)
+      // The verification counts only as evidence about THIS delivery against
+      // THESE recorded criteria: one result with evidence per criterion, no
+      // invented criteria, nothing stale.
+      const { subject, stale } = this.verificationSubject(task)
+      const { problems, matched } = checkVerification(task.acceptanceCriteria, verification.criteria, verification.verdict)
+      if (stale) problems.unshift(stale)
+      if (problems.length) {
+        this.appendNote(task.id, who, `verification not accepted: ${problems.join('; ')}`)
+        return this.verifyRetry(task, who, from)
+      }
       this.db
-        .prepare(`INSERT INTO verifications(id, task_id, delivery_id, verdict, criteria, evidence, created_by, created_at) VALUES(?,?,?,?,?,?,?,?)`)
-        .run(newId('v'), task.id, delivery?.id ?? null, verification.verdict, J.str(verification.criteria), verification.evidence ?? null, who, nowIso())
+        .prepare(`INSERT INTO verifications(id, task_id, delivery_id, verdict, criteria, evidence, created_by, created_at, subject) VALUES(?,?,?,?,?,?,?,?,?)`)
+        .run(
+          newId('v'),
+          task.id,
+          subject!.deliveryId,
+          verification.verdict,
+          J.str(matched.map(({ id, criterion, status, evidence }) => ({ id, criterion, status, evidence }))),
+          verification.evidence ?? null,
+          who,
+          nowIso(),
+          J.str(subject)
+        )
       this.event(task.id, EVENT.VERIFICATION_RECORDED, who, { verdict: verification.verdict })
       if (verification.verdict === 'pass') {
         this.db.prepare(`DELETE FROM checkpoints WHERE task_id = ? AND step = 'verify'`).run(task.id)
@@ -1072,9 +1313,16 @@ export class Store {
       this.setState(task.id, 'blocked', who, from, {}, { blockedReason: outcome.blocker?.reason ?? 'verification blocked' })
       return 'blocked'
     }
-    // failed / anything else: the verification attempt did not conclude.
-    // Capped and backed off like execute retries — without a cap, a verifier
-    // whose runner deterministically errors would hot-loop the task forever.
+    return this.verifyRetry(task, who, from)
+  }
+
+  /**
+   * The verification attempt did not conclude (failed runner, or a result
+   * that cannot count). Capped and backed off like execute retries — without
+   * a cap, a verifier whose runner deterministically errors would hot-loop
+   * the task forever.
+   */
+  private verifyRetry(task: Task, who: string, from: TaskState): string {
     if (task.verifyAttempts >= task.maxAttempts) {
       this.setState(
         task.id,
@@ -1217,6 +1465,7 @@ export class Store {
       deliveryId: (r.delivery_id as string | null) ?? null,
       verdict: r.verdict as 'pass' | 'fail',
       criteria: J.parse(r.criteria as string, []),
+      subject: J.parse(r.subject as string | null, null),
       evidence: (r.evidence as string | null) ?? null,
       createdBy: r.created_by as string,
       createdAt: r.created_at as string,

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { Store, type Task } from '../src/index.ts'
-import { clearRunAfter, expectOk, fullSpec } from './helpers.ts'
+import { clearRunAfter, expectOk, fullSpec, ANY_VERSION } from './helpers.ts'
 
 let store: Store
 
@@ -13,10 +13,21 @@ afterEach(() => {
 })
 
 const text = (summary: string, content: string) => ({ status: 'delivered' as const, artifact: { kind: 'text' as const, summary, content } })
-const verdict = (v: 'pass' | 'fail') => ({ status: 'delivered' as const, verification: { verdict: v, criteria: [] } })
+/** One result per recorded criterion; a fail verdict fails the last one. */
+const verdict = (task: Task, v: 'pass' | 'fail') => ({
+  status: 'delivered' as const,
+  verification: {
+    verdict: v,
+    criteria: task.acceptanceCriteria.map((c, i, all) => ({
+      id: c.id,
+      status: v === 'fail' && i === all.length - 1 ? ('fail' as const) : ('pass' as const),
+      evidence: `checked ${c.id}`,
+    })),
+  },
+})
 
 function claim(task: Task, agentId: string) {
-  const asg = store.claimNext({ agentId, roles: ['planner', 'implementer', 'verifier'], taskId: task.id })
+  const asg = store.claimNext({ roleVersions: ANY_VERSION, agentId, roles: ['planner', 'implementer', 'verifier'], taskId: task.id })
   if (!asg) throw new Error(`no claim on ${task.title}`)
   return asg.claim.token
 }
@@ -39,7 +50,7 @@ function deliverAndVerify(task: Task, content: string, outcome: 'pass' | 'fail' 
   if (store.getTask(task.id)!.state === 'tasked') store.transition(task.id, ['tasked'], 'ready', 'test')
   clearRunAfter(store, task.id)
   expectOk(store.completeStep(claim(task, 'agent:w'), text(`${task.title} v`, content)))
-  expectOk(store.completeStep(claim(task, 'agent:v'), verdict(outcome)))
+  expectOk(store.completeStep(claim(task, 'agent:v'), verdict(task, outcome)))
 }
 
 describe('a parent delivery links to the exact verified versions of its planned children', () => {
@@ -75,7 +86,7 @@ describe('a parent delivery links to the exact verified versions of its planned 
     expectOk(
       store.completeStep(claim(task, 'agent:w'), {
         status: 'delivered',
-        artifact: { kind: 'text', summary: 's', links: [forged] },
+        artifact: { kind: 'text', summary: 's', content: 'c', links: [forged] },
       })
     )
     expect(store.latestDelivery(task.id)!.artifact.links).toBeUndefined()

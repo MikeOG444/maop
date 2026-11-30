@@ -25,7 +25,7 @@
 import { fileURLToPath } from 'node:url'
 import { serve } from '@hono/node-server'
 import type { Catalog } from '@maop/catalog'
-import { explainWaiting, workerClaimant, type MaopConfig, type Store, type Task } from '@maop/core'
+import { describeGaps, explainWaiting, workerClaimant, type MaopConfig, type Store, type Task } from '@maop/core'
 import { createApp } from './api.ts'
 import { WorkerPool } from './pool.ts'
 
@@ -68,18 +68,22 @@ export class Orchestrator {
     // a. expire stale claims; tasks requeue with their checkpoints preserved
     store.reapExpiredClaims(ACTOR)
 
+    // a2. the handoff contract (core/handoff.ts): hold queued work whose
+    // handoff is incomplete before any worker can claim it, and block
+    // delivered work with no recorded criteria until its owner confirms them
+    store.holdIncompleteHandoffs(ACTOR)
+
     // b. intake: tasks only leave via revise; record once what is missing
     for (const task of store.listTasks({ state: 'intake' })) {
       if (this.notedIntake.has(task.id)) continue
       this.notedIntake.add(task.id)
-      const missing: string[] = []
-      if (task.title.trim() === '') missing.push('title')
-      if (task.outcome.trim() === '') missing.push('outcome')
-      if (task.owner.trim() === '') missing.push('owner')
+      const gaps = store.handoffGaps(task)
       store.appendNote(
         task.id,
         ACTOR,
-        `In intake: missing ${missing.join(', ') || 'required fields'}. Revise the task to make it dispatchable.`
+        gaps.length
+          ? `In intake: ${describeGaps(gaps)}. ${gaps[0]!.resolver} can resolve it. Next: ${gaps[0]!.nextAction}`
+          : `In intake: the handoff is complete; release it with 'maop task revise ${task.id}'.`
       )
     }
 

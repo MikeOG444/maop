@@ -30,3 +30,16 @@ the only source of truth; do not research or invent behavior.
 
 Every deliverable is Markdown text returned inline. No code, files,
 repositories, or web research are needed.
+
+## Scope
+
+Documentation only: three Markdown deliverables returned inline. No code,
+files, repositories, or web research. The product facts above are the only
+source of truth.
+
+## Acceptance criteria
+
+- The command reference is a Markdown table with exactly one row each for `tidy scan <dir>`, `tidy move <dir> --to <archive>` and `tidy undo`, giving what each does and the flags it accepts.
+- The troubleshooting FAQ has at least three questions and answers that together cover skipped hidden files, name clashes in the archive, and the one-level undo limit.
+- The quickstart page is at most 300 words, shows a safe first run (scan, then `move --dry-run`, then move), and refers the reader to the command reference and the FAQ by their section headings.
+- Every behavioral statement in all three deliverables is traceable to the product facts above.

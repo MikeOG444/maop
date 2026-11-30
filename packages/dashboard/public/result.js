@@ -52,6 +52,12 @@ function copyRow(label, cmd) {
   return `<div class="res-cmd"><span class="muted">${esc(label)}</span><code>${esc(cmd)}</code><button type="button" class="ghost" data-copy="${esc(cmd)}">Copy</button></div>`
 }
 
+/** The integration checkout MAOP rebuilds on each attempt (exported for tests). */
+export const REBUILT_LABEL = 'rebuilt by MAOP on each attempt — don’t edit here'
+export function isRebuiltWorkspace(path) {
+  return typeof path === 'string' && /\.integrate\/?$/.test(path)
+}
+
 function viewHtml({ view: v, diff, open }) {
   const head = `<h2 id="code-h">Code result</h2>`
   if (v.status === 'inline') return `${head}<div class="muted">${esc(v.message)}</div>`
@@ -67,7 +73,7 @@ function viewHtml({ view: v, diff, open }) {
     ['Base', v.base ? `${v.base.branch ?? '(detached)'} @ ${v.base.commit.slice(0, 12)}` : null],
     ['Commit', v.commit ? `${v.commit.slice(0, 12)}${v.hubBranch ? ` · MAOP branch ${v.hubBranch}` : ''}` : null],
     ['Published as', v.published?.branch ?? null],
-    ['Workspace', v.workspace],
+    ['Workspace', v.workspace ? `${v.workspace}${isRebuiltWorkspace(v.workspace) ? ` (${REBUILT_LABEL})` : ''}` : null],
   ].filter(([, x]) => x)
   const facts = rows.length
     ? `<dl class="res-facts">${rows.map(([k, x]) => `<dt>${esc(k)}</dt><dd class="mono">${esc(x)}</dd>`).join('')}</dl>`
@@ -97,6 +103,7 @@ function viewHtml({ view: v, diff, open }) {
     copyRow('diff', v.commands.diff),
     copyRow('log', v.commands.log),
     copyRow('open', v.commands.open),
+    v.commands.open && isRebuiltWorkspace(v.workspace) ? `<div class="muted">That folder is ${esc(REBUILT_LABEL)}: to change the result, revise a task instead.</div>` : '',
   ].join('')
   const canAct = v.status === 'published'
   const actions = canAct

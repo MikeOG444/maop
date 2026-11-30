@@ -52,6 +52,8 @@ it('shows where the result is and posts merge only when the owner clicks it', as
   expect(el.textContent).toContain('main @ bbbbbbbbbbbb')
   expect(el.textContent).toContain('git -C /repo switch maop/greeting-abc123')
   expect(el.textContent).toContain('code /ws/t_root.integrate')
+  // the integration checkout is MAOP's own: the owner is told not to edit it
+  expect(el.textContent).toContain('/ws/t_root.integrate (rebuilt by MAOP on each attempt — don’t edit here)')
   expect(el.querySelector('[data-result-action="push"]').disabled).toBe(true) // no remote yet
   expect(posts).toEqual([])
   el.querySelector('[data-result-action="merge"]').click()

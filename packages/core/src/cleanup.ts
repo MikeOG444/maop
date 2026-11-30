@@ -412,7 +412,7 @@ async function safeStores(ctx: CleanupContext, project: Project | undefined, ext
   return dirs
 }
 
-type Tip = { sha: string; ref: string }
+export type Tip = { sha: string; ref: string }
 type CommitCheck =
   | { kind: 'safe'; rescue: Tip[] }
   | { kind: 'unique'; commits: Tip[] }
@@ -468,6 +468,63 @@ async function uncommittedCount(gitDir: string, path: string): Promise<number | 
 }
 
 /**
+ * Every commit a repository holds that could be someone's work: each ref tip
+ * (branches, tags, stash, notes, other remotes — not refs/remotes/origin/*,
+ * which only mirrors the source it was cloned from), HEAD, recent reflog
+ * entries, and the given delivery commits it has. Too many to check: error.
+ */
+export async function repoTips(gitDir: string, deliveryCommits: string[] = []): Promise<{ tips: Tip[] } | { error: string }> {
+  const tips: Tip[] = []
+  const add = (sha: string, ref: string) => {
+    if (sha && !tips.some((t) => t.sha === sha)) tips.push({ sha, ref })
+  }
+  let refCount = 0
+  try {
+    // every ref (branches, tags, stash, notes, other remotes) — not
+    // refs/remotes/origin/*, which only mirrors the source it was cloned from
+    const out = await git(['--git-dir', gitDir, 'for-each-ref', '--format=%(objectname) %(refname) %(*objectname)'])
+    for (const line of out.split('\n')) {
+      const [sha, ref, peeled] = line.trim().split(' ')
+      if (!sha || !ref || ref.startsWith('refs/remotes/origin/')) continue
+      refCount++
+      add(peeled || sha, ref) // an annotated tag counts by its commit
+    }
+  } catch {
+    // a repository whose refs cannot be read might still hold objects: keep it
+    return { error: 'its refs could not be read' }
+  }
+  if (refCount > MAX_TIPS) return { error: `it has ${refCount} refs, more than the ${MAX_TIPS} cleanup checks` }
+  try {
+    const head = (await git(['--git-dir', gitDir, 'rev-parse', '--verify', '-q', 'HEAD^{commit}'])).trim()
+    if (head) add(head, 'HEAD')
+  } catch {
+    /* unborn HEAD: nothing committed there */
+  }
+  try {
+    // recent reflog entries: a reset-away commit, older stash entries
+    const out = await git(['--git-dir', gitDir, 'log', '--walk-reflogs', '--all', '--format=%H %gD', '-n', String(MAX_REFLOG + 1)])
+    const lines = out.split('\n').filter(Boolean)
+    if (lines.length > MAX_REFLOG) return { error: `its reflog has more than the ${MAX_REFLOG} entries cleanup checks` }
+    for (const line of lines) {
+      const [sha, sel] = line.trim().split(' ')
+      if (sha && !sel?.startsWith('refs/remotes/origin/')) add(sha, sel ? `reflog ${sel}` : 'reflog')
+    }
+  } catch {
+    /* no reflogs */
+  }
+  for (const sha of deliveryCommits) {
+    if (tips.some((t) => t.sha.startsWith(sha) || sha.startsWith(t.sha))) continue
+    try {
+      const full = (await git(['--git-dir', gitDir, 'rev-parse', '--verify', '-q', `${sha}^{commit}`])).trim()
+      if (full) add(full, 'delivery')
+    } catch {
+      /* not in this workspace */
+    }
+  }
+  return { tips }
+}
+
+/**
  * Does this workspace hold a commit not reachable anywhere safe? A directory
  * that is not a readable repository (plain dir, half-clone, broken .git)
  * holds no readable commits. Git is always run with an explicit --git-dir,
@@ -489,53 +546,9 @@ async function checkWorkspaceCommits(
     if (n === null) return { kind: 'error', reason: 'its uncommitted changes could not be read' }
     if (n > 0) return { kind: 'dirty', count: n }
   }
-  const tips: Tip[] = []
-  const add = (sha: string, ref: string) => {
-    if (sha && !tips.some((t) => t.sha === sha)) tips.push({ sha, ref })
-  }
-  let refCount = 0
-  try {
-    // every ref (branches, tags, stash, notes, other remotes) — not
-    // refs/remotes/origin/*, which only mirrors the source it was cloned from
-    const out = await git(['--git-dir', gitDir, 'for-each-ref', '--format=%(objectname) %(refname) %(*objectname)'])
-    for (const line of out.split('\n')) {
-      const [sha, ref, peeled] = line.trim().split(' ')
-      if (!sha || !ref || ref.startsWith('refs/remotes/origin/')) continue
-      refCount++
-      add(peeled || sha, ref) // an annotated tag counts by its commit
-    }
-  } catch {
-    // a repository whose refs cannot be read might still hold objects: keep it
-    return { kind: 'error', reason: 'its refs could not be read' }
-  }
-  if (refCount > MAX_TIPS) return { kind: 'error', reason: `it has ${refCount} refs, more than the ${MAX_TIPS} cleanup checks` }
-  try {
-    const head = (await git(['--git-dir', gitDir, 'rev-parse', '--verify', '-q', 'HEAD^{commit}'])).trim()
-    if (head) add(head, 'HEAD')
-  } catch {
-    /* unborn HEAD: nothing committed there */
-  }
-  try {
-    // recent reflog entries: a reset-away commit, older stash entries
-    const out = await git(['--git-dir', gitDir, 'log', '--walk-reflogs', '--all', '--format=%H %gd', '-n', String(MAX_REFLOG + 1)])
-    const lines = out.split('\n').filter(Boolean)
-    if (lines.length > MAX_REFLOG) return { kind: 'error', reason: `its reflog has more than the ${MAX_REFLOG} entries cleanup checks` }
-    for (const line of lines) {
-      const [sha, sel] = line.trim().split(' ')
-      if (sha && !sel?.startsWith('refs/remotes/origin/')) add(sha, sel ? `reflog ${sel}` : 'reflog')
-    }
-  } catch {
-    /* no reflogs */
-  }
-  for (const sha of deliveryCommits) {
-    if (tips.some((t) => t.sha.startsWith(sha) || sha.startsWith(t.sha))) continue
-    try {
-      const full = (await git(['--git-dir', gitDir, 'rev-parse', '--verify', '-q', `${sha}^{commit}`])).trim()
-      if (full) add(full, 'delivery')
-    } catch {
-      /* not in this workspace */
-    }
-  }
+  const collected = await repoTips(gitDir, deliveryCommits)
+  if ('error' in collected) return { kind: 'error', reason: collected.error }
+  const tips = collected.tips
   let pending = tips
   for (const s of stores) {
     if (!pending.length) break

@@ -342,6 +342,12 @@ describe('a merge conflict keeps the parent open and asks the owner', () => {
     await orch.delivery.tick()
     expect(store.listEvents({ taskId: root.id, limit: 1000 }).filter((e) => e.type === 'integration.conflict')).toHaveLength(2)
     expect(state(root.id)).toBe('blocked')
+    // the lifecycle edges of state-machine.md #12g / #12h, by the integrator, with their reasons
+    const moves = store
+      .listEvents({ taskId: root.id, limit: 1000 })
+      .filter((e) => e.type === 'task.state' && e.actor === 'maop:integrator')
+      .map((e) => `${(e.data['from'] as string[] | string | undefined)?.toString()}→${e.data['to'] as string}:${e.data['reason'] as string}`)
+    expect(moves).toEqual(['tasked→blocked:integration_conflict', 'blocked→tasked:integration_retry', 'tasked→blocked:integration_conflict'])
     expect(store.listDecisions({ taskId: root.id, status: 'pending' })).toHaveLength(1)
 
     // replanning moves the parent on: the open question is withdrawn from Needs you

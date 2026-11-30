@@ -18,13 +18,18 @@
  *   refs/maop/commits/<sha>       every delivered or integrated commit, kept
  *                                 reachable whatever happens to branches
  *   refs/maop/base/<rootId>       each tree's pinned base
+ *   refs/maop/rescue/<dir>/<n>    commits saved from a workspace MAOP was
+ *                                 about to rebuild or re-point (never lost)
  */
 import { execFile } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, appendFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import {
   PREREQUISITE_CONFLICT,
+  reachableIn,
+  repoTips,
+  rescueIntoHub,
   slugify,
   type BaseRef,
   type IntegrationPlan,
@@ -96,6 +101,54 @@ async function isWorkingTreeRoot(dir: string): Promise<boolean> {
   } catch {
     return false
   }
+}
+
+function realOr(p: string): string {
+  try {
+    return realpathSync(p)
+  } catch {
+    return resolve(p)
+  }
+}
+
+/** True when the clone at `dir` has `hub` as its origin (paths compared by realpath; file:// and relative URLs resolved). */
+async function originIsHub(dir: string, hub: string): Promise<boolean> {
+  let url: string
+  try {
+    url = (await git(['remote', 'get-url', 'origin'], dir)).trim()
+  } catch {
+    return false
+  }
+  if (!url) return false
+  const local = url.replace(/^file:\/\//, '')
+  if (/^[\w.+-]+:\/\//.test(local) || /^[\w.-]+@[\w.-]+:/.test(local)) return false // a network remote is never the hub
+  return realOr(isAbsolute(local) ? local : resolve(dir, local)) === realOr(hub)
+}
+
+/**
+ * Save every commit of the repository at `dir` that the hub cannot reach —
+ * branch tips, tags, stash, HEAD, recent reflog, and (when `withDirty`) a
+ * snapshot of uncommitted tracked changes — into the hub under
+ * refs/maop/rescue/<name>/<n>. Returns the refs written (empty: nothing was
+ * at risk). Throws when it cannot make them safe, so the caller keeps `dir`.
+ */
+export async function rescueToHub(dir: string, hub: string, name: string, opts: { withDirty?: boolean } = {}): Promise<string[]> {
+  const gitDir = (await git(['rev-parse', '--absolute-git-dir'], dir)).trim()
+  const collected = await repoTips(gitDir)
+  if ('error' in collected) throw new Error(`cannot check ${dir} for unsaved commits: ${collected.error}`)
+  const shas = collected.tips.map((t) => t.sha)
+  if (opts.withDirty) {
+    // a commit object capturing uncommitted tracked changes; touches nothing
+    const snap = await git(['stash', 'create', 'maop: uncommitted changes before rebuild'], dir).then((o) => o.trim()).catch(() => '')
+    if (snap && !shas.includes(snap)) shas.push(snap)
+  }
+  const safe = await reachableIn(hub, shas)
+  const unsaved = shas.filter((s) => !safe.has(s))
+  if (!unsaved.length) return []
+  const refs = await rescueIntoHub(gitDir, hub, name, unsaved)
+  const now = await reachableIn(hub, unsaved)
+  if (unsaved.some((s) => !now.has(s))) throw new Error(`could not save the commits of ${dir} into the project hub`)
+  return refs
 }
 
 /** Retry a git call that can race another process on the same repository (ref locks). */
@@ -259,16 +312,25 @@ export async function prepareProjectWorkspace(
   const dir = join(config.workspacesDir, task.id)
   const branch = task.scope.branch ?? `task/${task.id}`
 
+  const adoptNotes: string[] = []
   if (existsSync(dir)) {
-    let fromHub = false
-    if (await isWorkingTreeRoot(dir)) {
-      try {
-        fromHub = realpathSync((await git(['remote', 'get-url', 'origin'], dir)).trim()) === realpathSync(hub)
-      } catch {
-        fromHub = false
-      }
+    if (!(await isWorkingTreeRoot(dir))) {
+      rmSync(dir, { recursive: true, force: true }) // not a repository: nothing committed to lose
+    } else if (!(await originIsHub(dir, hub))) {
+      // A valid clone of something else (a pre-hub workspace, or a moved
+      // workspaces folder): never delete it. Save what the hub lacks under
+      // refs/maop/rescue/<taskId>/…, then point it at the hub and carry on.
+      const previous = await git(['remote', 'get-url', 'origin'], dir).then((o) => o.trim()).catch(() => '')
+      const refs = await rescueToHub(dir, hub, task.id)
+      if (previous) await git(['remote', 'set-url', 'origin', hub], dir)
+      else await git(['remote', 'add', 'origin', hub], dir)
+      await withRetry(() => git(['fetch', '--quiet', '--no-tags', 'origin'], dir))
+      const msg =
+        `The existing workspace ${dir} was a clone of ${previous || 'no remote'}, not the project hub; MAOP re-pointed it at the hub instead of rebuilding it` +
+        (refs.length ? ` and saved ${refs.length} commit(s) it held into the hub as ${refs.join(', ')}.` : '; it held no commits the hub lacked.')
+      store.appendNote(task.id, opts.actor, msg)
+      adoptNotes.push(msg)
     }
-    if (!fromHub) rmSync(dir, { recursive: true, force: true })
   }
   if (!existsSync(dir)) {
     mkdirSync(config.workspacesDir, { recursive: true })
@@ -293,6 +355,7 @@ export async function prepareProjectWorkspace(
   const notes = [
     `Your workspace is a clone of MAOP's copy of the project repository (${project.path}), on branch ${branch}, started from base ${base.branch ? `${base.branch}@` : ''}${base.commit.slice(0, 12)}. Uncommitted changes in the owner's checkout are not visible here.`,
     'Commit your work on this branch and deliver the commit SHA (artifact kind "git"). Do not push, merge or switch branches: MAOP saves your commit, verifies it, and integrates it with the rest of the PRD.',
+    ...adoptNotes,
   ]
   // the outcome protocol directory, with no stale outcome from an earlier attempt
   mkdirSync(join(dir, '.maop'), { recursive: true })
@@ -347,8 +410,8 @@ export async function prepareProjectWorkspace(
 // ---------------------------------------------------------------------------
 
 export type IntegrationResult =
-  | { ok: true; commit: string; branch: string; merges: string[]; dir: string }
-  | { ok: false; conflict: { children: { taskId: string; title: string }[]; files: string[] }; dir: string }
+  | { ok: true; commit: string; branch: string; merges: string[]; dir: string; rescued: string[] }
+  | { ok: false; conflict: { children: { taskId: string; title: string }[]; files: string[] }; dir: string; rescued: string[] }
 
 export function integrationDir(config: Pick<MaopConfig, 'workspacesDir'>, parentId: string): string {
   return join(config.workspacesDir, `${parentId}.integrate`)
@@ -362,7 +425,10 @@ export function integrationBranch(parentId: string): string {
  * Build a parent's integration branch: from the base, merge every code
  * child's exact verified commit in plan order (a child already contained in
  * the branch, e.g. one built on its prerequisite, is skipped). Rebuilt from
- * scratch every time, so a crash mid-merge leaves nothing to recover. On
+ * scratch every time, so a crash mid-merge leaves nothing to recover; any
+ * commit (or uncommitted tracked change) someone made in the old checkout
+ * that the hub lacks is first saved under refs/maop/rescue/<parentId>.integrate/<n>
+ * and returned in `rescued`; if that fails the old checkout is kept. On
  * success the integrated commit is saved to the hub under the integration
  * branch before anything is recorded; a conflict aborts and names the
  * children whose changes meet in the conflicting files.
@@ -370,6 +436,8 @@ export function integrationBranch(parentId: string): string {
 export async function integrate(config: Pick<MaopConfig, 'workspacesDir'>, hub: string, plan: IntegrationPlan & { base: BaseRef }): Promise<IntegrationResult> {
   const dir = integrationDir(config, plan.parent.id)
   const branch = integrationBranch(plan.parent.id)
+  let rescued: string[] = []
+  if (existsSync(dir) && (await isWorkingTreeRoot(dir))) rescued = await rescueToHub(dir, hub, `${plan.parent.id}.integrate`, { withDirty: true })
   rmSync(dir, { recursive: true, force: true })
   mkdirSync(config.workspacesDir, { recursive: true })
   await git(['clone', '--quiet', '--no-checkout', hub, dir])
@@ -399,12 +467,12 @@ export async function integrate(config: Pick<MaopConfig, 'workspacesDir'>, hub: 
         if (files.some((f) => touched.has(f))) children.push({ taskId: m.taskId, title: m.title })
       }
       children.push({ taskId: part.taskId, title: part.title })
-      return { ok: false, conflict: { children, files }, dir }
+      return { ok: false, conflict: { children, files }, dir, rescued }
     }
   }
   const commit = (await revParse('HEAD', dir))!
   await saveToHub(dir, hub, commit, branch)
-  return { ok: true, commit, branch, merges, dir }
+  return { ok: true, commit, branch, merges, dir, rescued }
 }
 
 // ---------------------------------------------------------------------------
@@ -505,6 +573,59 @@ async function checkedOutAt(repo: string, branch: string): Promise<string | null
   return null
 }
 
+/**
+ * A worktree of `repo` in the middle of an operation on `branch` — a rebase
+ * or bisect of it (HEAD detached meanwhile), or a merge / cherry-pick /
+ * revert while it is checked out. Moving the branch then would be undone or
+ * tangled by the owner's next `--continue`.
+ */
+async function operationOn(repo: string, branch: string): Promise<{ worktree: string; op: string } | null> {
+  let out: string
+  try {
+    out = await git(['worktree', 'list', '--porcelain'], repo)
+  } catch {
+    return null
+  }
+  const full = `refs/heads/${branch}`
+  const read = (f: string) => {
+    try {
+      return readFileSync(f, 'utf8').trim()
+    } catch {
+      return null
+    }
+  }
+  const entries: { path: string; branch: string | null }[] = []
+  for (const line of out.split('\n')) {
+    if (line.startsWith('worktree ')) entries.push({ path: line.slice('worktree '.length), branch: null })
+    else if (line.startsWith('branch ') && entries.length) entries[entries.length - 1]!.branch = line.slice('branch '.length)
+  }
+  for (const e of entries) {
+    if (!existsSync(e.path)) continue
+    let gitDir: string
+    try {
+      gitDir = (await git(['rev-parse', '--absolute-git-dir'], e.path)).trim()
+    } catch {
+      continue
+    }
+    for (const d of ['rebase-merge', 'rebase-apply']) {
+      const head = read(join(gitDir, d, 'head-name'))
+      if (head === full) return { worktree: e.path, op: 'a rebase' }
+    }
+    const bisect = read(join(gitDir, 'BISECT_START'))
+    if (bisect !== null && (bisect === branch || bisect === full)) return { worktree: e.path, op: 'a bisect' }
+    if (e.branch === full) {
+      for (const [f, op] of [
+        ['MERGE_HEAD', 'a merge'],
+        ['CHERRY_PICK_HEAD', 'a cherry-pick'],
+        ['REVERT_HEAD', 'a revert'],
+      ] as const) {
+        if (existsSync(join(gitDir, f))) return { worktree: e.path, op }
+      }
+    }
+  }
+  return null
+}
+
 export type MergeOutcome =
   | { ok: true; branch: string; mergedAs: string; fastForward: boolean; alreadyMerged: boolean; updatedCheckout: string | null }
   | { ok: false; refused: string }
@@ -515,13 +636,22 @@ export type MergeOutcome =
  * Git can make with no conflicts (built with merge-tree, outside any working
  * tree). When the base branch is checked out, its working tree must be clean
  * and is then fast-forwarded to the new tip; any other branch is moved with a
- * compare-and-swap ref update. Refusals say why and change nothing.
+ * compare-and-swap ref update. A branch being rebased, bisected, merged,
+ * cherry-picked or reverted in any worktree is refused. Refusals say why and
+ * change nothing.
  */
 export async function mergeResult(repo: string, baseBranch: string, commit: string, message: string): Promise<MergeOutcome> {
   const tip = await revParse(`refs/heads/${baseBranch}`, repo)
   if (!tip) return { ok: false, refused: `the base branch ${baseBranch} does not exist in ${repo}` }
   if (!(await hasCommit(commit, repo))) return { ok: false, refused: `commit ${commit} is not in ${repo}; publish the result first` }
   if (await isAncestor(commit, tip, repo)) return { ok: true, branch: baseBranch, mergedAs: tip, fastForward: false, alreadyMerged: true, updatedCheckout: null }
+  const busy = await operationOn(repo, baseBranch)
+  if (busy) {
+    return {
+      ok: false,
+      refused: `${baseBranch} is in the middle of ${busy.op} in ${busy.worktree}. Finish or abort it first (${busy.op === 'a bisect' ? 'git bisect reset' : `git ${busy.op.slice(2)} --continue or --abort`}), then merge again.`,
+    }
+  }
   const wt = await checkedOutAt(repo, baseBranch)
   if (wt) {
     const dirty = (await git(['status', '--porcelain', '--untracked-files=no'], wt)).split('\n').filter(Boolean)

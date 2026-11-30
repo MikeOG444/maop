@@ -11,11 +11,15 @@
  * Collision rule: clone and create only ever write into a directory that does
  * not exist or is empty (create may also init a non-empty folder that is not
  * yet a repository: git init adds .git and leaves every existing file alone).
- * Nothing is ever overwritten. A failed clone/create removes only what it
- * made.
+ * Nothing is ever overwritten. A folder with a .git in any form that Git
+ * cannot read is refused as damaged-repo (never "initialized over"). A
+ * project may neither sit inside nor contain another project or MAOP itself.
+ * A failed clone/create removes only what it made: clones land in a temp
+ * sibling and are renamed into place; create claims the folder and its .git
+ * with non-recursive mkdirs, so a concurrent setup's work is never deleted.
  */
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
@@ -48,6 +52,9 @@ export interface SetupProblem {
     | 'not-repo-root'
     | 'path-exists'
     | 'already-a-repo'
+    | 'damaged-repo'
+    | 'contains-project'
+    | 'contains-maop'
     | 'inside-project'
     | 'inside-workspaces'
     | 'git-missing'
@@ -154,6 +161,22 @@ export function checkCloneUrl(url: string): string | null {
   return `"${u}" does not look like a repository URL (https://…, git@host:owner/repo, ssh://…, or a local path)`
 }
 
+/** `.git` present in any form (directory, gitfile, or a dangling symlink). */
+function hasDotGit(p: string): boolean {
+  try {
+    lstatSync(join(p, '.git'))
+    return true
+  } catch {
+    return false
+  }
+}
+
+const DAMAGED_HINT = 'the folder has a .git that Git cannot read (its history may still be inside). Check it with `git fsck` or repair it, then use Open; MAOP will not initialize over it'
+
+function damagedRepo(path: string): SetupProblem {
+  return { code: 'damaged-repo', message: `${path} has a .git that is not a readable Git repository`, hint: DAMAGED_HINT }
+}
+
 function dirState(p: string): 'missing' | 'empty' | 'nonempty' | 'file' {
   if (!existsSync(p)) return 'missing'
   if (!statSync(p).isDirectory()) return 'file'
@@ -207,6 +230,8 @@ export interface SetupContext {
   workspacesDir?: string
   /** Base for relative paths (default cwd). */
   cwd?: string
+  /** MAOP's own root (config.root): a project must never contain it. */
+  maopRoot?: string
 }
 
 /** The Projects folder setting, absolute, or null when the owner has not set one. */
@@ -283,13 +308,27 @@ export async function previewProjectSetup(ctx: SetupContext, input: SetupInput):
     existing = registry.getByPath(path)
     if (!existing) {
       const parent = registry.list({ includeArchived: true }).find((p) => p.path && path !== p.path && isInside(path!, p.path))
-      if (parent) problems.push({ code: 'inside-project', message: `${path} is inside project "${parent.name}" (${parent.path})`, hint: `open ${parent.path} instead` })
+      if (parent) problems.push({ code: 'inside-project', message: `${path} is inside project "${parent.name}" (${parent.path})`, hint: input.mode === 'open' ? `open ${parent.path} instead` : `choose a folder outside ${parent.path}` })
+      // nor contain one (create would git init around it)
+      if (input.mode !== 'open') {
+        const child = registry.list({ includeArchived: true }).find((p) => p.path && path !== p.path && isInside(p.path, path!))
+        if (child) problems.push({ code: 'contains-project', message: `${path} contains project "${child.name}" (${child.path})`, hint: 'choose a folder that does not contain another project' })
+      }
     }
+    // a project must never contain MAOP itself (its root, config or workspaces)
+    const maopRoot = ctx.maopRoot ? real(ctx.maopRoot) : null
+    const containsMaop =
+      (maopRoot && isInside(maopRoot, path)) ||
+      (ctx.workspacesDir && isInside(real(ctx.workspacesDir), path) && !isInside(path, real(ctx.workspacesDir))) ||
+      existsSync(join(path, 'maop.config.json')) ||
+      existsSync(join(path, '.maop', 'maop.db'))
+    if (containsMaop) problems.push({ code: 'contains-maop', message: `${path} contains MAOP's own folder (its configuration, state or workspaces)`, hint: 'choose a folder that does not contain MAOP' })
 
     if (input.mode === 'open') {
       repo = await repoStatus(path)
       if (!repo.exists) problems.push({ code: 'path-not-found', message: `${path} does not exist`, hint: 'check the path, or use New to create a project there' })
       else if (!statSync(path).isDirectory()) problems.push({ code: 'not-a-directory', message: `${path} is not a folder` })
+      else if (!repo.isRepo && hasDotGit(path)) problems.push(damagedRepo(path))
       else if (!repo.toplevel) problems.push({ code: 'not-a-repo', message: `${path} is not a Git repository`, hint: 'use New with this folder to initialize Git in place (existing files are left as they are)' })
       else if (!repo.isRepo) problems.push({ code: 'not-repo-root', message: `${path} is inside the repository at ${repo.toplevel}`, hint: `open ${repo.toplevel} instead` })
       else {
@@ -303,8 +342,11 @@ export async function previewProjectSetup(ctx: SetupContext, input: SetupInput):
       if (st === 'file') problems.push({ code: 'path-exists', message: `${path} is a file` })
       else if (st === 'nonempty') {
         const r = await repoStatus(path)
-        if (input.mode === 'create' && !r.toplevel) {
-          actions.push(`Initialize Git in ${path} (its existing files are left untracked)`)
+        if (input.mode === 'create' && !r.isRepo && hasDotGit(path)) {
+          problems.push(damagedRepo(path))
+        } else if (input.mode === 'create' && !r.toplevel) {
+          const n = readdirSync(path).filter((f) => f !== '.DS_Store').length
+          actions.push(`Initialize Git in ${path} and make an initial empty commit; your ${n} existing file(s) stay untracked`)
           warnings.push(`${path} already has files. They are left exactly as they are and stay untracked until you commit them.`)
         } else if (input.mode === 'create') {
           problems.push({ code: r.isRepo ? 'already-a-repo' : 'not-repo-root', message: r.isRepo ? `${path} is already a Git repository` : `${path} is inside the repository at ${r.toplevel}`, hint: r.isRepo ? 'use Open for an existing repository' : undefined })
@@ -376,17 +418,23 @@ export async function setupProject(ctx: SetupContext, input: SetupInput, actor: 
   if (!preview.ok || !preview.path) throw new ProjectSetupError(preview)
   if (preview.existing) return { project: preview.existing, preview, created: false }
   const path = preview.path
-  const before = dirState(path)
-  // remove only what this call made: the folder itself if it did not exist,
-  // or just .git when we initialized inside an existing folder
+  // Remove only what this call made, never something already there or made
+  // concurrently: every path below is claimed atomically (a fresh temp dir,
+  // a non-recursive mkdir) before anything is written into it.
+  let tmp: string | null = null // clone: the temp sibling cloned into
+  let madeDir = false // create: this call created the project folder
+  let madeGit = false // create: this call created path/.git
   const cleanup = () => {
     try {
-      if (before === 'missing') rmSync(path, { recursive: true, force: true })
-      else if (input.mode === 'create') rmSync(join(path, '.git'), { recursive: true, force: true })
-      else if (before === 'empty') for (const f of readdirSync(path)) rmSync(join(path, f), { recursive: true, force: true })
+      if (tmp) rmSync(tmp, { recursive: true, force: true })
+      if (madeDir) rmSync(path, { recursive: true, force: true })
+      else if (madeGit) rmSync(join(path, '.git'), { recursive: true, force: true })
     } catch {
       // best effort
     }
+  }
+  const refuse = (message: string): never => {
+    throw new ProjectSetupError({ ...preview, ok: false, actions: [], problems: [{ code: 'path-exists', message, hint: 'choose another destination' }] })
   }
   let remoteUrl: string | null = null
   try {
@@ -394,10 +442,27 @@ export async function setupProject(ctx: SetupContext, input: SetupInput, actor: 
       mkdirSync(dirname(path), { recursive: true })
       const url = input.url!.trim()
       const src = url.startsWith('~') || url.startsWith('.') ? expandPath(url, ctx.cwd) : url
-      await git(['clone', '--quiet', '--', src, path])
+      tmp = mkdtempSync(join(dirname(path), '.maop-clone-'))
+      await git(['clone', '--quiet', '--', src, tmp])
+      placeClone(tmp, path, refuse)
+      tmp = null
       remoteUrl = url
     } else if (input.mode === 'create') {
-      mkdirSync(path, { recursive: true })
+      mkdirSync(dirname(path), { recursive: true })
+      try {
+        mkdirSync(path)
+        madeDir = true
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
+        if (dirState(path) === 'file') refuse(`${path} is a file`)
+      }
+      try {
+        mkdirSync(join(path, '.git')) // claims .git: fails if anything is there, in any form
+        madeGit = true
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'EEXIST') refuse(`${path} gained a .git while setting up; nothing was changed`)
+        throw err
+      }
       try {
         await git(['init', '--quiet', '-b', 'main'], path)
       } catch {
@@ -411,12 +476,40 @@ export async function setupProject(ctx: SetupContext, input: SetupInput, actor: 
     }
   } catch (err) {
     if (input.mode !== 'open') cleanup()
+    if (err instanceof ProjectSetupError) throw err
     const p = { ...preview, ok: false, problems: [{ code: 'git-missing' as const, message: err instanceof Error ? err.message : String(err) }] }
     throw new ProjectSetupError(p)
   }
   const source = input.mode === 'open' ? 'opened' : input.mode === 'clone' ? 'cloned' : 'created'
   const project = ctx.registry.register({ id: preview.id, name: preview.name, path: real(path), source, remoteUrl }, actor)
   return { project, preview, created: true }
+}
+
+/**
+ * Move a finished clone into place. rename(2) replaces only a missing or
+ * empty directory, so a destination something else filled meanwhile is
+ * refused (the caller deletes only its temp clone). An "empty" destination
+ * holding just .DS_Store gets the clone's entries moved in one by one.
+ */
+function placeClone(tmp: string, path: string, refuse: (m: string) => never): void {
+  try {
+    renameSync(tmp, path)
+    return
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code
+    if (code !== 'ENOTEMPTY' && code !== 'EEXIST' && code !== 'ENOTDIR') throw err
+  }
+  if (dirState(path) !== 'empty') refuse(`${path} is no longer empty; nothing was overwritten`)
+  const moved: string[] = []
+  for (const f of readdirSync(tmp)) {
+    if (existsSync(join(path, f))) {
+      for (const m of moved) renameSync(join(path, m), join(tmp, m))
+      refuse(`${path} is no longer empty; nothing was overwritten`)
+    }
+    renameSync(join(tmp, f), join(path, f))
+    moved.push(f)
+  }
+  rmSync(tmp, { recursive: true, force: true })
 }
 
 /** The path separator-safe display form of a path under the home directory (~/…). */

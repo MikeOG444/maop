@@ -37,7 +37,7 @@ function printView(v: ResultView, withDiff: boolean): void {
     console.log(`  conflict:  ${v.conflict.children.map((c) => `'${c.title}' (${c.taskId})`).join(', ')} in ${v.conflict.files.join(', ')}`)
     if (v.conflict.decisionId) console.log(`  decide:    maop decide ${v.conflict.decisionId} approve   ${dim('(retry the integration)')}`)
   }
-  if (v.workspace) console.log(`  workspace: ${v.workspace}`)
+  if (v.workspace) console.log(`  workspace: ${v.workspace}${/\.integrate\/?$/.test(v.workspace) ? dim(' (rebuilt by MAOP on each attempt — don’t edit here)') : ''}`)
   if (v.remotes.length) console.log(`  remotes:   ${v.remotes.map((r) => `${r.name} ${r.url}`).join(', ')}`)
   if (v.diff) console.log(`\n${v.diff.stat}`)
   const cmds = Object.entries(v.commands).filter(([, c]) => c)

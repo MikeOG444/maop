@@ -1,10 +1,10 @@
 /**
  * Cleanup, retention and storage over HTTP (the dashboard Storage view).
  *
- *   GET  /api/cleanup/preview?project&olderThan=30d|before=ISO&states=a,b&records=0&workers=1&workerAge=7d&workspaces=1
+ *   GET  /api/cleanup/preview?project&olderThan=30d|before=ISO&states=a,b&records=0&workers=1&workerAge=7d&workspaces=1&includePublished=1
  *   POST /api/cleanup/apply   { ...the same fields, vacuum?, by }  → recomputes, then deletes
  *   GET  /api/retention        → global default, per-project overrides, effective days, purge watermarks, last runs
- *   PUT  /api/retention        { days: number|null, project?, by }
+ *   PUT  /api/retention        { days?: number|null, project?, includePublished?: boolean, by }
  *   GET  /api/storage          → database (file + WAL) and workspace sizes per project
  *
  * Preview and apply share @maop/core cleanup.ts, so the dashboard, the CLI
@@ -62,6 +62,7 @@ export function cleanupInputFrom(get: Source): CleanupInput {
   const workerAge = str(get('workerAge'))
   if (workerAge) input.staleWorkerAgeMs = parseAge(workerAge)
   input.workspaces = flag(get('workspaces'), false)
+  input.includePublished = flag(get('includePublished'), false)
   if (flag(get('vacuum'), false)) input.vacuum = true
   return input
 }
@@ -121,10 +122,22 @@ export function mountCleanupApi(app: Hono, opts: CleanupApiOptions): void {
       return c.json({ error: 'request body must be a JSON object' }, 400)
     }
     if (typeof body.by !== 'string' || body.by === '') return c.json({ error: 'body must include by: string' }, 400)
-    if (body.days !== null && typeof body.days !== 'number') return c.json({ error: 'days must be a number of days, or null (off)' }, 400)
+    if (body.includePublished !== undefined && typeof body.includePublished !== 'boolean') return c.json({ error: 'includePublished must be a boolean' }, 400)
+    const daysGiven = body.days !== undefined || body.includePublished === undefined
+    if (daysGiven && body.days !== null && typeof body.days !== 'number') return c.json({ error: 'days must be a number of days, or null (off)' }, 400)
     if (body.project !== undefined && typeof body.project !== 'string') return c.json({ error: 'project must be a string' }, 400)
     try {
-      return c.json(setRetention(store, { days: body.days as number | null, project: body.project as string | undefined }, body.by))
+      return c.json(
+        setRetention(
+          store,
+          {
+            ...(daysGiven ? { days: body.days as number | null } : {}),
+            project: body.project as string | undefined,
+            ...(body.includePublished !== undefined ? { includePublished: body.includePublished as boolean } : {}),
+          },
+          body.by
+        )
+      )
     } catch (err) {
       return bad(c, err)
     }

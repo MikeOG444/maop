@@ -11,11 +11,19 @@
  *     (purge.ts) rescues — pending decisions, active claims, unresolved
  *     external actions, live children/dependents/supersession pointers, and
  *     deliveries linked by a surviving task's result;
- *   - a workspace holding the only copy of a commit: every branch tip and
- *     HEAD of the workspace, and every commit a delivery of its task
- *     recorded that the workspace holds, must already be in the project
+ *   - a workspace holding the only copy of a commit: every ref tip (branches,
+ *     tags, stash, other remotes — not refs/remotes/origin/*, which mirror
+ *     the source), HEAD, recent reflog entries, and every commit a delivery
+ *     of its task recorded, must be *reachable from a ref* of the project
  *     repository (project.path) or the project's MAOP hub
- *     (<workspacesDir>/_hub/<projectId>.git);
+ *     (<workspacesDir>/_hub/<projectId>.git). Mere existence as an object is
+ *     not enough (an unreachable object is garbage-collected). When the hub
+ *     exists, apply first saves the remaining tips into it under
+ *     refs/maop/rescue/<dirName>/<n>; without a hub the workspace is kept;
+ *   - a workspace with uncommitted changes (tracked or untracked, outside
+ *     .maop/), except MAOP's own rebuilt verify checkouts;
+ *   - a directory with no task record and no repository that is not empty:
+ *     it may be the owner's folder, not a MAOP workspace;
  *   - directories whose name starts with `_` or `.` (the hub lives there),
  *     anything that is not a plain directory, and any project's own checkout.
  *
@@ -27,7 +35,7 @@ import { existsSync, lstatSync, readdirSync, realpathSync, rmSync, statSync } fr
 import { isAbsolute, join, relative } from 'node:path'
 import { promisify } from 'node:util'
 import { newId, nowIso } from './ids.ts'
-import { PURGE_DEFAULT_STATES, purgedBeforeKey, validatePurgeStates } from './purge.ts'
+import { PURGE_DEFAULT_STATES, publishedResults, purgedBeforeKey, validatePurgeStates } from './purge.ts'
 import { SETTING, type Project } from './registry.ts'
 import type { Store } from './store.ts'
 import { EVENT, type PurgeResult, TERMINAL_STATES, type TaskState } from './types.ts'
@@ -38,6 +46,8 @@ const execFileP = promisify(execFile)
 const GIT_TIMEOUT_MS = 15_000
 /** More refs than this in one workspace: too many to check, so it is kept. */
 const MAX_TIPS = 200
+/** Reflog entries considered per workspace; a longer reflog keeps the workspace. */
+const MAX_REFLOG = 1000
 const DAY_MS = 86_400_000
 export const DEFAULT_CLEANUP_AGE_MS = 30 * DAY_MS
 
@@ -64,6 +74,8 @@ export interface CleanupInput {
   staleWorkerAgeMs?: number
   /** Workspace directories (default false). */
   workspaces?: boolean
+  /** Also forget PRD trees whose verified result was published (default false: they are kept). */
+  includePublished?: boolean
   /** Compute database and workspace sizes (default true). */
   sizes?: boolean
   /** Apply only: run VACUUM afterwards. */
@@ -93,7 +105,7 @@ export interface CleanupWorkspace {
   name: string
   path: string
   taskId: string | null
-  kind: 'execute' | 'verify'
+  kind: 'execute' | 'verify' | 'integrate'
   project: string | null
   bytes: number
   /** The task's last update, or the directory's mtime when its task is gone. */
@@ -104,6 +116,8 @@ export interface CleanupWorkspace {
   reason: string | null
   /** Commits only this workspace holds (why it is kept). */
   uniqueCommits?: { sha: string; ref: string }[]
+  /** Commits apply saves into the project's MAOP hub (refs/maop/rescue/…) before removing it. */
+  rescue?: { sha: string; ref: string }[]
 }
 
 export interface CleanupWorker {
@@ -134,6 +148,12 @@ export interface CleanupGroup {
   skipped: CleanupSkip[]
   workspaces: CleanupWorkspace[]
   reclaimableBytes: number
+  /**
+   * includePublished only: published results whose records this cleanup
+   * forgets. Their branches stay in the repository; MAOP just no longer
+   * knows about them (`maop result` will say "no task").
+   */
+  publishedForgotten: { id: string; title: string; branch: string | null }[]
 }
 
 export interface StorageSizes {
@@ -151,7 +171,7 @@ export interface CleanupPreview {
   cutoff: string
   states: TaskState[]
   project: string | null
-  include: { records: boolean; workers: boolean; workspaces: boolean }
+  include: { records: boolean; workers: boolean; workspaces: boolean; published: boolean }
   workerCutoff: string | null
   groups: CleanupGroup[]
   /** Rows per table the record purge would delete. */
@@ -176,6 +196,8 @@ export interface CleanupApplyResult {
   removedWorkspaces: { path: string; bytes: number }[]
   /** Workspaces the preview listed but apply re-checked and kept. */
   keptAtApply: { path: string; reason: string }[]
+  /** Commits saved into a project hub (refs/maop/rescue/…) before their workspace was removed. */
+  rescued: { path: string; refs: string[] }[]
   freedBytes: number
   vacuumed: boolean
 }
@@ -217,6 +239,17 @@ async function git(args: string[]): Promise<string> {
     env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
   })
   return stdout
+}
+
+/** git with `input` on stdin. */
+async function gitInput(args: string[], input: string): Promise<string> {
+  const p = execFileP('git', args, {
+    timeout: GIT_TIMEOUT_MS,
+    maxBuffer: 64 * 1024 * 1024,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' },
+  })
+  p.child.stdin?.end(input)
+  return (await p).stdout
 }
 
 async function gitOk(args: string[]): Promise<boolean> {
@@ -321,8 +354,13 @@ interface WorkspaceEntry {
   name: string
   path: string
   taskId: string
-  kind: 'execute' | 'verify'
+  kind: 'execute' | 'verify' | 'integrate'
 }
+
+const SUFFIX_KINDS: [string, 'verify' | 'integrate'][] = [
+  ['.verify', 'verify'],
+  ['.integrate', 'integrate'],
+]
 
 /** Candidate workspace directories: plain directories only, never `_*` or `.*`. */
 function listWorkspaceDirs(workspacesDir: string): WorkspaceEntry[] {
@@ -336,12 +374,12 @@ function listWorkspaceDirs(workspacesDir: string): WorkspaceEntry[] {
   for (const e of entries) {
     if (e.name.startsWith('_') || e.name.startsWith('.')) continue
     if (!e.isDirectory()) continue // symlinks and files are never touched
-    const verify = e.name.endsWith('.verify')
+    const suffix = SUFFIX_KINDS.find(([sfx]) => e.name.endsWith(sfx))
     out.push({
       name: e.name,
       path: join(workspacesDir, e.name),
-      taskId: verify ? e.name.slice(0, -'.verify'.length) : e.name,
-      kind: verify ? 'verify' : 'execute',
+      taskId: suffix ? e.name.slice(0, -suffix[0].length) : e.name,
+      kind: suffix ? suffix[1] : 'execute',
     })
   }
   return out.sort((a, b) => a.name.localeCompare(b.name))
@@ -374,52 +412,175 @@ async function safeStores(ctx: CleanupContext, project: Project | undefined, ext
   return dirs
 }
 
-type CommitCheck = { kind: 'safe' } | { kind: 'unique'; commits: { sha: string; ref: string }[] } | { kind: 'error'; reason: string }
+export type Tip = { sha: string; ref: string }
+type CommitCheck =
+  | { kind: 'safe'; rescue: Tip[] }
+  | { kind: 'unique'; commits: Tip[] }
+  | { kind: 'dirty'; count: number }
+  | { kind: 'error'; reason: string }
 
 /**
- * Does this workspace hold a commit found nowhere safe? A directory that is
- * not a readable repository (plain dir, half-clone, broken .git) holds no
- * commits and is safe to reclaim. Git is always run with an explicit
- * --git-dir, so an enclosing repository is never consulted.
+ * The subset of `shas` reachable from a ref (or HEAD) of `store` — not merely
+ * present as objects there. Two git calls per store, whatever the count.
  */
-async function checkWorkspaceCommits(path: string, deliveryCommits: string[], stores: string[]): Promise<CommitCheck> {
-  const gitDir = join(path, '.git')
-  if (!existsSync(gitDir)) return { kind: 'safe' }
-  if (!(await gitOk(['--git-dir', gitDir, 'rev-parse', '--git-dir']))) return { kind: 'safe' } // broken: nothing readable
-  const tips: { sha: string; ref: string }[] = []
+export async function reachableIn(store: string, shas: string[]): Promise<Set<string>> {
+  const out = new Set<string>()
+  if (!shas.length) return out
+  let present: string[]
   try {
-    const out = await git(['--git-dir', gitDir, 'for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads'])
+    const res = await gitInput(['--git-dir', store, 'cat-file', '--batch-check=%(objectname) %(objecttype)'], shas.join('\n') + '\n')
+    present = res
+      .split('\n')
+      .map((l) => l.trim().split(' '))
+      .filter(([sha, type]) => sha && type === 'commit')
+      .map(([sha]) => sha!)
+  } catch {
+    return out
+  }
+  if (!present.length) return out
+  let unreachable: Set<string>
+  try {
+    // commits reachable from the given tips but from no ref of the store; a
+    // tip reachable from a ref is never in this list
+    const res = await gitInput(['--git-dir', store, 'rev-list', '--not', '--all', '--stdin'], present.join('\n') + '\n')
+    unreachable = new Set(res.split('\n').map((l) => l.trim()).filter(Boolean))
+  } catch {
+    return out
+  }
+  for (const sha of present) if (!unreachable.has(sha)) out.add(sha)
+  return out
+}
+
+/** Uncommitted changes outside .maop/, or null when status cannot be read. */
+async function uncommittedCount(gitDir: string, path: string): Promise<number | null> {
+  try {
+    const out = await git(['--git-dir', gitDir, '--work-tree', path, 'status', '--porcelain', '--untracked-files=all'])
+    return out
+      .split('\n')
+      .filter(Boolean)
+      .filter((l) => {
+        const file = l.slice(3).replace(/^"/, '')
+        return !(file === '.maop' || file.startsWith('.maop/'))
+      }).length
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Every commit a repository holds that could be someone's work: each ref tip
+ * (branches, tags, stash, notes, other remotes — not refs/remotes/origin/*,
+ * which only mirrors the source it was cloned from), HEAD, recent reflog
+ * entries, and the given delivery commits it has. Too many to check: error.
+ */
+export async function repoTips(gitDir: string, deliveryCommits: string[] = []): Promise<{ tips: Tip[] } | { error: string }> {
+  const tips: Tip[] = []
+  const add = (sha: string, ref: string) => {
+    if (sha && !tips.some((t) => t.sha === sha)) tips.push({ sha, ref })
+  }
+  let refCount = 0
+  try {
+    // every ref (branches, tags, stash, notes, other remotes) — not
+    // refs/remotes/origin/*, which only mirrors the source it was cloned from
+    const out = await git(['--git-dir', gitDir, 'for-each-ref', '--format=%(objectname) %(refname) %(*objectname)'])
     for (const line of out.split('\n')) {
-      const [sha, ref] = line.trim().split(' ')
-      if (sha && ref) tips.push({ sha, ref })
+      const [sha, ref, peeled] = line.trim().split(' ')
+      if (!sha || !ref || ref.startsWith('refs/remotes/origin/')) continue
+      refCount++
+      add(peeled || sha, ref) // an annotated tag counts by its commit
     }
   } catch {
     // a repository whose refs cannot be read might still hold objects: keep it
-    return { kind: 'error', reason: 'its branches could not be read' }
+    return { error: 'its refs could not be read' }
   }
+  if (refCount > MAX_TIPS) return { error: `it has ${refCount} refs, more than the ${MAX_TIPS} cleanup checks` }
   try {
     const head = (await git(['--git-dir', gitDir, 'rev-parse', '--verify', '-q', 'HEAD^{commit}'])).trim()
-    if (head && !tips.some((t) => t.sha === head)) tips.push({ sha: head, ref: 'HEAD' })
+    if (head) add(head, 'HEAD')
   } catch {
     /* unborn HEAD: nothing committed there */
   }
+  try {
+    // recent reflog entries: a reset-away commit, older stash entries
+    const out = await git(['--git-dir', gitDir, 'log', '--walk-reflogs', '--all', '--format=%H %gD', '-n', String(MAX_REFLOG + 1)])
+    const lines = out.split('\n').filter(Boolean)
+    if (lines.length > MAX_REFLOG) return { error: `its reflog has more than the ${MAX_REFLOG} entries cleanup checks` }
+    for (const line of lines) {
+      const [sha, sel] = line.trim().split(' ')
+      if (sha && !sel?.startsWith('refs/remotes/origin/')) add(sha, sel ? `reflog ${sel}` : 'reflog')
+    }
+  } catch {
+    /* no reflogs */
+  }
   for (const sha of deliveryCommits) {
     if (tips.some((t) => t.sha.startsWith(sha) || sha.startsWith(t.sha))) continue
-    if (await gitOk(['--git-dir', gitDir, 'cat-file', '-e', `${sha}^{commit}`])) tips.push({ sha, ref: 'delivery' })
-  }
-  if (tips.length > MAX_TIPS) return { kind: 'error', reason: `it has ${tips.length} branches, more than the ${MAX_TIPS} cleanup checks` }
-  const unique: { sha: string; ref: string }[] = []
-  for (const t of tips) {
-    let found = false
-    for (const s of stores) {
-      if (await gitOk(['--git-dir', s, 'cat-file', '-e', `${t.sha}^{commit}`])) {
-        found = true
-        break
-      }
+    try {
+      const full = (await git(['--git-dir', gitDir, 'rev-parse', '--verify', '-q', `${sha}^{commit}`])).trim()
+      if (full) add(full, 'delivery')
+    } catch {
+      /* not in this workspace */
     }
-    if (!found) unique.push(t)
   }
-  return unique.length ? { kind: 'unique', commits: unique } : { kind: 'safe' }
+  return { tips }
+}
+
+/**
+ * Does this workspace hold a commit not reachable anywhere safe? A directory
+ * that is not a readable repository (plain dir, half-clone, broken .git)
+ * holds no readable commits. Git is always run with an explicit --git-dir,
+ * so an enclosing repository is never consulted. When `hub` is given, tips
+ * not yet safe come back as `rescue` (apply pushes them into the hub first)
+ * instead of keeping the workspace.
+ */
+async function checkWorkspaceCommits(
+  path: string,
+  deliveryCommits: string[],
+  stores: string[],
+  opts: { hub: string | null; checkDirty: boolean }
+): Promise<CommitCheck> {
+  const gitDir = join(path, '.git')
+  if (!existsSync(gitDir)) return { kind: 'safe', rescue: [] }
+  if (!(await gitOk(['--git-dir', gitDir, 'rev-parse', '--git-dir']))) return { kind: 'safe', rescue: [] } // broken: nothing readable
+  if (opts.checkDirty) {
+    const n = await uncommittedCount(gitDir, path)
+    if (n === null) return { kind: 'error', reason: 'its uncommitted changes could not be read' }
+    if (n > 0) return { kind: 'dirty', count: n }
+  }
+  const collected = await repoTips(gitDir, deliveryCommits)
+  if ('error' in collected) return { kind: 'error', reason: collected.error }
+  const tips = collected.tips
+  let pending = tips
+  for (const s of stores) {
+    if (!pending.length) break
+    const safe = await reachableIn(s, pending.map((t) => t.sha))
+    pending = pending.filter((t) => !safe.has(t.sha))
+  }
+  if (!pending.length) return { kind: 'safe', rescue: [] }
+  if (opts.hub) return { kind: 'safe', rescue: pending }
+  return { kind: 'unique', commits: pending }
+}
+
+/**
+ * Save `shas` of the repository at `gitDir` into the hub under
+ * refs/maop/rescue/<dirName>/<n> (fresh numbers; nothing there is ever
+ * overwritten), so they are reachable there. Returns the refs written.
+ */
+export async function rescueIntoHub(gitDir: string, hub: string, dirName: string, shas: string[]): Promise<string[]> {
+  if (!shas.length) return []
+  const prefix = `refs/maop/rescue/${dirName.replace(/[^\w.-]/g, '_').replace(/^\.+/, '_')}`
+  let next = 0
+  try {
+    const out = await git(['--git-dir', hub, 'for-each-ref', '--format=%(refname)', prefix])
+    for (const r of out.split('\n').filter(Boolean)) {
+      const n = Number(r.slice(prefix.length + 1))
+      if (Number.isInteger(n) && n >= next) next = n + 1
+    }
+  } catch {
+    /* none yet */
+  }
+  const refs = shas.map((_, i) => `${prefix}/${next + i}`)
+  await git(['--git-dir', gitDir, 'push', '--quiet', '--no-verify', hub, ...shas.map((sha, i) => `${sha}:${refs[i]}`)])
+  return refs
 }
 
 /** Attribute a workspace whose task record is gone, by its origin remote. */
@@ -439,6 +600,14 @@ async function attributeOrphan(ctx: CleanupContext, path: string, projects: Proj
     if (realOrSelf(hubPath(ctx.workspacesDir, p.id)) === target) return p.id
   }
   return null
+}
+
+function isEmptyDir(p: string): boolean {
+  try {
+    return readdirSync(p).filter((f) => f !== '.DS_Store').length === 0
+  } catch {
+    return false
+  }
 }
 
 function projectCheckoutAt(path: string, projects: Project[]): Project | undefined {
@@ -483,6 +652,7 @@ async function scanWorkspaces(
       continue
     }
     const project = task ? task.project : await attributeOrphan(ctx, e.path, projects)
+    const plainDir = !existsSync(join(e.path, '.git'))
     if (opts.project !== undefined && project !== opts.project) continue
     const agedFrom = task ? task.updatedAt : mtime
     const item: CleanupWorkspace = {
@@ -510,21 +680,28 @@ async function scanWorkspaces(
       item.reason = task ? 'its task finished after the cutoff' : 'changed after the cutoff'
     } else if (task && opts.hardSkips.has(task.id)) {
       item.reason = `its task record is protected: ${opts.hardSkips.get(task.id)}`
+    } else if (!task && plainDir && !isEmptyDir(e.path)) {
+      // no task record and no repository: possibly the owner's own folder
+      item.reason = 'not a MAOP workspace (no task record and no repository); remove it yourself if it is not needed'
     } else {
       const proj = project ? byId.get(project) : undefined
       const stores = await safeStores(ctx, proj, task?.scope.repo, storeCache)
-      const res = await checkWorkspaceCommits(e.path, task ? deliveryCommits(ctx, task.id) : [], stores)
+      const hub = proj ? await bareGitDir(hubPath(ctx.workspacesDir, proj.id)) : null
+      const res = await checkWorkspaceCommits(e.path, task ? deliveryCommits(ctx, task.id) : [], stores, { hub, checkDirty: e.kind !== 'verify' })
       if (res.kind === 'unique') {
         const first = res.commits[0]!
         item.uniqueCommits = res.commits
         item.reason =
-          `holds the only copy of commit ${first.sha.slice(0, 10)} (${first.ref.replace(/^refs\/heads\//, '')})` +
+          `holds commits not saved elsewhere: the only copy of commit ${first.sha.slice(0, 10)} (${first.ref.replace(/^refs\/heads\//, '')})` +
           (res.commits.length > 1 ? ` and ${res.commits.length - 1} more` : '') +
-          ` — not in the project repository or its MAOP hub`
+          ` — not reachable in the project repository or its MAOP hub`
+      } else if (res.kind === 'dirty') {
+        item.reason = `has ${res.count} uncommitted change(s) — commit or discard them first`
       } else if (res.kind === 'error') {
         item.reason = `kept: ${res.reason}`
       } else {
         item.reclaimable = true
+        if (res.rescue.length) item.rescue = res.rescue
       }
     }
   }
@@ -572,6 +749,7 @@ interface Resolved {
   records: boolean
   workers: boolean
   workspaces: boolean
+  includePublished: boolean
   sizes: boolean
   workerCutoff: string | null
   now: number
@@ -610,6 +788,7 @@ function resolveInput(ctx: CleanupContext, input: CleanupInput): Resolved {
     records: input.records ?? true,
     workers,
     workspaces: input.workspaces ?? false,
+    includePublished: input.includePublished ?? false,
     sizes: input.sizes ?? true,
     workerCutoff,
     now,
@@ -635,7 +814,9 @@ function staleWorkers(ctx: CleanupContext, r: Resolved): CleanupWorker[] {
 export async function cleanupPreview(ctx: CleanupContext, input: CleanupInput = {}): Promise<CleanupPreview> {
   const r = resolveInput(ctx, input)
   const store = ctx.store
-  const dry: PurgeResult | null = r.records ? store.purge({ before: r.cutoff, states: r.states, project: r.project, dryRun: true }) : null
+  const dry: PurgeResult | null = r.records
+    ? store.purge({ before: r.cutoff, states: r.states, project: r.project, includePublished: r.includePublished, dryRun: true })
+    : null
   const rows = taskRows(store, [...(dry?.taskIds ?? []), ...(dry?.skipped.map((s) => s.id) ?? [])])
   const hardSkips = new Map<string, string>()
   for (const s of dry?.skipped ?? []) if (HARD_PROTECTIONS.includes(s.reason)) hardSkips.set(s.id, s.reason)
@@ -666,6 +847,7 @@ export async function cleanupPreview(ctx: CleanupContext, input: CleanupInput = 
         skipped: [],
         workspaces: [],
         reclaimableBytes: 0,
+        publishedForgotten: [],
       }
       groups.set(project, g)
     }
@@ -676,12 +858,15 @@ export async function cleanupPreview(ctx: CleanupContext, input: CleanupInput = 
     if (!t) return null
     return { id: t.id, title: t.title, state: t.state, project: t.project, parentId: t.parent_id, updatedAt: t.updated_at, bucket: bucketOf(t.updated_at, r.now) }
   }
+  const published = r.includePublished ? publishedResults(store.db) : new Map<string, { branch: string | null }>()
   for (const id of dry?.taskIds ?? []) {
     const it = item(id)
     if (!it) continue
     const g = group(it.project)
     g.tasks.push(it)
     g.buckets.find((b) => b.label === it.bucket)!.tasks += 1
+    const pub = published.get(id)
+    if (pub) g.publishedForgotten.push({ id, title: it.title, branch: pub.branch })
   }
   for (const s of dry?.skipped ?? []) {
     const it = item(s.id)
@@ -707,7 +892,7 @@ export async function cleanupPreview(ctx: CleanupContext, input: CleanupInput = 
     cutoff: r.cutoff,
     states: r.states,
     project: r.project ?? null,
-    include: { records: r.records, workers: r.workers, workspaces: r.workspaces },
+    include: { records: r.records, workers: r.workers, workspaces: r.workspaces, published: r.includePublished },
     workerCutoff: r.workerCutoff,
     groups: [...groups.values()].sort((a, b) => (a.project === null ? 1 : b.project === null ? -1 : a.project.localeCompare(b.project))),
     counts,
@@ -746,6 +931,7 @@ export async function cleanupApply(
   // workspaces first: their task records (attribution, state) are still there
   const removedWorkspaces: { path: string; bytes: number }[] = []
   const keptAtApply: { path: string; reason: string }[] = []
+  const rescued: { path: string; refs: string[] }[] = []
   for (const g of preview.groups) {
     for (const w of g.workspaces) {
       if (!w.reclaimable) continue
@@ -761,6 +947,23 @@ export async function cleanupApply(
           keptAtApply.push({ path: w.path, reason: 'no longer a plain directory' })
           continue
         }
+        if (w.rescue?.length) {
+          // save the commits only this workspace holds into the hub first, then
+          // confirm they are reachable there before anything is removed
+          const hub = w.project ? await bareGitDir(hubPath(ctx.workspacesDir, w.project)) : null
+          if (!hub) {
+            keptAtApply.push({ path: w.path, reason: 'holds commits not saved elsewhere, and the project hub is gone' })
+            continue
+          }
+          const shas = w.rescue.map((t) => t.sha)
+          const refs = await rescueIntoHub(join(w.path, '.git'), hub, w.name, shas)
+          const safe = await reachableIn(hub, shas)
+          if (shas.some((sha) => !safe.has(sha))) {
+            keptAtApply.push({ path: w.path, reason: 'its commits could not be saved into the project hub' })
+            continue
+          }
+          rescued.push({ path: w.path, refs })
+        }
         rmSync(w.path, { recursive: true, force: true })
         removedWorkspaces.push({ path: w.path, bytes: w.bytes })
       } catch (err) {
@@ -770,7 +973,7 @@ export async function cleanupApply(
   }
 
   const purge = preview.include.records
-    ? store.purge({ before: preview.cutoff, states: preview.states, project: preview.project ?? undefined }, actor)
+    ? store.purge({ before: preview.cutoff, states: preview.states, project: preview.project ?? undefined, includePublished: preview.include.published }, actor)
     : null
 
   const removedWorkers: string[] = []
@@ -802,6 +1005,7 @@ export async function cleanupApply(
         tasks: purge?.taskIds.length ?? 0,
         workers: removedWorkers,
         workspaces: removedWorkspaces.map((w) => w.path),
+        ...(rescued.length ? { rescued } : {}),
         freedBytes,
       }),
       nowIso()
@@ -812,7 +1016,7 @@ export async function cleanupApply(
     store.db.exec('VACUUM')
     vacuumed = true
   }
-  return { preview, purge, removedWorkers, removedWorkspaces, keptAtApply, freedBytes, vacuumed }
+  return { preview, purge, removedWorkers, removedWorkspaces, keptAtApply, rescued, freedBytes, vacuumed }
 }
 
 // -- retention -----------------------------------------------------------------------
@@ -820,6 +1024,8 @@ export async function cleanupApply(
 export interface RetentionView {
   /** Global default in days; null = retention never auto-applies by default. */
   globalDays: number | null
+  /** Retention also forgets published results (default false: they are kept). */
+  includePublished: boolean
   projects: {
     id: string
     name: string
@@ -843,6 +1049,7 @@ export function retentionView(store: Store): RetentionView {
   const globalDays = parseDays(store.projects.getSetting(SETTING.RETENTION_DAYS))
   return {
     globalDays,
+    includePublished: store.projects.getSetting(SETTING.RETENTION_INCLUDE_PUBLISHED) === 'true',
     projects: store.projects.list({ includeArchived: true }).map((p) => ({
       id: p.id,
       name: p.name,
@@ -854,8 +1061,19 @@ export function retentionView(store: Store): RetentionView {
   }
 }
 
-/** Set (or with null, clear) the global default, or one project's override. */
-export function setRetention(store: Store, input: { days: number | null; project?: string }, actor: string): RetentionView {
+/**
+ * Set (or with null, clear) the global default, or one project's override;
+ * and/or the global includePublished flag. `days` left out changes no days.
+ */
+export function setRetention(store: Store, input: { days?: number | null; project?: string; includePublished?: boolean }, actor: string): RetentionView {
+  if (input.includePublished !== undefined) {
+    if (input.project !== undefined) throw new CleanupInputError('includePublished is a global retention setting, not per project')
+    store.projects.setSetting(SETTING.RETENTION_INCLUDE_PUBLISHED, input.includePublished ? 'true' : null, actor)
+  }
+  if (input.days === undefined) {
+    if (input.includePublished === undefined) throw new CleanupInputError('days (or includePublished) is required')
+    return retentionView(store)
+  }
   if (input.days !== null && (!Number.isInteger(input.days) || input.days < 1)) {
     throw new CleanupInputError('days must be a positive whole number of days, or null (off)')
   }
@@ -885,11 +1103,12 @@ export interface RetentionRun {
  */
 export async function applyRetention(ctx: CleanupContext, actor = 'orchestrator', now = Date.now()): Promise<RetentionRun[]> {
   const runs: RetentionRun[] = []
-  for (const p of retentionView(ctx.store).projects) {
+  const view = retentionView(ctx.store)
+  for (const p of view.projects) {
     if (p.effectiveDays === null) continue
     const res = await cleanupApply(
       ctx,
-      { project: p.id, olderThanMs: p.effectiveDays * DAY_MS, records: true, workspaces: true, sizes: false, now },
+      { project: p.id, olderThanMs: p.effectiveDays * DAY_MS, records: true, workspaces: true, includePublished: view.includePublished, sizes: false, now },
       actor,
       'retention'
     )

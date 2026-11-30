@@ -40,6 +40,8 @@ export const SETTING = {
   DEFAULT_PROJECT: 'defaultProject',
   /** Global retention in days for eligible terminal records; unset = never auto-apply. */
   RETENTION_DAYS: 'retentionDays',
+  /** 'true' = retention also forgets PRD trees whose result was published; unset = they are kept. */
+  RETENTION_INCLUDE_PUBLISHED: 'retentionIncludePublished',
 } as const
 
 /** A lowercase slug: a-z, 0-9 and single dashes; never empty. */

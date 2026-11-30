@@ -172,6 +172,7 @@ export class ProjectDelivery {
     const plan = this.store.git.integrationPlan(first.parent.id)
     if (!plan) return
     const r = await integrate(this.opts.config, hub, { ...plan, base })
+    if (r.rescued.length) this.store.appendNote(plan.parent.id, ACTOR, `Before rebuilding ${r.dir}, MAOP saved what was made there into the project hub as ${r.rescued.join(', ')}. That folder is rebuilt by MAOP on each attempt — don't edit it.`)
     if (r.ok) {
       this.store.git.recordIntegration(plan.parent.id, plan.key, { repo: plan.project.path!, branch: r.branch, commit: r.commit, base, merges: r.merges }, ACTOR)
     } else {

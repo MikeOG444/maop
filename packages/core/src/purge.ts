@@ -30,6 +30,35 @@ export interface PurgeEligibilityInput {
   states: readonly TaskState[]
   /** Only candidates in this project (every task still counts as a potential survivor). */
   project?: string
+  /** Also allow PRD trees whose result was published / merged / pushed (default false: kept). */
+  includePublished?: boolean
+}
+
+/** Outbox kinds whose success means a result left MAOP (git-delivery.ts RESULT_ACTION). */
+const PUBLISHED_KINDS = ['maop.publish', 'maop.merge', 'maop.push']
+export const PUBLISHED_KEPT_REASON = 'published result — pass --include-published to forget it'
+
+/** Roots with a succeeded publish/merge/push action, with the branch they were published as. */
+export function publishedResults(db: Database.Database): Map<string, { branch: string | null }> {
+  const out = new Map<string, { branch: string | null }>()
+  const rows = db
+    .prepare(
+      `SELECT task_id, kind, payload, result FROM external_actions
+        WHERE status = 'succeeded' AND task_id IS NOT NULL AND kind IN (${PUBLISHED_KINDS.map(() => '?').join(',')})
+        ORDER BY created_at`
+    )
+    .all(...PUBLISHED_KINDS) as { task_id: string; kind: string; payload: string; result: string | null }[]
+  for (const r of rows) {
+    const cur = out.get(r.task_id) ?? { branch: null }
+    if (r.kind === 'maop.publish' && !cur.branch) {
+      const res = parse<{ branch?: unknown }>(r.result, {})
+      const pay = parse<{ branch?: unknown }>(r.payload, {})
+      const b = typeof res.branch === 'string' ? res.branch : typeof pay.branch === 'string' ? pay.branch : null
+      cur.branch = b
+    }
+    out.set(r.task_id, cur)
+  }
+  return out
 }
 
 export interface PurgeEligibility {
@@ -123,6 +152,25 @@ export function purgeEligibility(db: Database.Database, input: PurgeEligibilityI
   // until the set is stable.
   const purgeSet = new Set(candidates.map((r) => r.id))
   const skipped: { id: string; reason: string }[] = []
+  // A published result's whole tree is kept unless the caller opts in: its
+  // branch stays in the repository, and forgetting the records would leave
+  // `maop result` with nothing to say about it.
+  if (!input.includePublished) {
+    const keep = new Set<string>()
+    const stack = [...publishedResults(db).keys()]
+    while (stack.length) {
+      const id = stack.pop()!
+      if (keep.has(id)) continue
+      keep.add(id)
+      stack.push(...(childrenOf.get(id) ?? []))
+    }
+    for (const id of [...purgeSet]) {
+      if (keep.has(id)) {
+        purgeSet.delete(id)
+        skipped.push({ id, reason: PUBLISHED_KEPT_REASON })
+      }
+    }
+  }
   const survivor = (list: string[] | undefined) => (list ?? []).find((x) => !purgeSet.has(x))
   let changed = true
   while (changed) {

@@ -281,7 +281,7 @@ export async function demoLiveTree(repoRoot: string): Promise<number> {
       },
     ]
     console.log('')
-    console.log(bold('Work tree (GET /api/tasks/:id/tree — the dashboard Map view):'))
+    console.log(bold('Work tree (GET /api/tasks/:id/tree — the dashboard PRD workflow map):'))
     if (tree) printTree(tree)
     console.log('')
     console.log(bold('Pass criteria (read from the shared record and the tree API):'))

@@ -12,20 +12,21 @@
   <span class="wordmark">MAOP</span>
   <nav class="tabs" id="tabs" aria-label="Views">
     <a href="#board" data-tab="board">Board</a>
-    <a href="#map" data-tab="map">Map</a>
+    <a href="#prd" data-tab="prd">PRDs</a>
     <a href="#decisions" data-tab="decisions">Decisions<span class="badge hidden" id="decBadge">0</span></a>
     <a href="#workers" data-tab="workers">Workers</a>
     <a href="#roles" data-tab="roles">Roles</a>
     <a href="#metrics" data-tab="metrics">Metrics</a>
   </nav>
+  <a class="ny-chip hidden" id="nyChip" href="#board">Needs you <b>0</b></a>
   <div class="chips" id="chips" aria-label="Task summary"></div>
   <span class="conn" id="conn" title="Connecting…"><span class="dot" id="connDot"></span><span class="conn-label" id="connLabel">connecting</span></span>
 </header>
 
-<main id="view" aria-live="polite"></main>
+<main id="view" tabindex="-1"></main>
 
 <div class="backdrop hidden" id="backdrop"></div>
-<aside class="panel hidden" id="panel" role="dialog" aria-label="Task detail"></aside>
+<aside class="panel hidden" id="panel" role="dialog" aria-labelledby="panel-title"></aside>
 
 <div class="toasts" id="toasts" aria-live="assertive"></div>
 

@@ -115,7 +115,7 @@ npm run maop -- purge --yes --workspaces --vacuum   # actually delete, with work
 | `@maop/catalog` | Role catalog: roles as `role.yaml` + `instructions.md` with content-hash versions; pinned, trust-tiered skill registry seeded from curated catalogs |
 | `@maop/orchestrator` | Watcher loops (routing, lease reaper, lifecycle advancement), the worker pool (starts/reuses/replaces workers within project limits), HTTP API + SSE, serves the dashboard |
 | `@maop/harness` | Worker harness: claim → load role → run → report structured outcome. Runners: `mock`, `claude` (Claude Agent SDK), `herder` ([herder.sh](https://herder.sh), optional) |
-| `@maop/dashboard` | Control dashboard: board, task detail with full audit timeline, decision inbox, workers, roles |
+| `@maop/dashboard` | Control dashboard: board with a *Needs you* area, per-PRD progress view (results, live workflow map, task list, named waiting reasons), task detail with full audit timeline, decision inbox, workers, roles |
 | `@maop/cli` | `maop` — init, intake, tasks, decisions, workers, roles, catalog, orchestrator, worker, report, purge, demo |
 
 Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design, [docs/spec/](docs/spec/README.md) for the normative specification (records, state machine, roles, authority, harness contract, execution), [docs/catalog.md](docs/catalog.md) for roles and skills, and [docs/herder.md](docs/herder.md) for running workers under herder.

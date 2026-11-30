@@ -442,6 +442,7 @@ export async function releaseDraft(store: Store, taskId: string, actor: string):
   const project = store.projects.get(task.project)!
   const revised = store.reviseTask(task.id, { scope: pinnedScope(store, task.scope, project, target.base) } as Partial<TaskSpecInput>, 'released', actor, {
     eventData: releaseEventData(target),
+    release: true,
   })
   if (!revised) throw new IntakeError([{ code: 'not-a-draft', message: `${task.id} can no longer be released` }], target)
   return { task: revised, target }

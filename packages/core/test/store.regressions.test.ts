@@ -210,16 +210,45 @@ describe('claim retirement records a run (telemetry survives revise/cancel/super
 })
 
 describe('createTask hold option (intake parking)', () => {
-  it('hold parks a complete spec in intake, and a later complete revision moves it out', () => {
+  it('hold parks a complete spec in intake as a draft; revising keeps it there, only a release moves it out', () => {
     const t = store.createTask(fullSpec(), 'human:mike', { hold: true })
     expect(t.state).toBe('intake')
     const created = store.listEvents({ taskId: t.id, limit: 10 }).find((e) => e.type === EVENT.TASK_CREATED)
     expect(created?.data.hold).toBe(true)
     expect(created?.data.state).toBe('intake')
+    expect(store.isDraft(t.id)).toBe(true)
 
-    // a later revision with a complete spec moves it out normally
-    const revised = store.reviseTask(t.id, { priority: 1 }, 'dispatch now', 'human:mike')!
-    expect(revised.state).toBe('tasked')
+    // revising a complete draft (maop task revise) must not skip the release path
+    const revised = store.reviseTask(t.id, { priority: 1 }, 'edit the draft', 'human:mike')!
+    expect(revised.state).toBe('intake')
+    expect(store.isDraft(t.id)).toBe(true)
+    // the release (intake.ts releaseDraft) dispatches it
+    const released = store.reviseTask(t.id, {}, 'released', 'human:mike', { release: true })!
+    expect(released.state).toBe('tasked')
+    expect(store.isDraft(t.id)).toBe(false)
+  })
+
+  it('a task in intake that is not a draft (an incomplete handoff) still leaves intake once revised complete', () => {
+    const t = store.createTask(fullSpec({ owner: '' }), 'human:mike')
+    expect(t.state).toBe('intake')
+    expect(store.isDraft(t.id)).toBe(false)
+    expect(store.reviseTask(t.id, { owner: 'human:mike' }, 'owner named', 'human:mike')!.state).toBe('tasked')
+    // and one held later for an incomplete handoff is not a draft either
+    const h = store.createTask(fullSpec(), 'human:mike', { hold: true })
+    store.reviseTask(h.id, {}, 'released', 'human:mike', { release: true })
+    store.transition(h.id, ['tasked'], 'intake', 'orchestrator', { data: { reason: 'handoff_incomplete' } })
+    expect(store.isDraft(h.id)).toBe(false)
+    expect(store.reviseTask(h.id, { priority: 2 }, 'fixed', 'human:mike')!.state).toBe('tasked')
+  })
+
+  it('a scope patch that names no repository keeps the project repository', () => {
+    store.projects.register({ id: 'app', name: 'App', path: '/repos/app', source: 'opened' }, 'human:mike')
+    const t = store.createTask(fullSpec({ project: 'app' }), 'human:mike', { hold: true })
+    expect(t.scope.repo).toBe('/repos/app')
+    const revised = store.reviseTask(t.id, { scope: { notes: 'only src/' } }, 'narrow the scope', 'human:mike')!
+    expect(revised.scope).toEqual({ notes: 'only src/', repo: '/repos/app' })
+    // an explicit other repository is kept
+    expect(store.reviseTask(t.id, { scope: { notes: 'n', repo: '/elsewhere' } }, 'other repo', 'human:mike')!.scope.repo).toBe('/elsewhere')
   })
 
   it('two-arg callers are untouched: a complete spec still lands in tasked without hold', () => {

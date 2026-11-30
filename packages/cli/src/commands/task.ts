@@ -432,6 +432,7 @@ async function taskRevise(argv: string[]): Promise<number> {
     }
     if (!task) throw new CliError(`task ${id} is terminal and cannot be revised`)
     console.log(`revised ${task.id} → revision ${task.revision} (${task.state})`)
+    if (ctx.store.isDraft(task.id)) console.log(`  still a draft: release it to dispatch (maop task release ${task.id})`)
     return 0
   } finally {
     ctx.store.close()

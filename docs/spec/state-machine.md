@@ -40,7 +40,7 @@ Steps are `execute`, `verify`, `present` (`types.ts:STEPS`). Only `execute` and 
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | — | `intake` | `createTask` | H | Spec incomplete (blank title, outcome, or owner) **or** `opts.hold` set (intake parking) | `task.created` only |
 | 2 | — | `tasked` | `createTask` | H | Title, outcome, and owner all non-blank; no hold | `task.created` only |
-| 3 | `intake` | `tasked` | `reviseTask` | H | Merged spec passes the completeness gate | `task.revised` only |
+| 3 | `intake` | `tasked` | `reviseTask` | H | Merged spec passes the completeness gate; the task is not a draft (`Store.isDraft`: created with `opts.hold` and never released) unless the revision is the release (`opts.release`, only `intake.ts:releaseDraft`) — a revised draft stays in `intake` | `task.revised` only |
 | 4 | any non-terminal | `tasked` | `reviseTask` | H | Merged spec complete; retires active claims, deletes checkpoints, resets `verifyAttempts`, bumps `revision` | `task.revised`, `claim.released`×n, `run.recorded`×n — no `task.state` |
 | 5 | any non-terminal | `intake` | `reviseTask` | H | Merged spec incomplete (same retirement side effects as #4) | as #4 (no `task.state`) |
 | 6 | `tasked` | `ready` | `tick()` routing | O | Role set and found in catalog; deps satisfied; no pin mismatch (§3) | `note` (capability blocker) when no online worker has the role |
@@ -87,7 +87,7 @@ Transitions #35–#36 and #4–#5 are the only ones that retire claims out from 
 
 ## 3. Intake and routing
 
-**[Implemented — v0.2]** The completeness gate is identical at creation and revision (`store.ts:createTask`, `store.ts:reviseTask`): a task is dispatchable only when `title`, `outcome`, and `owner` are all non-blank after trimming. An incomplete spec lands in `intake`; `createTask` with `opts.hold` parks even a complete spec in `intake` (the CLI's no-dispatch path). A task MUST NOT leave `intake` except through `reviseTask`: the orchestrator's pass b only appends a one-time `note` event naming the missing fields.
+**[Implemented — v0.2]** The completeness gate is identical at creation and revision (`store.ts:createTask`, `store.ts:reviseTask`): a task is dispatchable only when `title`, `outcome`, and `owner` are all non-blank after trimming. An incomplete spec lands in `intake`; `createTask` with `opts.hold` parks even a complete spec in `intake` (the CLI's no-dispatch path). A task MUST NOT leave `intake` except through `reviseTask`: the orchestrator's pass b only appends a one-time `note` event naming the missing fields. A draft (parked with `opts.hold` and not released since; `Store.isDraft` reads it from the `task.created` event's `hold` and the revisions' recorded states) MUST NOT leave `intake` except through its release (projects.md §3), however complete a revision makes it: revising it keeps it parked, so dispatch always goes through the release target, base pinning and the archived / missing-repository checks. A task in `intake` that is not a draft (an incomplete handoff, or one held later by `holdIncompleteHandoffs`) leaves it as soon as a revision completes it. A revision whose `scope` names no repository keeps the project's repository (`scope.repo`, as `createTask` fills it).
 
 **[Implemented — v0.2]** Routing (`orchestrator.ts:tick` pass c) examines every `tasked` task each tick and MUST apply these rows in order:
 

@@ -581,8 +581,35 @@ export class Store {
     return changed > 0 ? this.getTask(id)! : null
   }
 
-  /** Amend the spec: bumps revision, snapshots it, and re-routes via `tasked`. */
-  reviseTask(id: string, patch: Partial<TaskSpecInput>, reason: string, actor: string, opts: { eventData?: Record<string, unknown> } = {}): Task | null {
+  /**
+   * A draft: created held in 'intake' (opts.hold — intake without dispatch)
+   * and never released since (every revision kept it in 'intake'). Only
+   * release (intake.ts releaseDraft) dispatches a draft.
+   */
+  isDraft(taskId: string): boolean {
+    const task = this.getTask(taskId)
+    if (!task || task.state !== 'intake') return false
+    const rows = this.db
+      .prepare(`SELECT type, data FROM events WHERE task_id = ? AND type IN (?, ?) ORDER BY seq ASC`)
+      .all(taskId, EVENT.TASK_CREATED, EVENT.TASK_REVISED) as { type: string; data: string }[]
+    const created = rows.find((r) => r.type === EVENT.TASK_CREATED)
+    if (!created || J.parse<{ hold?: boolean }>(created.data, {}).hold !== true) return false
+    return rows.every((r) => r.type !== EVENT.TASK_REVISED || J.parse<{ state?: string }>(r.data, {}).state === 'intake')
+  }
+
+  /**
+   * Amend the spec: bumps revision, snapshots it, and re-routes via `tasked`
+   * — except a draft, which stays in 'intake' until it is released
+   * (`opts.release`, used only by intake.ts releaseDraft). A scope patch that
+   * names no repository keeps the project's (as createTask fills it).
+   */
+  reviseTask(
+    id: string,
+    patch: Partial<TaskSpecInput>,
+    reason: string,
+    actor: string,
+    opts: { eventData?: Record<string, unknown>; release?: boolean } = {}
+  ): Task | null {
     const task = this.getTask(id)
     if (!task || TERMINAL_STATES.includes(task.state)) return null
     const parsedPatch = TaskSpecInputSchema.partial().parse(patch)
@@ -613,6 +640,9 @@ export class Store {
       ...patch,
       acceptanceCriteria: patchCriteria?.criteria ?? task.acceptanceCriteria,
     })
+    // a scope patch replaces the scope: keep the project's repository when it names none (as createTask fills it)
+    const project = this.projects.get(merged.project)
+    if (parsedPatch.scope && project?.path && !merged.scope.repo) merged.scope = { ...merged.scope, repo: project.path }
     const mergedCriteria = criteriaFromRow(merged.acceptanceCriteria)
     const now = nowIso()
     const revision = task.revision + 1
@@ -621,7 +651,10 @@ export class Store {
     const gaps = assessHandoff({ ...merged, id, acceptanceCriteria: mergedCriteria }, merged.role ? 'execute' : 'plan', {
       depExists: (d) => this.getTask(d) !== undefined,
     })
-    const state: TaskState = gaps.length === 0 ? 'tasked' : 'intake'
+    // a draft stays parked however complete it gets: only its release
+    // dispatches it (base pinned, target checked — intake.ts releaseDraft)
+    const held = !opts.release && this.isDraft(id)
+    const state: TaskState = gaps.length === 0 && !held ? 'tasked' : 'intake'
     this.db.transaction(() => {
       // Retire any active claims first: the work they fence belongs to a dead
       // revision. Mirrors releaseClaim, including the execute-attempt refund,

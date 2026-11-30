@@ -158,3 +158,8 @@ export async function demoLive(repoRoot: string): Promise<number> {
     store.close()
   }
 }
+
+/** The live oversized-PRD release demonstration (Task 10). */
+export async function demoLiveTree(_repoRoot: string): Promise<number> {
+  throw new CliError('maop demo --live --tree is not implemented yet')
+}

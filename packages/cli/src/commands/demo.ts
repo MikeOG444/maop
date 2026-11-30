@@ -4,6 +4,8 @@ import {
   TERMINAL_STATES,
   type MaopConfig,
   type PlanChild,
+  workTree,
+  type WorkTreeNode,
   type Store,
   type Task,
   type TaskSpecInput,
@@ -13,14 +15,14 @@ import { loadCatalog, scaffoldDefaultCatalog } from '@maop/catalog'
 import { createApp, Orchestrator, WorkerPool } from '@maop/orchestrator'
 import { Worker } from '@maop/harness'
 import { CliError, parseArgs } from '../args.ts'
-import { evaluatePoolRun } from '../demo-evidence.ts'
-import { demoLive } from './demo-live.ts'
+import { evaluatePoolRun, evaluateTreeRun } from '../demo-evidence.ts'
+import { demoLive, demoLiveTree } from './demo-live.ts'
 import { openContext, type Catalog } from '../context.ts'
 import { bold, dim, renderEvent, shortId, table } from '../output.ts'
 
 const HELP = `${bold('maop demo')} — deterministic end-to-end proof with the mock runner
 
-Usage: maop demo [--pool | --live]
+Usage: maop demo [--pool | --tree | --live [--tree]]
 
 Without --pool: fully in-process. Creates three tasks (A research →
 B implement → C ship, C requires a human ack), then drives one
@@ -39,6 +41,15 @@ independent jobs run in parallel on real spawned worker processes,
 every delivery is verified by a DIFFERENT worker than the one that made
 it, and the workers exit by themselves. Nobody runs a worker command.
 It fails unless the record shows all of that, parallelism included.
+
+With --tree: the oversized-PRD proof (mock runner, named project
+tree-demo, zero workers, limit two). One released PRD is planned as
+oversized: a "Video upload" brief gets its own planning pass (two parallel
+tasks), a privacy notice runs independently, and coach feedback waits for
+the verified upload work. Both parents are assembled by MAOP and verified
+independently against their own criteria. It passes only on what the record
+shows: the second planning pass, parallel work, the dependency wait, no
+duplicates, one project, and independent closure.
 
 With --live: the same criteria with real claude agents (needs the claude
 runner; makes real model calls). Sets up a fresh project, releases a small
@@ -82,12 +93,13 @@ function pickRole(available: string[], ...preferred: string[]): string {
 }
 
 export async function cmdDemo(argv: string[]): Promise<number> {
-  const args = parseArgs(argv, { pool: 'boolean', live: 'boolean' }, 'demo')
+  const args = parseArgs(argv, { pool: 'boolean', live: 'boolean', tree: 'boolean' }, 'demo')
   if (args.helpRequested) {
     console.log(HELP)
     return 0
   }
-  if (args.bool('live')) return demoLive(REPO_ROOT)
+  if (args.bool('live')) return args.bool('tree') ? demoLiveTree(REPO_ROOT) : demoLive(REPO_ROOT)
+  if (args.bool('tree')) return demoTree()
   if (args.bool('pool')) return demoPool()
 
   // The demo may run in a fresh scratch dir with no maop.config.json.
@@ -665,6 +677,155 @@ async function demoPool(): Promise<number> {
     return 1
   } finally {
     await pool?.stop() // no-op when already stopped; drains before the store closes
+    store.close()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// maop demo --tree: one oversized PRD, planned at two levels
+// ---------------------------------------------------------------------------
+
+const TREE_PROJECT = 'tree-demo'
+
+/** Print a work tree as an indented outline (the Map view's content, in a terminal). */
+export function printTree(node: WorkTreeNode, indent = ''): void {
+  const t = node.task
+  const bits = [
+    t.state,
+    t.role ?? null,
+    t.closing ? `closes by ${t.closing}` : null,
+    node.plan ? `${node.plan.size} plan` : null,
+    node.verified ? `verified ${node.verified.href}` : null,
+  ].filter(Boolean)
+  console.log(`${indent}${t.kind === 'root' ? 'PRD' : t.kind.padEnd(5)} ${t.title}  ${dim(bits.join(' · '))}`)
+  for (const c of node.children) printTree(c, indent + '    ')
+}
+
+async function demoTree(): Promise<number> {
+  const { config: baseConfig, store } = openContext({ requireProject: false })
+  const config: MaopConfig = {
+    ...baseConfig,
+    project: TREE_PROJECT,
+    pool: { enabled: true, maxWorkers: 2, runner: 'mock', roles: 'all', idleStopMs: POOL_IDLE_STOP_MS, pollMs: 200 },
+  }
+  let pool: WorkerPool | undefined
+  try {
+    if (store.listTasks().some((t) => !TERMINAL_STATES.includes(t.state))) {
+      throw new CliError(`the shared record at ${config.dbPath} already has non-terminal tasks; run the demo in an empty directory`)
+    }
+    console.log(bold('MAOP tree demo — one oversized PRD, two planning levels, zero hand-started workers (mock runner)'))
+    console.log(dim(`project=${TREE_PROJECT}, pool maxWorkers=2, planning limits ${JSON.stringify(config.planning)}`))
+    if (!existsSync(config.catalogDir)) scaffoldDefaultCatalog(config.catalogDir)
+    let catalog: Catalog = loadCatalog(config.catalogDir)
+    if (catalog.listRoles().length === 0) {
+      scaffoldDefaultCatalog(config.catalogDir)
+      catalog = loadCatalog(config.catalogDir)
+    }
+    const implementer = pickRole(catalog.listRoles().map((r) => r.config.name), 'implementer')
+    const scope = (notes: string, mock: Record<string, unknown> = {}) => ({ notes, mock })
+    const job = (key: string, title: string, criteria: (string | { ref: string })[], extra: Record<string, unknown> = {}) => ({
+      key,
+      kind: 'task' as const,
+      title,
+      outcome: `${title}: done as the PRD describes.`,
+      owner: DEMO_ACTOR,
+      role: implementer,
+      deliverable: `${title} notes as Markdown text`,
+      acceptanceCriteria: criteria,
+      scope: scope('Mock work for the tree demo', { delayMs: PARALLEL_JOB_MS }),
+      ...extra,
+    })
+    const uploadPlan: WorkerOutcome = {
+      status: 'delivered',
+      plan: {
+        assessment: { size: 'flat', rationale: 'Resuming transfers and making video playable are both specifiable now and independent.' },
+        parent: { mode: 'assemble' },
+        children: [
+          job('resume', 'Resume interrupted transfers', ['An interrupted upload resumes without restarting']),
+          job('playable', 'Make video playable', ['An uploaded video plays in the coach view']),
+        ],
+      },
+    }
+    const rootPlan: WorkerOutcome = {
+      status: 'delivered',
+      plan: {
+        assessment: { size: 'oversized', rationale: 'Video upload needs its own plan before its tasks can be specified; the rest is executable now.' },
+        parent: { mode: 'assemble' },
+        children: [
+          {
+            key: 'upload',
+            kind: 'brief',
+            title: 'Video upload',
+            outcome: 'Athletes can upload video reliably and it is playable.',
+            owner: DEMO_ACTOR,
+            acceptanceCriteria: [{ ref: 'AC-1' }],
+            requirements: ['AC-1'],
+            scope: scope('The upload path only', { plan: uploadPlan }),
+          },
+          job('privacy', 'Privacy notice', ['The notice says who can see a video'], { requirements: ['AC-3'] }),
+          job('coach', 'Coach feedback', [{ ref: 'AC-2' }], { dependsOn: ['upload'], requirements: ['AC-2'], scope: scope('Feedback on shared video only') }),
+        ],
+      },
+    }
+    const root = store.createTask(
+      {
+        title: 'Launch athlete video feedback',
+        outcome: 'Athletes upload video, coaches give feedback on it, and the privacy terms are clear.',
+        owner: DEMO_ACTOR,
+        project: TREE_PROJECT,
+        deliverable: 'The verified launch work, assembled',
+        acceptanceCriteria: ['Athletes can upload video that plays', 'Coaches can give feedback on shared video', 'Privacy terms are stated'],
+        scope: scope('The launch described in this PRD', { plan: rootPlan }),
+      },
+      DEMO_ACTOR
+    )
+    console.log(`released ${root.id} '${root.title}' ${dim('(role-less -> planner; workers online: 0)')}\n`)
+
+    const orchestrator = new Orchestrator({ config, store, catalog })
+    pool = new WorkerPool({ config, store, catalog, repoRoot: REPO_ROOT })
+    const started = Date.now()
+    let lastSeq = 0
+    const drain = () => {
+      for (const e of store.listEvents({ afterSeq: lastSeq, limit: 1000 })) {
+        if (e.type.startsWith('task.state') || e.type.startsWith('pool.') || e.type === 'delivery.recorded' || e.type === 'verification.recorded') {
+          console.log(renderEvent(e, (id) => (id ? store.getTask(id)?.title.slice(0, 22) ?? shortId(id) : '-')))
+        }
+        lastSeq = e.seq
+      }
+    }
+    let done = false
+    while (Date.now() - started < POOL_DEADLINE_MS) {
+      orchestrator.tick()
+      pool.tick()
+      drain()
+      if (store.getTask(root.id)!.state === 'done' && pool.status().managed.length === 0) {
+        done = true
+        break
+      }
+      await sleepMs(POOL_LOOP_MS)
+    }
+    const app = createApp({ config, store, catalog })
+    const checks = await evaluateTreeRun(store, root.id, { fetchPath: async (p) => app.request(p), expected: [], minDepth: 1 })
+    await pool.stop({ graceMs: 5000 })
+    drain()
+    console.log('')
+    console.log(bold('Work tree (GET /api/tasks/:id/tree — the dashboard Map view):'))
+    printTree(workTree(store, root.id))
+    console.log('')
+    console.log(bold('Pass criteria (read from the shared record):'))
+    for (const c of checks) console.log(`  ${c.ok ? 'PASS' : bold('FAIL')}  ${c.id.padEnd(20)} ${c.detail}`)
+    const elapsed = ((Date.now() - started) / 1000).toFixed(1)
+    if (done && checks.every((c) => c.ok)) {
+      console.log(bold(`\nTree demo complete: oversized PRD -> second planning pass -> parallel work -> dependency wait -> independent closure`) + dim(`  (${elapsed}s)`))
+      return 0
+    }
+    process.stderr.write(`maop demo --tree: FAILED after ${elapsed}s${done ? '' : ' (did not finish)'}\n`)
+    for (const t of [store.getTask(root.id)!, ...store.descendants(root.id)]) {
+      if (t.state !== 'done') process.stderr.write(`  ${t.id} '${t.title}' is ${t.state}${t.blockedReason ? ` — ${t.blockedReason}` : ''}\n`)
+    }
+    return 1
+  } finally {
+    await pool?.stop()
     store.close()
   }
 }

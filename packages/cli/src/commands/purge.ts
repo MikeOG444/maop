@@ -5,7 +5,7 @@ import { age, bold, dim, table, truncate } from '../output.ts'
 
 const HELP = `${bold('maop purge')} — delete old terminal tasks and every record attached to them
 
-Usage: maop purge [--older-than 30d] [--states done,canceled] [--project p] [--yes] [--workspaces] [--vacuum]
+Usage: maop purge [--older-than 30d] [--states done,canceled] [--project p] [--yes] [--workspaces] [--include-published] [--vacuum]
 
 Options:
   --older-than D   Age cutoff on last update: <N>d, <N>h or <N>m (default 30d)
@@ -16,6 +16,9 @@ Options:
   --project p      Only this project's tasks
   --workspaces     Also remove reclaimable workspace directories (never one
                    holding the only copy of a commit; see 'maop cleanup --help')
+  --include-published
+                   Also delete PRDs whose verified result was published, merged or
+                   pushed (default: kept; their maop/... branches stay in the repository)
   --vacuum         Run VACUUM afterwards to reclaim database file space
 
 Tasks are skipped (with reasons) when a pending decision, a live child, a
@@ -39,7 +42,7 @@ export function cutoffIso(ms: number, flag: string): string {
 export async function cmdPurge(argv: string[]): Promise<number> {
   const args = parseArgs(
     argv,
-    { 'older-than': 'string', states: 'string', project: 'string', yes: 'boolean', workspaces: 'boolean', vacuum: 'boolean' },
+    { 'older-than': 'string', states: 'string', project: 'string', yes: 'boolean', workspaces: 'boolean', 'include-published': 'boolean', vacuum: 'boolean' },
     'purge'
   )
   if (args.helpRequested) {
@@ -55,12 +58,13 @@ export async function cmdPurge(argv: string[]): Promise<number> {
   const yes = args.bool('yes')
   const project = args.str('project')
   const withWorkspaces = args.bool('workspaces')
+  const includePublished = args.bool('include-published')
 
   const { config, store } = openContext()
   try {
     const runPurge = (dryRun: boolean): PurgeResult => {
       try {
-        return store.purge({ before, states, dryRun, project })
+        return store.purge({ before, states, dryRun, project, includePublished })
       } catch (err) {
         // Invalid --states etc. must surface as a clean one-liner, not a stack.
         if (err instanceof Error && !(err instanceof CliError)) throw new CliError(err.message)
@@ -82,7 +86,7 @@ export async function cmdPurge(argv: string[]): Promise<number> {
     const ctx = { store, workspacesDir: config.workspacesDir, dbPath: config.dbPath }
     try {
       if (withWorkspaces && yes) {
-        const res = await cleanupApply(ctx, { before, states, project, workspaces: true, sizes: false })
+        const res = await cleanupApply(ctx, { before, states, project, workspaces: true, includePublished, sizes: false })
         result = res.purge ?? dry
         workspaces = res.preview.groups.flatMap((g) => g.workspaces)
       } else {

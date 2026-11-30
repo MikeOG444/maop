@@ -100,3 +100,19 @@ it('previews by project and age, confirms exactly, and applies the previewed par
   await flush()
   expect(view.textContent).toContain('Cleaned up')
 })
+
+it('published results: a checkbox opts in, and the confirmation names what is forgotten', async () => {
+  const { renderStorage, confirmationText } = await import('../public/cleanup.js')
+  const view = document.getElementById('view')
+  await renderStorage(view, () => true)
+  const box = view.querySelector('[data-cl-inc="includePublished"]')
+  expect(box.checked).toBe(false)
+  box.checked = true
+  box.dispatchEvent(new Event('change', { bubbles: true }))
+  view.querySelector('#cl-preview').click()
+  await flush()
+  await flush()
+  expect(calls.find((c) => c.url.startsWith('/api/cleanup/preview')).url).toContain('includePublished=1')
+  const withPublished = { ...preview, groups: [{ ...preview.groups[0], publishedForgotten: [{ id: 'r1', title: 'Shipped', branch: 'maop/shipped-abc123' }] }] }
+  expect(confirmationText(withPublished).lines).toContain('Forget published result "Shipped" (branch maop/shipped-abc123 stays in the repository)')
+})

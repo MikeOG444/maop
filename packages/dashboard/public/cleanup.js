@@ -28,6 +28,7 @@ const form = {
   records: true,
   workers: true,
   workspaces: true,
+  includePublished: false,
 }
 let preview = null // the last preview shown, with the params it was computed for
 let lastApplied = null
@@ -54,6 +55,7 @@ function params() {
   p.set('records', form.records ? '1' : '0')
   p.set('workers', form.workers ? '1' : '0')
   p.set('workspaces', form.workspaces ? '1' : '0')
+  if (form.includePublished) p.set('includePublished', '1')
   return p
 }
 
@@ -100,6 +102,8 @@ function retentionHtml(r) {
       <button data-ret-save="">Save</button>
       ${r.globalDays == null ? '<span class="muted">currently off</span>' : `<span class="muted">currently ${Number(r.globalDays)} days</span>`}
       ${last ? `<span class="muted">· last automatic run ${timeSpan(last.at, '')}</span>` : ''}</div>
+    <div class="kv-line"><label class="inline"><input type="checkbox" id="ret-published" ${r.includePublished ? 'checked' : ''}>
+      Also forget published results</label> <span class="muted">PRDs whose result was published, merged or pushed are kept unless this is on; their branches stay in the repository either way.</span></div>
     <div class="table-wrap"><table>
       <thead><tr><th>Project</th><th>Own setting (days)</th><th>Applies</th><th title="Records last updated before this time may have been deleted">History</th></tr></thead>
       <tbody>${rows}</tbody></table></div>`
@@ -118,6 +122,7 @@ function formHtml(projects) {
         <label class="inline"><input type="checkbox" data-cl-inc="records" ${form.records ? 'checked' : ''}> task records</label>
         <label class="inline"><input type="checkbox" data-cl-inc="workspaces" ${form.workspaces ? 'checked' : ''}> workspaces</label>
         <label class="inline"><input type="checkbox" data-cl-inc="workers" ${form.workers ? 'checked' : ''}> stale worker entries</label>
+        <label class="inline" title="PRDs whose verified result was published, merged or pushed are kept unless this is checked. Their branches stay in the repository either way."><input type="checkbox" data-cl-inc="includePublished" ${form.includePublished ? 'checked' : ''}> published results</label>
       </fieldset>
       <button class="primary" id="cl-preview">Preview</button>
     </div>`
@@ -136,10 +141,13 @@ function groupHtml(g) {
     ${buckets.length ? `<table><thead><tr><th>Age</th><th>Task records</th><th>Workspaces</th><th>Space</th></tr></thead><tbody>
       ${buckets.map((b) => `<tr><td>${esc(b.label)}</td><td>${Number(b.tasks)}</td><td>${Number(b.workspaces)}</td><td>${esc(formatBytes(b.workspaceBytes))}</td></tr>`).join('')}
     </tbody></table>` : '<div class="muted">Nothing to delete here.</div>'}
+    ${g.publishedForgotten?.length ? `<div class="pj-health" role="note"><b>${plural(g.publishedForgotten.length, 'published result')} will be forgotten.</b>
+      Their branches stay in the repository; MAOP will no longer show them.<ul class="crit-list">
+      ${g.publishedForgotten.map((r) => `<li>${esc(r.title)} ${r.branch ? `<span class="mono">${esc(r.branch)}</span>` : '<span class="muted">branch unknown</span>'}</li>`).join('')}</ul></div>` : ''}
     ${g.tasks.length ? `<details><summary>${plural(g.tasks.length, 'task record')} to delete</summary><ul class="crit-list">
       ${g.tasks.map((t) => `<li>${esc(t.title)} <span class="chip">${esc(t.state)}</span> ${timeSpan(t.updatedAt)}</li>`).join('')}</ul></details>` : ''}
     ${reclaim.length ? `<details><summary>${plural(reclaim.length, 'workspace')} to remove (${esc(formatBytes(g.reclaimableBytes))})</summary><ul class="crit-list">
-      ${reclaim.map((w) => `<li class="mono">${esc(w.path)} <span class="muted">${esc(formatBytes(w.bytes))}</span></li>`).join('')}</ul></details>` : ''}
+      ${reclaim.map((w) => `<li class="mono">${esc(w.path)} <span class="muted">${esc(formatBytes(w.bytes))}${w.rescue?.length ? ` · first saves ${plural(w.rescue.length, 'commit')} into the project hub` : ''}</span></li>`).join('')}</ul></details>` : ''}
     ${g.skipped.length || kept.length ? `<details open><summary>Protected (${g.skipped.length + kept.length})</summary><ul class="crit-list">
       ${g.skipped.map((s) => `<li>${esc(s.title)} <span class="chip">${esc(s.state)}</span> — <span class="muted">${esc(s.reason)}</span></li>`).join('')}
       ${kept.map((w) => `<li><span class="mono">${esc(w.name)}</span> — <span class="muted">${esc(w.reason ?? '')}</span></li>`).join('')}
@@ -179,6 +187,9 @@ export function confirmationText(p) {
   const lines = [`Delete ${plural(t.tasks, 'finished task record')} with all their history (${plural(t.rows, 'row')})`]
   if (p.include.workspaces) lines.push(`Remove ${plural(t.workspaces, 'workspace directory', 'workspace directories')} (${formatBytes(t.workspaceBytes)})`)
   if (p.include.workers) lines.push(`Remove ${plural(t.workers, 'stale worker entry', 'stale worker entries')}`)
+  for (const g of p.groups) {
+    for (const r of g.publishedForgotten ?? []) lines.push(`Forget published result "${r.title}"${r.branch ? ` (branch ${r.branch} stays in the repository)` : ' (its branch stays in the repository)'}`)
+  }
   const kept = []
   for (const g of p.groups) {
     for (const s of g.skipped) kept.push(`${s.title}: ${s.reason}`)
@@ -303,8 +314,25 @@ async function saveRetention(projectId) {
   }
 }
 
+async function saveRetentionPublished(includePublished) {
+  const by = await identity()
+  if (!by) return
+  try {
+    await api('/api/retention', { method: 'PUT', body: { includePublished, by } })
+    toast(includePublished ? 'Retention will also forget published results' : 'Retention keeps published results', 'ok')
+    retention = await api('/api/retention')
+    paint()
+  } catch {
+    /* toast shown */
+  }
+}
+
 function onChange(e) {
   const el = e.target
+  if (el.id === 'ret-published') {
+    saveRetentionPublished(el.checked)
+    return
+  }
   if (el.id === 'cl-project') form.project = el.value
   else if (el.id === 'cl-age') form.olderThan = el.value
   else if (el.dataset.clState) {

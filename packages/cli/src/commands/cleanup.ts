@@ -20,8 +20,8 @@ import { age, bold, dim, table, truncate } from '../output.ts'
 const HELP = `${bold('maop cleanup')} — preview, then apply, removal of finished records, stale workers and workspaces
 
 Usage:
-  maop cleanup [--project p] [--older-than 30d] [--states done,canceled] [--workers] [--workspaces] [--yes] [--vacuum] [--json]
-  maop cleanup retention [--days N | --off] [--project p]
+  maop cleanup [--project p] [--older-than 30d] [--states done,canceled] [--workers] [--workspaces] [--include-published] [--yes] [--vacuum] [--json]
+  maop cleanup retention [--days N | --off] [--project p] [--include-published | --keep-published]
   maop cleanup sizes [--json]
 
 Without --yes this is a preview: it shows, per project and age, what would be
@@ -37,6 +37,9 @@ Options:
                    before --worker-age (default: the same age as --older-than)
   --worker-age D   Age for stale workers
   --workspaces     Also remove reclaimable workspace directories
+  --include-published
+                   Also forget PRDs whose verified result was published, merged or
+                   pushed (default: kept). Their maop/... branches stay in the repository.
   --yes            Apply
   --vacuum         Run VACUUM afterwards to give the database file space back
   --json           Machine-readable output
@@ -44,15 +47,19 @@ Options:
 
 Never removed: active work; records with a pending decision, active claim or
 unresolved external action; records a surviving task still needs (child,
-dependency, supersession, a delivery its result links); a workspace holding
-the only copy of a commit (every branch tip and delivery commit must already be
-in the project repository or its MAOP hub); _-prefixed directories (the hub);
-a project's own checkout.
+dependency, supersession, a delivery its result links); published results
+(unless --include-published); a workspace holding the only copy of a commit
+(every ref, HEAD, reflog and delivery commit must be reachable in the project
+repository or its MAOP hub — apply first saves the rest into the hub under
+refs/maop/rescue/..., or keeps the workspace when there is no hub); a
+workspace with uncommitted changes; a non-empty folder that is not a MAOP
+workspace; _-prefixed directories (the hub); a project's own checkout.
 
 Retention: 'maop cleanup retention --days 90' sets the global default;
 '--project p --days 30' overrides it for one project (the project value wins);
-'--off' clears it. The orchestrator applies retention at start and hourly,
-only where days are set.`
+'--off' clears it. '--include-published' / '--keep-published' sets whether
+retention also forgets published results (default: kept). The orchestrator
+applies retention at start and hourly, only where days are set.`
 
 function ageFlag(raw: string | undefined, flag: string): number | undefined {
   if (raw === undefined) return undefined
@@ -86,6 +93,11 @@ export function printPreview(p: CleanupPreview, applied?: CleanupApplyResult): v
       console.log(applied ? '  Deleted records:' : '  Would delete records:')
       for (const t of g.tasks) console.log(`    ${t.id}  ${t.state.padEnd(10)} ${truncate(t.title, 44)}  ${dim(age(t.updatedAt))}`)
     }
+    if (g.publishedForgotten?.length) {
+      console.log(applied ? '  Forgot published results:' : '  Published results that will be forgotten:')
+      for (const r of g.publishedForgotten) console.log(`    ${r.id}  ${truncate(r.title, 36)}  ${r.branch ? `branch ${r.branch}` : dim('(branch unknown)')}`)
+      console.log(dim('    Their branches stay in the repository; MAOP will no longer know about them.'))
+    }
     if (g.skipped.length) {
       console.log('  Kept records:')
       for (const s of g.skipped) console.log(`    ${s.id}  ${truncate(s.title, 36)}  ${dim(s.reason)}`)
@@ -94,7 +106,7 @@ export function printPreview(p: CleanupPreview, applied?: CleanupApplyResult): v
     const kept = g.workspaces.filter((w) => !w.reclaimable)
     if (reclaim.length) {
       console.log(applied ? '  Removed workspaces:' : '  Would remove workspaces:')
-      for (const w of reclaim) console.log(`    ${w.path}  ${dim(formatBytes(w.bytes))}`)
+      for (const w of reclaim) console.log(`    ${w.path}  ${dim(formatBytes(w.bytes))}${w.rescue?.length ? dim(` — first saves ${w.rescue.length} commit(s) into the project hub`) : ''}`)
     }
     if (kept.length) {
       console.log('  Kept workspaces:')
@@ -119,6 +131,7 @@ export function printPreview(p: CleanupPreview, applied?: CleanupApplyResult): v
   }
   if (applied) {
     if (applied.keptAtApply.length) for (const k of applied.keptAtApply) console.log(dim(`kept at apply: ${k.path} — ${k.reason}`))
+    for (const r of applied.rescued ?? []) console.log(dim(`saved commits of ${r.path} into the hub: ${r.refs.join(', ')}`))
     console.log(`Freed ${formatBytes(applied.freedBytes)} of workspace space${applied.vacuumed ? '; VACUUM complete' : ''}`)
   } else {
     console.log(`\n${dim('Preview — nothing was deleted.')} Run again with ${bold('--yes')} to apply.`)
@@ -126,7 +139,11 @@ export function printPreview(p: CleanupPreview, applied?: CleanupApplyResult): v
 }
 
 async function cmdRetention(argv: string[]): Promise<number> {
-  const args = parseArgs(argv, { days: 'number', off: 'boolean', project: 'string', json: 'boolean', by: 'string' }, 'cleanup retention')
+  const args = parseArgs(
+    argv,
+    { days: 'number', off: 'boolean', project: 'string', 'include-published': 'boolean', 'keep-published': 'boolean', json: 'boolean', by: 'string' },
+    'cleanup retention'
+  )
   if (args.helpRequested) {
     console.log(HELP)
     return 0
@@ -135,10 +152,12 @@ async function cmdRetention(argv: string[]): Promise<number> {
   try {
     const project = args.str('project')
     if (args.has('days') && args.bool('off')) throw new CliError('use either --days N or --off, not both')
-    if (args.has('days') || args.bool('off')) {
-      const days = args.bool('off') ? null : (args.num('days') as number)
+    if (args.bool('include-published') && args.bool('keep-published')) throw new CliError('use either --include-published or --keep-published, not both')
+    const includePublished = args.bool('include-published') ? true : args.bool('keep-published') ? false : undefined
+    if (args.has('days') || args.bool('off') || includePublished !== undefined) {
+      const days = args.bool('off') ? null : args.has('days') ? (args.num('days') as number) : undefined
       try {
-        setRetention(store, { days, project }, asActor(args.str('by')))
+        setRetention(store, { days, project, includePublished }, asActor(args.str('by')))
       } catch (err) {
         if (err instanceof CleanupInputError) throw new CliError(err.message)
         throw err
@@ -154,6 +173,7 @@ async function cmdRetention(argv: string[]): Promise<number> {
     console.log(
       `${bold('Retention')} — global default: ${view.globalDays === null ? 'off (records are kept until you clean up)' : `${view.globalDays} days`}`
     )
+    console.log(`  published results: ${view.includePublished ? 'forgotten too (their branches stay in the repository)' : 'kept'}`)
     const rows = view.projects
       .filter((p) => !project || p.id === project)
       .map((p) => [
@@ -215,6 +235,7 @@ export async function cmdCleanup(argv: string[]): Promise<number> {
       workers: 'boolean',
       'worker-age': 'string',
       workspaces: 'boolean',
+      'include-published': 'boolean',
       yes: 'boolean',
       vacuum: 'boolean',
       json: 'boolean',
@@ -235,6 +256,7 @@ export async function cmdCleanup(argv: string[]): Promise<number> {
     workers: args.bool('workers'),
     staleWorkerAgeMs: ageFlag(args.str('worker-age'), '--worker-age'),
     workspaces: args.bool('workspaces'),
+    includePublished: args.bool('include-published'),
     vacuum: args.bool('vacuum'),
   }
   const { config, store } = openContext()

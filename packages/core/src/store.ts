@@ -2005,12 +2005,12 @@ export class Store {
    * shared computation; a real purge also advances each affected project's
    * `purgedBefore:<id>` watermark.
    */
-  purge(opts: { before: string; states?: TaskState[]; dryRun?: boolean; project?: string }, actor = 'system'): PurgeResult {
+  purge(opts: { before: string; states?: TaskState[]; dryRun?: boolean; project?: string; includePublished?: boolean }, actor = 'system'): PurgeResult {
     const states = opts.states ?? [...PURGE_DEFAULT_STATES]
     validatePurgeStates(states)
     const dryRun = opts.dryRun ?? false
     return this.db.transaction((): PurgeResult => {
-      const { taskIds, skipped } = purgeEligibility(this.db, { before: opts.before, states, project: opts.project })
+      const { taskIds, skipped } = purgeEligibility(this.db, { before: opts.before, states, project: opts.project, includePublished: opts.includePublished })
       const projectsHit = dryRun ? [] : this.projectsOf(taskIds)
       const tables: { name: string; col: string }[] = [
         { name: 'tasks', col: 'id' },

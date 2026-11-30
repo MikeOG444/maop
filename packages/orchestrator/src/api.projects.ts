@@ -127,7 +127,7 @@ export function mountProjectRoutes(app: Hono, opts: ProjectRoutesOptions): void 
   const registry = store.projects
   // the configured project always exists, even before it has a task
   registry.registerLegacy(config.project)
-  const setupCtx = (): SetupContext => ({ registry, workspacesDir: config.workspacesDir, cwd: config.root })
+  const setupCtx = (): SetupContext => ({ registry, workspacesDir: config.workspacesDir, maopRoot: config.root, cwd: config.root })
 
   /** PRD and draft counts per project, from the same PRD list the Board shows. */
   const prdCounts = (): Map<string, { prds: number; drafts: number; activePrds: number }> => {

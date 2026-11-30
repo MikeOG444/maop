@@ -51,7 +51,7 @@ warnings). --dry-run stops there. Problems print with a hint and exit 1.
 const FLAGS = { all: 'boolean', json: 'boolean', name: 'string', path: 'string', 'dry-run': 'boolean', clear: 'boolean', by: 'string' } as const
 
 function setupCtx(ctx: CliContext): SetupContext {
-  return { registry: ctx.store.projects, workspacesDir: ctx.config.workspacesDir, cwd: process.cwd() }
+  return { registry: ctx.store.projects, workspacesDir: ctx.config.workspacesDir, maopRoot: ctx.config.root, cwd: process.cwd() }
 }
 
 function withContext<T>(fn: (ctx: CliContext) => Promise<T>): Promise<T> {

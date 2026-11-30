@@ -30,6 +30,8 @@ import {
   type EventRecord,
   type ExternalAction,
   orderPlanChildren,
+  planChildKey,
+  resolvedClosing,
   type ParsedWorkerOutcome,
   PLANNER_ROLE,
   type PlanRecord,
@@ -83,6 +85,11 @@ export function chunk<T>(items: readonly T[], size: number): T[][] {
 }
 
 const PURGE_CHUNK_SIZE = 500
+
+/** sha256 of a value's JSON: plan and child-assignment identity. */
+function hashJson(value: unknown): string {
+  return createHash('sha256').update(JSON.stringify(value ?? null)).digest('hex')
+}
 
 /** blockedReason prefix of a task held because its handoff is incomplete. */
 export const HANDOFF_HOLD = 'Handoff incomplete:'
@@ -1228,39 +1235,7 @@ export class Store {
     switch (outcome.status) {
       case 'delivered': {
         const isPlanning = claim.role === PLANNER_ROLE && outcome.plan
-        if (isPlanning && outcome.plan) {
-          // Validate every child's handoff before creating any: a plan with an
-          // incomplete child is rejected whole, so no partial tree dispatches.
-          const rejected = this.planHandoffProblems(task, outcome.plan.children)
-          if (rejected.length) return this.rejectPlan(claim, task, who, rejected)
-          // dependencies first, so a child is born with its sibling deps: it can
-          // never be routed or claimed in a state where they are missing
-          const specs = outcome.plan.children
-          const created: string[] = []
-          const idByKey = new Map<string, string>()
-          for (const i of orderPlanChildren(specs)) {
-            const { key, dependsOn, requirements, ...childSpec } = specs[i]!
-            const deps = [...new Set([...childSpec.deps, ...dependsOn.map((k) => idByKey.get(k)!)])]
-            const child = this.createTask(
-              { ...childSpec, deps, parentId: task.id, project: childSpec.project ?? task.project },
-              who,
-              { requirements, planKey: key }
-            )
-            created[i] = child.id
-            if (key !== undefined) idByKey.set(key, child.id)
-          }
-          const childIds = created
-          const newDeps = [...new Set([...task.deps, ...childIds])]
-          // refund the execute attempt: planning rounds must not consume the
-          // execution retry budget (mirrors releaseClaim and scope_mismatch)
-          this.db
-            .prepare(`UPDATE tasks SET deps = ?, role = ?, state = 'tasked', attempts = ?, run_after = NULL, blocked_reason = NULL, updated_at = ? WHERE id = ?`)
-            .run(J.str(newDeps), outcome.plan.role ?? task.role ?? null, claim.attempt - 1, nowIso(), task.id)
-          this.db.prepare(`DELETE FROM checkpoints WHERE task_id = ? AND step = 'execute'`).run(task.id)
-          this.event(task.id, EVENT.TASK_STATE, who, { to: 'tasked', from: [from], plan: true, children: childIds })
-          if (outcome.artifact) this.recordDelivery(claim, outcome, who)
-          return 'planned'
-        }
+        if (isPlanning && outcome.plan) return this.applyPlan(claim, task, outcome, who)
         const versionProblems = checkDeliveryVersion(outcome.artifact ?? { kind: 'none' }, outcome.checks)
         if (versionProblems.length) {
           return this.completeExecute(claim, task, { ...outcome, status: 'failed', notes: `delivery rejected: ${versionProblems.join('; ')}` }, who)
@@ -1301,6 +1276,138 @@ export class Store {
         return 'retry'
       }
     }
+  }
+
+  /**
+   * Apply a planner's plan to `task`, idempotently (task-records.md §6.2).
+   * Children are matched to existing ones by plan key. An identical replay
+   * changes nothing and is recorded as replayed. A changed assignment under
+   * an existing key rejects the whole plan: the child needs an explicit
+   * revision, or a replacement under a new key. New children must pass the
+   * handoff contract, inherit the root's pinned source references, and are
+   * created upstream-first so each is born with its deps. Runs inside
+   * completeStep's transaction.
+   */
+  private applyPlan(claim: Claim, task: Task, outcome: ParsedWorkerOutcome, who: string): string {
+    const plan = outcome.plan!
+    const from: TaskState = 'executing'
+    const size = plan.assessment?.size ?? 'unstated'
+    const closing = resolvedClosing(plan)
+    const planHash = hashJson({ size, role: plan.role ?? null, parent: plan.parent ?? null, children: plan.children })
+    const record = (status: PlanRecord['status'], children: PlanRecord['children'], stopReason: string | null = null) =>
+      this.db
+        .prepare(
+          `INSERT INTO plans(id, task_id, revision, attempt, size, rationale, status, plan_hash, children, stop_reason, created_by, created_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`
+        )
+        .run(newId('pl'), task.id, task.revision, claim.attempt, size, plan.assessment?.rationale ?? '', status, planHash, J.str(children), stopReason, who, nowIso())
+    const backToTasked = (fields: { deps?: string[]; role?: string | null; closing?: string | null }) => {
+      // refund the execute attempt: planning rounds must not consume the
+      // execution retry budget (mirrors releaseClaim and scope_mismatch)
+      this.db
+        .prepare(
+          `UPDATE tasks SET deps = ?, role = ?, closing = ?, state = 'tasked', attempts = ?, run_after = NULL, blocked_reason = NULL, updated_at = ? WHERE id = ?`
+        )
+        .run(
+          J.str(fields.deps ?? task.deps),
+          fields.role === undefined ? (task.role ?? null) : fields.role,
+          fields.closing === undefined ? task.closing : fields.closing,
+          claim.attempt - 1,
+          nowIso(),
+          task.id
+        )
+      this.db.prepare(`DELETE FROM checkpoints WHERE task_id = ? AND step = 'execute'`).run(task.id)
+    }
+
+    const existing = new Map(this.listTasks({ parentId: task.id, limit: 2000 }).map((c) => [c.planKey ?? c.title, c]))
+
+    // An identical replay of a plan already applied at this revision changes nothing.
+    const applied = this.listPlans(task.id).filter((p) => p.status === 'applied' && p.revision === task.revision)
+    if (applied.some((p) => p.planHash === planHash)) {
+      record('replayed', plan.children.map((c) => ({ key: planChildKey(c), taskId: existing.get(planChildKey(c))?.id ?? '', reused: true })))
+      backToTasked({})
+      this.event(task.id, EVENT.TASK_STATE, who, { to: 'tasked', from: [from], plan: true, replayed: true })
+      return 'replayed'
+    }
+
+    // A key already in the tree names the same assignment, or the plan is rejected.
+    const changed: string[] = []
+    for (const c of plan.children) {
+      const prior = existing.get(planChildKey(c))
+      if (prior?.planKey && this.planSpecHashOf(prior.id) !== hashJson(c)) {
+        changed.push(
+          `key "${planChildKey(c)}" already names ${prior.id} '${prior.title}', and this plan changes its assignment. ` +
+            `Revise that child explicitly (maop task revise ${prior.id} --file patch.json) or replace it under a new key`
+        )
+      }
+    }
+    if (changed.length) return this.rejectPlan(claim, task, who, changed)
+
+    const fresh = plan.children.filter((c) => !existing.has(planChildKey(c)))
+    const rootDocs = this.rootOf(task.id).context.filter((r) => r.startsWith('doc:'))
+    const withSources = (c: (typeof fresh)[number]) => ({ ...c, context: [...new Set([...c.context, ...rootDocs])] })
+    const rejected = this.planHandoffProblems(task, fresh.map(withSources))
+    if (rejected.length) return this.rejectPlan(claim, task, who, rejected)
+
+    // dependencies first, so a child is born with its sibling deps: it can
+    // never be routed or claimed in a state where they are missing
+    const idByKey = new Map([...existing].map(([k, t]) => [k, t.id]))
+    const children: PlanRecord['children'] = []
+    for (const i of orderPlanChildren(plan.children, new Set(existing.keys()))) {
+      const spec = plan.children[i]!
+      const key = planChildKey(spec)
+      const prior = existing.get(key)
+      if (prior) {
+        children[i] = { key, taskId: prior.id, reused: true }
+        continue
+      }
+      const { key: _k, dependsOn, requirements, kind: _kind, ...childSpec } = withSources(spec)
+      const deps = [...new Set([...childSpec.deps, ...dependsOn.map((k) => idByKey.get(k)!)])]
+      const child = this.createTask(
+        { ...childSpec, deps, parentId: task.id, project: childSpec.project ?? task.project },
+        who,
+        { requirements, planKey: key, planSpecHash: hashJson(spec) }
+      )
+      idByKey.set(key, child.id)
+      children[i] = { key, taskId: child.id, reused: false }
+    }
+    const childIds = children.map((c) => c.taskId)
+    record('applied', children)
+    backToTasked(
+      closing
+        ? { deps: [...new Set([...task.deps, ...childIds])], role: closing.mode === 'combine' ? closing.role : null, closing: closing.mode }
+        : { role: plan.role ?? task.role ?? null, closing: null }
+    )
+    this.event(task.id, EVENT.TASK_STATE, who, {
+      to: 'tasked',
+      from: [from],
+      plan: true,
+      size,
+      children: childIds,
+      reused: children.filter((c) => c.reused).map((c) => c.taskId),
+    })
+    if (outcome.artifact) this.recordDelivery(claim, outcome, who)
+    return 'planned'
+  }
+
+  private planSpecHashOf(taskId: string): string | null {
+    const r = this.db.prepare(`SELECT plan_spec_hash FROM tasks WHERE id = ?`).get(taskId) as { plan_spec_hash: string | null } | undefined
+    return r?.plan_spec_hash ?? null
+  }
+
+  /**
+   * Send a planned task back to planning, keeping its work tree: the next
+   * plan reuses children by key. For the owner after a stop, or to add work
+   * a parent's own criteria showed missing. Null when the task has never been
+   * planned, is terminal, or has a step running.
+   */
+  requestReplan(taskId: string, actor: string, reason: string): Task | null {
+    const task = this.getTask(taskId)
+    if (!task || TERMINAL_STATES.includes(task.state)) return null
+    if (this.listPlans(taskId).length === 0 && this.listTasks({ parentId: taskId, limit: 1 }).length === 0) return null
+    return this.transition(taskId, ['tasked', 'ready', 'blocked', 'delivered', 'awaiting_approval', 'intake'], 'planning', actor, {
+      data: { replan: true, reason },
+    })
   }
 
   /** Handoff problems of a plan's children, one line per incomplete child; empty when every child is complete. */

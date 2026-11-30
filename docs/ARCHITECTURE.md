@@ -155,12 +155,21 @@ Role versions are content hashes and dispatch is pinned (`role_pins`), so an edi
 
 ### Retention and purge
 
-Nothing is deleted silently. Task history — events, deliveries, verifications, runs — accumulates until a human runs `maop purge`, the explicit retention mechanism:
+Nothing is deleted without the owner asking for it: either by running a cleanup, or by setting retention days. Task history — events, deliveries, verifications, runs — accumulates until then. `Store.purge` is the one deletion path for records (`maop purge`, `maop cleanup`, the dashboard Storage view, and the retention loop all end there):
 
 - It deletes only tasks in terminal states (`done`, `canceled`, `superseded` by default; `failed` only when asked for explicitly) whose last update is older than the given cutoff, together with all their dependent rows (revisions, claims, events, deliveries, verifications, checkpoints, runs, decisions, external actions).
-- It refuses to orphan live work: a task with a pending decision, a child that is not itself purgeable, or a surviving task depending on it is skipped — and a skipped task in turn rescues its own parents and dependencies.
+- It refuses to orphan live work: a task with a pending decision, an unresolved external action, a child that is not itself purgeable, a surviving task depending on it, or a surviving result linking its delivery is skipped — and a skipped task in turn rescues its own parents, dependencies and linked deliveries. The eligibility is one computation (`core/src/purge.ts`) shared by dry run, purge, cleanup preview and apply.
+- It can be limited to one project, and each real purge advances that project's watermark setting `purgedBefore:<projectId>` (an ISO cutoff: history before it may be incomplete; metrics read it to warn).
 - A dry run computes the identical result (task ids, per-table counts, skip reasons) with zero writes; run one first.
 - A real purge appends a single global `purge` event recording what was removed, so even the deletion is audited.
+
+### Cleanup, storage and retention
+
+`core/src/cleanup.ts` previews, per project and age bucket, what can go: terminal task records (with every skip reason), stale worker entries (offline, past an age, no active claim) and reclaimable workspace directories (sizes in bytes), plus the database size (file + WAL) and workspace sizes per project. Apply recomputes everything — it never trusts a preview — and records one `cleanup` event. A workspace is reclaimable only if its task is gone or finished and every branch tip, HEAD and delivery commit it holds is already in the project repository or the project's MAOP hub (`<workspacesDir>/_hub/<projectId>.git`); `_`-prefixed directories and project checkouts are never touched. Retention (`maop cleanup retention`, dashboard Storage view) is off unless days are set globally or per project (the project value wins); the orchestrator applies it at start and hourly, archived projects included. Surfaces: `maop cleanup [--project p] [--older-than 30d] [--workers] [--workspaces] [--yes] [--vacuum] [--json]`, `maop cleanup retention`, `maop cleanup sizes`; `GET /api/cleanup/preview`, `POST /api/cleanup/apply`, `GET/PUT /api/retention`, `GET /api/storage`. The normative rules are in [execution.md §7](spec/execution.md).
+
+### Active-by-default views
+
+The dashboard keeps current work in front: the Board and the attention list show non-terminal tasks plus anything finished in the last 24 hours, and leave out archived projects (`/api/board`, `/api/attention`; `?history=1` shows everything, `?includeArchived=1` adds archived projects' current work). The Board's "Show history" and the Workers view's "Show offline (N)" toggles are remembered per browser and reflected in the address (`#board/history`, `#workers/offline`). Archiving deletes nothing.
 
 ## What's deliberately out (v0.3)
 

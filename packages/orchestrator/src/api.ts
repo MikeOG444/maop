@@ -21,6 +21,7 @@ import {
 import type { Catalog } from '@maop/catalog'
 import type { WorkerPool } from './pool.ts'
 import { listPrds, prdProgress, ProgressContext } from './progress.ts'
+import { mountProjectRoutes, projectFilter } from './api.projects.ts'
 
 export interface ApiOptions {
   config: MaopConfig
@@ -77,6 +78,11 @@ function serveStatic(reqPath: string): Response | null {
   } catch {
     return null
   }
+}
+
+/** Needs-you items in one project (decisions with no task belong to "all projects" only). */
+function inProject<T extends { task: { id: string } | null }>(store: Store, items: T[], project: string | undefined): T[] {
+  return project ? items.filter((i) => i.task !== null && store.getTask(i.task.id)?.project === project) : items
 }
 
 export function createApp(opts: ApiOptions): Hono {
@@ -207,12 +213,16 @@ export function createApp(opts: ApiOptions): Hono {
   // PRDs it belongs to, what needs the owner, and any pool problem.
   app.get('/api/board', (c) => {
     const ctx = progress()
+    const project = projectFilter(c) // ?project= narrows every list; '' or absent = all projects
     // newest first under the cap, so recent work is never the part that drops off
-    const tasks = store.listTasks({ newestFirst: true, limit: 2000 }).map((t) => ({ ...t, status: ctx.explain(t), prd: ctx.prdOf(t) }))
-    return c.json({ tasks, prds: listPrds(ctx), needsYou: ctx.needsYou(), pool: ctx.poolProblem() })
+    const tasks = store.listTasks({ newestFirst: true, limit: 2000, project }).map((t) => ({ ...t, status: ctx.explain(t), prd: ctx.prdOf(t) }))
+    return c.json({ tasks, prds: listPrds(ctx).filter((p) => !project || p.project === project), needsYou: inProject(store, ctx.needsYou(), project), pool: ctx.poolProblem() })
   })
 
-  app.get('/api/prds', (c) => c.json(listPrds(progress())))
+  app.get('/api/prds', (c) => {
+    const project = projectFilter(c)
+    return c.json(listPrds(progress()).filter((p) => !project || p.project === project))
+  })
 
   // A PRD's progress view: its annotated work tree, what needs the owner,
   // the verified results, and the pool problem holding its work. Any task id
@@ -223,7 +233,7 @@ export function createApp(opts: ApiOptions): Hono {
     return c.json(prdProgress(progress(), store.rootOf(id).id))
   })
 
-  app.get('/api/attention', (c) => c.json(progress().needsYou()))
+  app.get('/api/attention', (c) => c.json(inProject(store, progress().needsYou(), projectFilter(c))))
 
   app.get('/api/tasks/:id/cost', (c) => {
     const cost = store.taskCost(c.req.param('id'))
@@ -448,6 +458,10 @@ export function createApp(opts: ApiOptions): Hono {
       }
     })
   )
+
+  // -- projects, settings, intake and release (api.projects.ts) ---------------------
+
+  mountProjectRoutes(app, { config: opts.config, store, progress })
 
   // -- static dashboard (must stay last: catch-all) ----------------------------------
 

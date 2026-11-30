@@ -159,7 +159,10 @@ export function assessHandoff(task: HandoffSubject, purpose: HandoffPurpose, ctx
   if (!task.title.trim()) gap('title', 'no title')
   if (!task.outcome.trim()) gap('outcome', 'no outcome: what done means is not recorded')
   if (!task.owner.trim()) gap('owner', 'no accountable owner', `record an owner: maop task revise ${ref} --file patch.json`)
-  if (task.acceptanceCriteria.length === 0) {
+  // a whitespace-only criterion is not observable: it counts as none, and its
+  // presence beside real ones is still a gap
+  const blank = task.acceptanceCriteria.filter((c) => c.text.trim() === '')
+  if (task.acceptanceCriteria.length === blank.length) {
     gap(
       'acceptanceCriteria',
       'no acceptance criteria recorded',
@@ -167,6 +170,8 @@ export function assessHandoff(task: HandoffSubject, purpose: HandoffPurpose, ctx
         ? `${resolver} confirms them on a traceable revision: maop task confirm-criteria ${ref} --criterion "…"`
         : revise('observable acceptance criteria')
     )
+  } else if (blank.length) {
+    gap('acceptanceCriteria', `acceptance criteria ${blank.map((c) => c.id).join(', ')} are blank; every criterion must be observable`)
   } else if (new Set(task.acceptanceCriteria.map((c) => c.id)).size !== task.acceptanceCriteria.length) {
     gap('acceptanceCriteria', 'acceptance criteria ids are not unique')
   }

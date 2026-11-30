@@ -341,6 +341,9 @@ export const PlanOutputSchema = z
       if (c.kind === 'brief' && c.role) issue(`"${k}": a brief has no role; it gets its own planning pass (use "kind": "task" to execute it directly)`)
       if (!c.outcome.trim()) issue(`"${k}": needs an outcome`)
       if (c.acceptanceCriteria.length === 0) issue(`"${k}": needs at least one acceptance criterion`)
+      if (c.acceptanceCriteria.some((a) => (typeof a === 'string' ? a : 'text' in a ? a.text : 'x').trim() === '')) {
+        issue(`"${k}": an acceptance criterion is blank; every criterion must be observable`)
+      }
     }
   })
 export type PlanOutput = z.infer<typeof PlanOutputSchema>

@@ -33,7 +33,7 @@ This document is the normative contract for MAOP's task and result records: the 
 
 **[Implemented — v0.3]** **The handoff contract** (`packages/core/src/handoff.ts`, `assessHandoff`). A task is claimable only when its handoff is complete for the claim it leads to. Every handoff records:
 - a title, an outcome (what done means), and an accountable owner;
-- at least one observable acceptance criterion, each with a stable id (`AC-n`, or `PRD-n` for criteria intake took from the PRD, with the source line);
+- at least one observable acceptance criterion, each with a stable id; a whitespace-only criterion is not observable and is a gap, even beside real ones (`AC-n`, or `PRD-n` for criteria intake took from the PRD, with the source line);
 - a scope statement (`scope.notes`, `repo`, `paths`, `constraints` or `workspace`);
 - every `doc:` source reference pinned to its content (`doc:<path>@sha256:<hex>`);
 - every prerequisite in `deps` resolving to a task record.

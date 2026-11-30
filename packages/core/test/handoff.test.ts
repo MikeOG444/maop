@@ -278,3 +278,37 @@ describe('criterion references from a brief', () => {
     ])
   })
 })
+
+describe('blank acceptance criteria (PR #2 review)', () => {
+  it.each([['three spaces', '   '], ['a tab and newline', '\t\n']])('a criterion that is only %s is a gap and the task stays unclaimable', (_name, blank) => {
+    const t = store.createTask(fullSpec({ acceptanceCriteria: [blank] }), OWNER)
+    expect(t.state).toBe('intake')
+    expect(store.handoffGaps(t, 'execute').map((g) => g.field)).toContain('acceptanceCriteria')
+    store.db.prepare(`UPDATE tasks SET state = 'ready' WHERE id = ?`).run(t.id) // queued anyway (legacy / retry)
+    expect(claim(t, 'agent:w')).toBeNull()
+    store.holdIncompleteHandoffs('orchestrator')
+    expect(store.getTask(t.id)!.state).toBe('intake')
+  })
+
+  it('a blank criterion beside real ones is still a gap: every recorded criterion must be observable', () => {
+    const t = store.createTask(fullSpec({ acceptanceCriteria: ['tests pass', '   '] }), OWNER)
+    expect(store.handoffGaps(t, 'execute').find((g) => g.field === 'acceptanceCriteria')!.message).toMatch(/blank/)
+  })
+
+  it('a revision to a blank criterion sends the task back to intake', () => {
+    const t = store.createTask(fullSpec(), OWNER)
+    expect(store.reviseTask(t.id, { acceptanceCriteria: ['  '] }, 'edit', OWNER)!.state).toBe('intake')
+  })
+
+  it('a plan child with a blank criterion is rejected', () => {
+    const r = store.createTask(fullSpec({ title: 'PRD', role: undefined }), OWNER)
+    store.transition(r.id, ['tasked'], 'planning', 'test')
+    const c = claim(r, 'agent:p')!
+    const res = store.completeStep(c.claim.token, {
+      status: 'delivered',
+      plan: { assessment: { size: 'flat', rationale: 'r' }, parent: { mode: 'assemble' }, children: [{ ...fullSpec({ title: 'Kid' }), key: 'kid', acceptanceCriteria: ['   '] }] },
+    } as never, 'agent:p')
+    expect(res.ok).toBe(false) // the plan contract refuses it before the store sees it
+    expect(store.listTasks({ parentId: r.id })).toHaveLength(0)
+  })
+})

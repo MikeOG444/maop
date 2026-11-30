@@ -108,3 +108,10 @@ it('without --dispatch an incomplete PRD parks in intake with its gaps', async (
   expect(t!.state).toBe('intake')
   expect(t!.acceptanceCriteria).toEqual([])
 })
+
+it('refuses to dispatch when the only criterion is blank', async () => {
+  writeFileSync(join(dir, 'prd.md'), '# Launch\n\n## Scope\n\nDocs.\n')
+  await expect(cmdIntake(['prd.md', '--outcome', 'O', '--owner', 'mike', '--criterion', '   ', '--dispatch'])).rejects.toThrow(/no acceptance criteria/)
+  writeFileSync(join(dir, 'blank.md'), '# Launch\n\n## Scope\n\nDocs.\n\n## Acceptance criteria\n\n-    \n')
+  await expect(cmdIntake(['blank.md', '--outcome', 'O', '--owner', 'mike', '--dispatch'])).rejects.toThrow(/no acceptance criteria/)
+})

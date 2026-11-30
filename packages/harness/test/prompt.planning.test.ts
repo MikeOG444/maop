@@ -83,3 +83,13 @@ describe('oversized planning contract', () => {
     expect(prompt).toContain("plan rejected, handoff incomplete for 'A': scope")
   })
 })
+
+describe('verifying a parent', () => {
+  it("checks the result against the parent's own criteria and the original source", () => {
+    const a = assignment('verifier')
+    ;(a.claim as { step: string }).step = 'verify'
+    const prompt = buildPrompt(a, role, { isParent: true })
+    expect(prompt).toContain("Check this result against THIS task's own acceptance criteria and the original source (context doc: references), not the children's criteria.")
+    expect(prompt).toContain('doc:/tmp/prd.md')
+  })
+})

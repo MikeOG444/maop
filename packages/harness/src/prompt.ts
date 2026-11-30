@@ -21,6 +21,8 @@ export interface PromptExtras {
   planningBudget?: PlanningBudget
   /** For planning: why earlier plans for this task were rejected or stopped. */
   planFeedback?: string[]
+  /** The task has planned children: its result is checked against its own criteria. */
+  isParent?: boolean
 }
 
 /** How much planning this branch has left (core config.planning). */
@@ -255,6 +257,9 @@ export function buildPrompt(assignment: Assignment, role: PinnedRole, extras: Pr
       'Report exactly one result per criterion id listed above: { "id": "<id>", "status": "pass" | "fail" | "unchecked", "evidence": "<what you observed in THIS delivery>" }.',
       'Do not add, rename, or drop criteria, and do not derive new ones from the outcome or the source document. If a criterion cannot be checked, mark it unchecked and say why: the task then cannot be verified.',
       'Evidence must come from the exact delivery below: its stored content for inline text, its commit for code.',
+      ...(extras.isParent
+        ? ["Check this result against THIS task's own acceptance criteria and the original source (context doc: references), not the children's criteria."]
+        : []),
       'Finish with status "delivered" and a `verification` object carrying your verdict and per-criterion results.',
     ]
     if (extras.deliveryToVerify) {

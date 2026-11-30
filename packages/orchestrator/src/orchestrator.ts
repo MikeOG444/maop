@@ -89,8 +89,22 @@ export class Orchestrator {
 
     // c. route 'tasked' work per the routing table
     for (const task of store.listTasks({ state: 'tasked' })) {
-      // an assemble parent has no role by design; it is closed by MAOP (Task 6), never re-planned
-      if (!task.role && task.closing === 'assemble') continue
+      // An assemble parent has no role by design: MAOP closes it once every
+      // child is verified, and it is never sent back to planning by routing.
+      if (task.closing === 'assemble') {
+        const dead = task.deps
+          .map((d) => store.getTask(d))
+          .find((d) => d && (d.state === 'failed' || d.state === 'canceled' || d.state === 'superseded'))
+        if (dead) {
+          store.transition(task.id, ['tasked'], 'blocked', ACTOR, {
+            blockedReason: `Child '${dead.title}' is ${dead.state} and can no longer finish: revise the plan or run maop task replan ${task.id}`,
+            data: { reason: 'child_cannot_finish', childId: dead.id },
+          })
+        } else if (store.depsSatisfied(task)) {
+          store.assembleParent(task.id, ACTOR)
+        }
+        continue
+      }
       const role = task.role ? this.catalog.getRole(task.role) : undefined
       // Deps gate only the tasked→ready path: a task without a valid role goes
       // to planning immediately — the planner can plan while deps run.

@@ -88,6 +88,9 @@ export function chunk<T>(items: readonly T[], size: number): T[][] {
 
 const PURGE_CHUNK_SIZE = 500
 
+/** The deliverer recorded on assembled parent deliveries: MAOP itself, never a worker. */
+export const ASSEMBLER = 'maop:assembler'
+
 const DEFAULT_PLANNING: PlanningLimits = { maxDepth: 3, maxTasksPerIntake: 40, maxPlanningRounds: 3 }
 
 /** sha256 of a value's JSON: plan and child-assignment identity. */
@@ -1437,6 +1440,36 @@ export class Store {
     return 'planned'
   }
 
+  /**
+   * Assemble a parent's delivery from the exact verified versions of its
+   * children, without an execution agent (closing 'assemble'). The delivery
+   * links every child's verified version and is then verified independently
+   * against the parent's own criteria, like any other. Null unless the task is
+   * an assemble parent in 'tasked' whose children are all verified.
+   */
+  assembleParent(taskId: string, actor = 'orchestrator'): Task | null {
+    let done = false
+    this.db.transaction(() => {
+      const task = this.getTask(taskId)
+      if (!task || task.state !== 'tasked' || task.closing !== 'assemble' || !this.depsSatisfied(task)) return
+      const links = this.childLinks(task.id)
+      const children = this.listTasks({ parentId: task.id, limit: 2000 })
+      if (links.length !== children.length || links.length === 0) return
+      const attempt = this.listDeliveries(task.id).length + 1
+      const artifact = { kind: 'none' as const, summary: `Assembled from ${links.length} verified child outputs`, links }
+      this.db
+        .prepare(
+          `INSERT INTO deliveries(id, task_id, revision, attempt, artifact, checks, unresolved, evidence, created_by, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`
+        )
+        .run(newId('d'), task.id, task.revision, attempt, J.str(artifact), '[]', '[]', 'assembled by MAOP from the verified child outputs', ASSEMBLER, nowIso())
+      this.event(task.id, EVENT.DELIVERY_RECORDED, ASSEMBLER, { attempt, artifactKind: 'none', summary: artifact.summary, assembled: true })
+      this.db.prepare(`UPDATE tasks SET verify_attempts = 0 WHERE id = ?`).run(task.id)
+      this.setState(task.id, 'delivered', actor, 'tasked', { assembled: true })
+      done = true
+    }).immediate()
+    return done ? this.getTask(taskId)! : null
+  }
+
   private planSpecHashOf(taskId: string): string | null {
     const r = this.db.prepare(`SELECT plan_spec_hash FROM tasks WHERE id = ?`).get(taskId) as { plan_spec_hash: string | null } | undefined
     return r?.plan_spec_hash ?? null
@@ -1542,6 +1575,18 @@ export class Store {
         this.db.prepare(`DELETE FROM checkpoints WHERE task_id = ? AND step = 'verify'`).run(task.id)
         this.setState(task.id, 'verified', who, from)
         return 'verified'
+      }
+      if (task.closing === 'assemble') {
+        // Every child passed, yet the parent's own criteria are unmet: the
+        // parent stays open until the missing work is added (replan) or the
+        // parent is revised. Reassembling the same children cannot change it.
+        const unmet = matched.filter((r) => r.status !== 'pass').map((r) => `${r.id} ${r.criterion}`)
+        this.setState(task.id, 'blocked', who, from, { reason: 'parent_criteria_unmet' }, {
+          blockedReason:
+            `Parent criteria unmet: ${unmet.join('; ')}. Every child passed; revise the parent or replan to add the missing work ` +
+            `(maop task replan ${task.id}).`,
+        })
+        return 'parent_open'
       }
       if (task.attempts >= task.maxAttempts) {
         this.setState(task.id, 'failed', who, from, { reason: 'verification_failed_final' }, { blockedReason: 'verification failed on final attempt' })

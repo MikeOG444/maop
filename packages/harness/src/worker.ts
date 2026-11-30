@@ -281,6 +281,7 @@ export class Worker {
             .map((r) => ({ name: r.config.name, description: r.config.description }))
         }
         if (claim.step === 'verify') {
+          extras.isParent = this.store.listTasks({ parentId: task.id, limit: 1 }).length > 0
           extras.deliveryToVerify = this.store.latestDelivery(task.id)
         }
         if (claim.attempt > 1) {

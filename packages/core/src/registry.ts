@@ -8,6 +8,7 @@
  * (open / clone / create) is projects.ts; this module only records the result.
  */
 import type Database from 'better-sqlite3'
+import { existsSync, realpathSync } from 'node:fs'
 import { newId, nowIso } from './ids.ts'
 import { EVENT, TERMINAL_STATES } from './types.ts'
 
@@ -98,6 +99,29 @@ export class ProjectRegistry {
     )
     for (const id of ids) {
       if (insert.run(id, id, now, now).changes > 0) this.event(EVENT.PROJECT_REGISTERED, 'system', { projectId: id, source: 'legacy' })
+    }
+  }
+
+  /**
+   * Store every existing project path in its on-disk spelling. A path recorded
+   * in another letter case (a Projects folder typed as ~/Projects for a folder
+   * named ~/projects, on a case-insensitive disk) never matches what git
+   * reports, so the project looked like it was no longer a repository root.
+   * Idempotent; a path that is gone, or whose canonical form another project
+   * already holds, is left as it is.
+   */
+  canonicalizePaths(): void {
+    for (const p of this.list({ includeArchived: true })) {
+      if (!p.path || !existsSync(p.path)) continue
+      let canonical: string
+      try {
+        canonical = realpathSync.native(p.path)
+      } catch {
+        continue
+      }
+      if (canonical === p.path || this.getByPath(canonical)) continue
+      this.db.prepare(`UPDATE projects SET path = ?, updated_at = ? WHERE id = ?`).run(canonical, nowIso(), p.id)
+      this.event(EVENT.PROJECT_UPDATED, 'system', { projectId: p.id, patch: { path: canonical }, reason: 'path stored in its on-disk spelling' })
     }
   }
 

@@ -292,6 +292,7 @@ export class Store {
     // (legacy, path-less) project, so its history stays reachable.
     this.projects = new ProjectRegistry(this.db)
     this.projects.registerLegacy()
+    this.projects.canonicalizePaths()
     this.git = new GitDeliveries(this)
   }
 

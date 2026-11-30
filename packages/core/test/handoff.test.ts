@@ -252,3 +252,29 @@ describe('legacy work', () => {
     expect(claim(t, 'agent:w')).toBeNull()
   })
 })
+
+describe('criterion references from a brief', () => {
+  it("resolve against the planning task's own criteria first, then the source PRD's", () => {
+    const root = store.createTask(fullSpec({ title: 'PRD', role: undefined, acceptanceCriteria: [{ id: 'PRD-1', text: 'Docs ship' }] }), OWNER)
+    store.transition(root.id, ['tasked'], 'planning', 'test')
+    const c1 = claim(root, 'agent:p')!
+    store.completeStep(c1.claim.token, {
+      status: 'delivered',
+      plan: { role: 'implementer', children: [{ ...fullSpec({ title: 'Docs', role: undefined, deliverable: '' }), key: 'docs', acceptanceCriteria: ['Pages cover every command', { ref: 'PRD-1' }] }] },
+    } as never, 'agent:p')
+    const brief = store.listTasks({ parentId: root.id })[0]!
+    expect(brief.acceptanceCriteria.map((c) => c.id)).toEqual(['AC-1', 'AC-2'])
+    store.transition(brief.id, ['tasked'], 'planning', 'test')
+    const c2 = claim(brief, 'agent:p')!
+    const res = expectOk(store.completeStep(c2.claim.token, {
+      status: 'delivered',
+      plan: { assessment: { size: 'flat', rationale: 'one page' }, parent: { mode: 'assemble' }, children: [{ ...fullSpec({ title: 'Page' }), key: 'page', acceptanceCriteria: [{ ref: 'AC-1' }, { ref: 'PRD-1' }] }] },
+    } as never, 'agent:p'))
+    expect(res.transition).toBe('planned')
+    const page = store.listTasks({ parentId: brief.id })[0]!
+    expect(page.acceptanceCriteria.map((c) => [c.text, c.source])).toEqual([
+      ['Pages cover every command', `AC-1 of ${brief.id} rev 1`],
+      ['Docs ship', `PRD-1 of ${root.id} rev 1`],
+    ])
+  })
+})

@@ -345,13 +345,22 @@ export class Store {
    * root task's criteria, walking up through parent_id.
    */
   private sourceCriteria(parentId: string | undefined): (ref: string) => Criterion | undefined {
-    let root = parentId ? this.getTask(parentId) : undefined
-    while (root?.parentId) root = this.getTask(root.parentId) ?? root
-    if (!root) return () => undefined
-    const r = root
+    // the planning task's own criteria first (a brief's AC-n), then up the
+    // tree to the source PRD's (the root's PRD-n)
+    const chain: Task[] = []
+    let t = parentId ? this.getTask(parentId) : undefined
+    const seen = new Set<string>()
+    while (t && !seen.has(t.id)) {
+      seen.add(t.id)
+      chain.push(t)
+      t = t.parentId ? this.getTask(t.parentId) : undefined
+    }
     return (ref) => {
-      const c = r.acceptanceCriteria.find((x) => x.id === ref)
-      return c ? { ...c, source: `${c.id} of ${r.id} rev ${r.revision}` } : undefined
+      for (const owner of chain) {
+        const c = owner.acceptanceCriteria.find((x) => x.id === ref)
+        if (c) return { ...c, source: `${c.id} of ${owner.id} rev ${owner.revision}` }
+      }
+      return undefined
     }
   }
 

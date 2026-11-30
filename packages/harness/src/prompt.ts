@@ -64,7 +64,7 @@ function planningContract(
     '- title, outcome (what done means, in prose), and role for a task',
     '- deliverable (tasks): the expected artifact, in prose (for example "the command reference as Markdown text in artifact.content")',
     '- scope: { "notes": "what is in and out of bounds" } (plus repo, paths or constraints where they apply)',
-    '- acceptanceCriteria: observable checks, each a string or a reference to one of THIS task\'s criteria by id, such as { "ref": "PRD-1" }',
+    '- acceptanceCriteria: observable checks, each a string or a reference by id to one of THIS task\'s criteria or the source PRD\'s, such as { "ref": "AC-1" } or { "ref": "PRD-1" }',
     '- requirements: the source requirements this child serves (PRD section names or criterion ids)',
     '- owner: copy the accountable owner of this task. A child without an owner is never dispatched.',
     "- project: leave it out; children inherit this task's project. The source PRD reference is copied to every child.",

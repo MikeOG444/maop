@@ -1,7 +1,13 @@
 # `tidy` documentation set
 
-Three Markdown pages for the `tidy` command-line tool, specified completely below. Write them in
-this order, because the quickstart summarizes the other two.
+Three Markdown pages for the `tidy` command-line tool, specified completely below.
+
+## Delivery
+
+Each page is owned, reviewed and published by a different team on its own schedule, so each page
+is a separate assignment, verified on its own against its own criteria. The command reference and
+the FAQ are independent of each other. The quickstart may only be written from the verified
+command reference and FAQ, because it summarizes them.
 
 ## Product facts
 

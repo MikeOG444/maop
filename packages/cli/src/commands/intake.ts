@@ -259,7 +259,7 @@ export async function cmdIntake(argv: string[]): Promise<number> {
     } else {
       console.log(`  queued for planning — the planner decomposes it into child tasks`)
       console.log(`  watch:     maop task show ${task.id}`)
-      console.log(`  dashboard: http://127.0.0.1:${config.port}`)
+      if (config.port !== 0) console.log(`  dashboard: http://127.0.0.1:${config.port}`)
     }
     return 0
   } finally {

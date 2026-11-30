@@ -58,3 +58,15 @@ it('the orchestrator holds incomplete queued work before any worker can claim it
   expect(String(note!.data['text'])).toContain('no scope recorded')
   store.close()
 })
+
+it('POST /api/tasks/:id/replan returns a planned task to planning, and refuses one never planned', async () => {
+  const { store, app } = setup()
+  const never = store.createTask({ ...READY_HANDOFF, title: 'T', outcome: 'O', owner: OWNER, role: 'implementer' }, OWNER)
+  expect((await post(app, `/api/tasks/${never.id}/replan`, { reason: 'r', by: OWNER })).status).toBe(409)
+  const root = store.createTask({ ...READY_HANDOFF, title: 'PRD', outcome: 'O', owner: OWNER }, OWNER)
+  store.createTask({ ...READY_HANDOFF, title: 'Kid', outcome: 'O', owner: OWNER, role: 'implementer', parentId: root.id }, OWNER)
+  const res = await post(app, `/api/tasks/${root.id}/replan`, { reason: 'add the missing work', by: OWNER })
+  expect(res.status).toBe(200)
+  expect(((await res.json()) as { state: string }).state).toBe('planning')
+  store.close()
+})

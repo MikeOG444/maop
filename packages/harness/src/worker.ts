@@ -356,7 +356,7 @@ export class Worker {
     const attempts = 3
     for (let i = 1; ; i += 1) {
       try {
-        return this.store.completeStep(token, outcome, this.agentId)
+        return this.store.completeStep(token, outcome, this.agentId, { planning: this.config.planning })
       } catch (err) {
         if (i >= attempts) throw err
         this.log(`completeStep attempt ${i}/${attempts} threw (${String(err)}) — retrying`)

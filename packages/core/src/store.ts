@@ -4,6 +4,7 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { claimEligibility, type ClaimCandidate } from './eligibility.ts'
 import { newId, nowIso } from './ids.ts'
+import type { PlanningLimits } from './config.ts'
 import { ADDED_COLUMNS, ADDED_INDEXES_SQL, SCHEMA_SQL, SCHEMA_VERSION } from './schema.ts'
 import {
   assessHandoff,
@@ -29,6 +30,7 @@ import {
   EVENT,
   type EventRecord,
   type ExternalAction,
+  childKind,
   orderPlanChildren,
   planChildKey,
   resolvedClosing,
@@ -85,6 +87,8 @@ export function chunk<T>(items: readonly T[], size: number): T[][] {
 }
 
 const PURGE_CHUNK_SIZE = 500
+
+const DEFAULT_PLANNING: PlanningLimits = { maxDepth: 3, maxTasksPerIntake: 40, maxPlanningRounds: 3 }
 
 /** sha256 of a value's JSON: plan and child-assignment identity. */
 function hashJson(value: unknown): string {
@@ -1174,7 +1178,8 @@ export class Store {
 
   // -- step completion (the fenced write that advances the lifecycle) ----------
 
-  completeStep(token: string, outcomeInput: WorkerOutcome, actor?: string): CompleteResult {
+  completeStep(token: string, outcomeInput: WorkerOutcome, actor?: string, opts: { planning?: PlanningLimits } = {}): CompleteResult {
+    const limits = opts.planning ?? DEFAULT_PLANNING
     const parsed = WorkerOutcomeSchema.safeParse(outcomeInput)
     if (!parsed.success) return { ok: false, reason: 'invalid_outcome', detail: parsed.error.message }
     const outcome = parsed.data
@@ -1217,7 +1222,7 @@ export class Store {
 
       const transition = claim.step === 'verify'
         ? this.completeVerify(claim, task, outcome, who)
-        : this.completeExecute(claim, task, outcome, who)
+        : this.completeExecute(claim, task, outcome, who, limits)
       this.recordRun(claim, outcome, outcome.status, transition, who)
       return { ok: true, task: this.getTask(task.id)!, transition }
     }).immediate()
@@ -1230,15 +1235,15 @@ export class Store {
     this.event(taskId, EVENT.TASK_STATE, who, { to, from: [from], ...extra })
   }
 
-  private completeExecute(claim: Claim, task: Task, outcome: ParsedWorkerOutcome, who: string): string {
+  private completeExecute(claim: Claim, task: Task, outcome: ParsedWorkerOutcome, who: string, limits: PlanningLimits = DEFAULT_PLANNING): string {
     const from: TaskState = 'executing'
     switch (outcome.status) {
       case 'delivered': {
         const isPlanning = claim.role === PLANNER_ROLE && outcome.plan
-        if (isPlanning && outcome.plan) return this.applyPlan(claim, task, outcome, who)
+        if (isPlanning && outcome.plan) return this.applyPlan(claim, task, outcome, who, limits)
         const versionProblems = checkDeliveryVersion(outcome.artifact ?? { kind: 'none' }, outcome.checks)
         if (versionProblems.length) {
-          return this.completeExecute(claim, task, { ...outcome, status: 'failed', notes: `delivery rejected: ${versionProblems.join('; ')}` }, who)
+          return this.completeExecute(claim, task, { ...outcome, status: 'failed', notes: `delivery rejected: ${versionProblems.join('; ')}` }, who, limits)
         }
         this.recordDelivery(claim, outcome, who, { rollUp: true })
         // the step completed: its resume checkpoint is obsolete, and the new
@@ -1288,7 +1293,7 @@ export class Store {
    * created upstream-first so each is born with its deps. Runs inside
    * completeStep's transaction.
    */
-  private applyPlan(claim: Claim, task: Task, outcome: ParsedWorkerOutcome, who: string): string {
+  private applyPlan(claim: Claim, task: Task, outcome: ParsedWorkerOutcome, who: string, limits: PlanningLimits): string {
     const plan = outcome.plan!
     const from: TaskState = 'executing'
     const size = plan.assessment?.size ?? 'unstated'
@@ -1344,6 +1349,48 @@ export class Store {
     if (changed.length) return this.rejectPlan(claim, task, who, changed)
 
     const fresh = plan.children.filter((c) => !existing.has(planChildKey(c)))
+
+    // Stop conditions: the branch stops, the rest of the tree keeps moving.
+    const stop = (limit: string, why: string, unresolved: string[]): string => {
+      const reason =
+        `Planning stopped: ${limit}. ${why}` +
+        (unresolved.length ? ` Unresolved: ${unresolved.map((t) => `'${t}'`).join(', ')}.` : '') +
+        ` Unblock: ${
+          limit.startsWith('planning.')
+            ? `raise ${limit.replace(/ .*/, '')} in maop.config.json, then run \`maop task replan ${task.id}\`; or revise the brief so it can be planned into executable tasks.`
+            : `revise the brief so it can be planned into executable tasks, then run \`maop task replan ${task.id}\`.`
+        }`
+      record('stopped', [], reason)
+      this.db.prepare(`UPDATE tasks SET attempts = ? WHERE id = ?`).run(claim.attempt - 1, task.id)
+      this.setState(task.id, 'blocked', who, from, { reason: 'planning_stopped' }, { blockedReason: reason })
+      return 'plan_stopped'
+    }
+    const rounds = applied.length + this.listPlans(task.id).filter((p) => p.status === 'stopped' && p.revision === task.revision).length
+    if (rounds >= limits.maxPlanningRounds) {
+      return stop(`planning.maxPlanningRounds (${limits.maxPlanningRounds})`, `This task has had ${rounds} distinct planning rounds at revision ${task.revision}.`, fresh.map((c) => c.title))
+    }
+    const level = this.depthOf(task) + 1
+    const briefs = fresh.filter((c) => childKind(c) === 'brief')
+    if (briefs.length && level >= limits.maxDepth) {
+      return stop(
+        `planning.maxDepth (${limits.maxDepth}) reached at level ${level}`,
+        'A brief created here could not get its own planning pass.',
+        briefs.map((c) => c.title)
+      )
+    }
+    const used = this.descendants(this.rootOf(task.id).id).length
+    if (used + fresh.length > limits.maxTasksPerIntake) {
+      return stop(
+        `planning.maxTasksPerIntake (${limits.maxTasksPerIntake})`,
+        `This intake already has ${used} generated briefs and tasks, and the plan adds ${fresh.length}.`,
+        fresh.map((c) => c.title)
+      )
+    }
+    const sameClosing = closing ? closing.mode === task.closing && (closing.mode !== 'combine' || closing.role === task.role) : (plan.role ?? null) === (task.role ?? null)
+    if (applied.length > 0 && fresh.length === 0 && sameClosing) {
+      return stop('the replan makes no progress', 'It creates no new child and changes nothing about how this task closes.', [])
+    }
+
     const rootDocs = this.rootOf(task.id).context.filter((r) => r.startsWith('doc:'))
     const withSources = (c: (typeof fresh)[number]) => ({ ...c, context: [...new Set([...c.context, ...rootDocs])] })
     const rejected = this.planHandoffProblems(task, fresh.map(withSources))

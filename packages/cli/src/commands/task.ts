@@ -20,6 +20,9 @@ Usage:
   maop task cancel <id> --reason R [--by name]
   maop task ack <id> [--by name]
   maop task revise <id> --file patch.json --reason R [--by name]
+  maop task replan <id> --reason R [--by name]
+      Send a planned task back to planning, keeping its work tree (after a
+      planning stop, or to add missing work).
   maop task confirm-criteria <id> --criterion C [--criterion C…] [--by owner]
       The owner records acceptance criteria on a criteria-only revision,
       keeping claims, checkpoints and saved output (legacy work).
@@ -49,6 +52,8 @@ export async function cmdTask(argv: string[]): Promise<number> {
       return taskCreate(rest)
     case 'list':
       return taskList(rest)
+    case 'replan':
+      return taskReplan(rest)
     case 'confirm-criteria':
       return taskConfirmCriteria(rest)
     case 'show':
@@ -450,6 +455,29 @@ async function taskConfirmCriteria(argv: string[]): Promise<number> {
     }
     if (!task) throw new CliError(`task ${id} is terminal`)
     console.log(`confirmed ${task.acceptanceCriteria.length} criteria on ${task.id} → revision ${task.revision} (${task.state})`)
+    return 0
+  } finally {
+    ctx.store.close()
+  }
+}
+
+// -- replan ---------------------------------------------------------------------
+
+async function taskReplan(argv: string[]): Promise<number> {
+  const args = parseArgs(argv, { reason: 'string', by: 'string' }, 'task replan')
+  if (args.helpRequested) {
+    console.log(HELP)
+    return 0
+  }
+  const id = args.positionals[0]
+  const reason = args.str('reason')
+  if (!id || !reason) throw new CliError(`usage: maop task replan <id> --reason R [--by name]`)
+  const ctx = openContext()
+  try {
+    requireTask(ctx, id)
+    const task = ctx.store.requestReplan(id, asActor(args.str('by')), reason)
+    if (!task) throw new CliError(`task ${id} cannot be replanned: never planned, terminal, or a step is running`)
+    console.log(`${task.id} → planning; the next plan reuses its existing children by key`)
     return 0
   } finally {
     ctx.store.close()

@@ -232,6 +232,20 @@ export function createApp(opts: ApiOptions): Hono {
     }
   })
 
+  // Send a planned task back to planning with its work tree intact (after a
+  // planning stop, or to add work its own criteria showed missing).
+  app.post('/api/tasks/:id/replan', async (c) => {
+    const id = c.req.param('id')
+    if (!store.getTask(id)) return c.json({ error: 'not found' }, 404)
+    const body = await readJsonObject(c)
+    if (!body || typeof body.reason !== 'string' || typeof body.by !== 'string' || body.by === '') {
+      return c.json({ error: 'body must be { reason: string, by: string }' }, 400)
+    }
+    const task = store.requestReplan(id, body.by, body.reason)
+    if (!task) return c.json({ error: 'task cannot be replanned: never planned, terminal, or a step is running' }, 409)
+    return c.json(task)
+  })
+
   // The owner confirms acceptance criteria on a traceable revision, keeping
   // claims, checkpoints and saved output (legacy work recorded without them).
   app.post('/api/tasks/:id/confirm-criteria', async (c) => {

@@ -27,6 +27,7 @@ export function inProcessSpawn(store: Store, catalog: Catalog, base: MaopConfig)
       store,
       catalog,
       roles: (flag('roles') ?? '').split(','),
+      projects: flag('projects')?.split(','),
       runner: 'mock',
       id: flag('id'),
       idleExitMs: Number(flag('idle-exit')),

@@ -5,7 +5,7 @@ import { buildPrompt, buildSystemPromptAppend, type PromptExtras } from './promp
 import { createRunner, type Runner, type RunnerKind } from './runners/index.ts'
 import type { RunContext, RunResult } from './runners/types.ts'
 import { checkOutcome } from './plan-check.ts'
-import { prepareWorkspace } from './workspace.ts'
+import { prepareVerifyWorkspace, prepareWorkspace } from './workspace.ts'
 
 /**
  * Headroom past the role's timeoutMs plus the runner's declared overheadMs
@@ -282,7 +282,14 @@ export class Worker {
       let releaseReason: string | null = null
       let sessionId: string | undefined
       try {
-        const workspaceDir = await prepareWorkspace(task, this.config)
+        // A code delivery is verified in a clean checkout at its recorded commit,
+        // never the branch tip; setup fails (and the attempt retries) when that
+        // commit is unavailable. Inline text is verified from the stored content.
+        const verifying = claim.step === 'verify' ? this.store.latestDelivery(task.id) : undefined
+        const workspaceDir =
+          verifying?.artifact.kind === 'git'
+            ? await prepareVerifyWorkspace(task, verifying, this.config)
+            : await prepareWorkspace(task, this.config)
 
         try {
           await installSkillsIntoWorkspace(role.config, this.config.catalogDir, workspaceDir)

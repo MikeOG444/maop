@@ -189,10 +189,11 @@ export async function cmdDemo(argv: string[]): Promise<number> {
           {
             status: 'delivered',
             artifact: {
-              kind: 'git',
-              branch: 'task/demo-feature',
-              commit: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef',
-              summary: 'Implemented the demo feature on task/demo-feature',
+              // inline text: the mock has no repository, and a code delivery is now
+              // verified at its real recorded commit, which a fabricated SHA cannot be
+              kind: 'text',
+              summary: 'Implemented the demo feature (mock)',
+              content: 'Mock implementation notes: the feature as the research notes describe it.',
             },
             checks: [
               { name: 'build', status: 'pass' },
@@ -469,10 +470,11 @@ async function demoPool(): Promise<number> {
         {
           status: 'delivered',
           artifact: {
-            kind: 'git',
-            branch: 'task/pool-demo-feature',
-            commit: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef',
-            summary: 'Implemented the PRD feature on task/pool-demo-feature',
+            // inline text: the mock has no repository, and a code delivery is now
+            // verified at its real recorded commit, which a fabricated SHA cannot be
+            kind: 'text',
+            summary: 'Implemented the PRD feature (mock)',
+            content: 'Mock implementation notes: the feature as the research notes describe it.',
           },
           checks: [
             { name: 'build', status: 'pass' },

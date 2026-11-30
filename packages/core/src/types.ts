@@ -336,6 +336,7 @@ export const PlanOutputSchema = z
       const k = planChildKey(c)
       if (plan.assessment && !c.key) issue(`"${c.title}" needs an explicit key: new plans identify every child by a stable key`)
       if (childKind(c) === 'task' && !c.role) issue(`"${k}": a task needs a role`)
+      if (c.kind === 'brief' && c.role) issue(`"${k}": a brief has no role; it gets its own planning pass (use "kind": "task" to execute it directly)`)
       if (!c.outcome.trim()) issue(`"${k}": needs an outcome`)
       if (c.acceptanceCriteria.length === 0) issue(`"${k}": needs at least one acceptance criterion`)
     }

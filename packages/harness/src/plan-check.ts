@@ -27,6 +27,13 @@ export function checkOutcome(outcome: WorkerOutcome, catalog: Catalog, planning:
     return { status: 'failed', notes: `outcome rejected: ${why}`.slice(0, 2000), usage: outcome.usage }
   }
   if (planning && parsed.data.plan) {
+    if (parsed.data.plan.children.length && !parsed.data.plan.assessment) {
+      return {
+        status: 'failed',
+        notes: 'outcome rejected: plan.assessment is required: say whether the work is single, flat or oversized, and why',
+        usage: outcome.usage,
+      }
+    }
     const roles = checkPlanRoles(parsed.data.plan, catalog)
     if (roles) return { status: 'failed', notes: `outcome rejected: ${roles}`, usage: outcome.usage }
   }

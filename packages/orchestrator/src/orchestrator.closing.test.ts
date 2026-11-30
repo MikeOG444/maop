@@ -125,7 +125,7 @@ describe('assembled parents', () => {
     orchestrator.tick()
     const blocked = store.getTask(root.id)!
     expect(blocked.state).toBe('blocked')
-    expect(blocked.blockedReason).toBe(`Child 'b' is canceled and can no longer finish: revise the plan or run maop task replan ${root.id}`)
+    expect(blocked.blockedReason).toBe(`Child 'b' is canceled and can no longer finish: replace it under a new key with maop task replan ${root.id}`)
   })
 })
 

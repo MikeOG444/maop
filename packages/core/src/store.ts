@@ -620,6 +620,9 @@ export class Store {
       this.db
         .prepare(`INSERT INTO task_revisions(task_id, revision, spec, reason, kind, created_at) VALUES(?,?,?,?,'spec',?)`)
         .run(id, revision, J.str({ ...merged, acceptanceCriteria: mergedCriteria }), reason, now)
+      // an explicit revision supersedes the planned assignment: a later plan
+      // may carry the revised one under the same key
+      this.db.prepare(`UPDATE tasks SET plan_spec_hash = NULL WHERE id = ?`).run(id)
       this.event(id, EVENT.TASK_REVISED, actor, { revision, reason, state })
     }).immediate()
     return this.getTask(id)!
@@ -1342,7 +1345,8 @@ export class Store {
     const changed: string[] = []
     for (const c of plan.children) {
       const prior = existing.get(planChildKey(c))
-      if (prior?.planKey && this.planSpecHashOf(prior.id) !== hashJson(c)) {
+      const priorHash = prior?.planKey ? this.planSpecHashOf(prior.id) : null
+      if (prior && priorHash && priorHash !== hashJson(c)) {
         changed.push(
           `key "${planChildKey(c)}" already names ${prior.id} '${prior.title}', and this plan changes its assignment. ` +
             `Revise that child explicitly (maop task revise ${prior.id} --file patch.json) or replace it under a new key`
@@ -1368,11 +1372,19 @@ export class Store {
       this.setState(task.id, 'blocked', who, from, { reason: 'planning_stopped' }, { blockedReason: reason })
       return 'plan_stopped'
     }
-    const rounds = applied.length + this.listPlans(task.id).filter((p) => p.status === 'stopped' && p.revision === task.revision).length
+    // a stop is not a planning round: raising the limit after a stop unblocks
+    const rounds = applied.length
     if (rounds >= limits.maxPlanningRounds) {
       return stop(`planning.maxPlanningRounds (${limits.maxPlanningRounds})`, `This task has had ${rounds} distinct planning rounds at revision ${task.revision}.`, fresh.map((c) => c.title))
     }
     const level = this.depthOf(task) + 1
+    if (fresh.length && level > limits.maxDepth) {
+      return stop(
+        `planning.maxDepth (${limits.maxDepth}) exceeded at level ${level}`,
+        'This task sits at the deepest planning level and cannot be planned further.',
+        fresh.map((c) => c.title)
+      )
+    }
     const briefs = fresh.filter((c) => childKind(c) === 'brief')
     if (briefs.length && level >= limits.maxDepth) {
       return stop(
@@ -1423,9 +1435,17 @@ export class Store {
     }
     const childIds = children.map((c) => c.taskId)
     record('applied', children)
+    // A child that can no longer finish and that this plan does not list is
+    // dropped from the parent's deps: replacing it under a new key recovers.
+    const retired = new Set(
+      [...existing.values()]
+        .filter((c) => (c.state === 'canceled' || c.state === 'superseded' || c.state === 'failed') && !childIds.includes(c.id))
+        .map((c) => c.id)
+    )
+    const keptDeps = task.deps.filter((d) => !retired.has(d))
     backToTasked(
       closing
-        ? { deps: [...new Set([...task.deps, ...childIds])], role: closing.mode === 'combine' ? closing.role : null, closing: closing.mode }
+        ? { deps: [...new Set([...keptDeps, ...childIds])], role: closing.mode === 'combine' ? closing.role : null, closing: closing.mode }
         : { role: plan.role ?? task.role ?? null, closing: null }
     )
     this.event(task.id, EVENT.TASK_STATE, who, {
@@ -1453,7 +1473,7 @@ export class Store {
       const task = this.getTask(taskId)
       if (!task || task.state !== 'tasked' || task.closing !== 'assemble' || !this.depsSatisfied(task)) return
       const links = this.childLinks(task.id)
-      const children = this.listTasks({ parentId: task.id, limit: 2000 })
+      const children = this.listTasks({ parentId: task.id, limit: 2000 }).filter((c) => task.deps.includes(c.id))
       if (links.length !== children.length || links.length === 0) return
       const attempt = this.listDeliveries(task.id).length + 1
       const artifact = { kind: 'none' as const, summary: `Assembled from ${links.length} verified child outputs`, links }
@@ -1485,7 +1505,9 @@ export class Store {
     const task = this.getTask(taskId)
     if (!task || TERMINAL_STATES.includes(task.state)) return null
     if (this.listPlans(taskId).length === 0 && this.listTasks({ parentId: taskId, limit: 1 }).length === 0) return null
-    return this.transition(taskId, ['tasked', 'ready', 'blocked', 'delivered', 'awaiting_approval', 'intake'], 'planning', actor, {
+    // the accountable owner directs replanning; a pending decision is resolved, not bypassed
+    if (task.owner.trim() && actor !== task.owner) return null
+    return this.transition(taskId, ['tasked', 'ready', 'blocked', 'delivered', 'intake'], 'planning', actor, {
       data: { replan: true, reason },
     })
   }
@@ -1576,7 +1598,7 @@ export class Store {
         this.setState(task.id, 'verified', who, from)
         return 'verified'
       }
-      if (task.closing === 'assemble') {
+      if (task.closing === 'assemble' || (task.closing === 'combine' && task.attempts >= task.maxAttempts)) {
         // Every child passed, yet the parent's own criteria are unmet: the
         // parent stays open until the missing work is added (replan) or the
         // parent is revised. Reassembling the same children cannot change it.
@@ -1679,7 +1701,8 @@ export class Store {
    */
   private childLinks(taskId: string): ArtifactLink[] {
     const links: ArtifactLink[] = []
-    for (const child of this.listTasks({ parentId: taskId, limit: 2000 })) {
+    const deps = new Set(this.getTask(taskId)?.deps ?? [])
+    for (const child of this.listTasks({ parentId: taskId, limit: 2000 }).filter((c) => deps.has(c.id))) {
       const passing = this.listVerifications(child.id).filter((v) => v.verdict === 'pass' && v.deliveryId).at(-1)
       const delivery = passing ? this.getDelivery(passing.deliveryId!) : undefined
       if (!passing || !delivery) continue

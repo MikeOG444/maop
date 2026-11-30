@@ -64,8 +64,10 @@ it("a named project's pool finishes planner children that inherit the parent's p
           plan: {
             status: 'delivered',
             plan: {
+              assessment: { size: 'flat', rationale: 'three specifiable jobs' },
+              parent: { mode: 'combine', role: 'implementer' },
               role: 'implementer',
-              children: [child('one', { key: 'a' }), child('two', { key: 'b' }), child('three', { dependsOn: ['a', 'b'] })],
+              children: [child('one', { key: 'a' }), child('two', { key: 'b' }), child('three', { key: 'c', dependsOn: ['a', 'b'] })],
             },
           },
         },

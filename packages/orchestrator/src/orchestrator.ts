@@ -89,20 +89,24 @@ export class Orchestrator {
 
     // c. route 'tasked' work per the routing table
     for (const task of store.listTasks({ state: 'tasked' })) {
+      // A planned parent whose child can no longer finish would wait forever:
+      // say so, whichever way it closes.
+      if (task.closing) {
+        const dead = task.deps
+          .map((d) => store.getTask(d))
+          .find((d) => d && d.parentId === task.id && (d.state === 'failed' || d.state === 'canceled' || d.state === 'superseded'))
+        if (dead) {
+          store.transition(task.id, ['tasked'], 'blocked', ACTOR, {
+            blockedReason: `Child '${dead.title}' is ${dead.state} and can no longer finish: replace it under a new key with maop task replan ${task.id}`,
+            data: { reason: 'child_cannot_finish', childId: dead.id },
+          })
+          continue
+        }
+      }
       // An assemble parent has no role by design: MAOP closes it once every
       // child is verified, and it is never sent back to planning by routing.
       if (task.closing === 'assemble') {
-        const dead = task.deps
-          .map((d) => store.getTask(d))
-          .find((d) => d && (d.state === 'failed' || d.state === 'canceled' || d.state === 'superseded'))
-        if (dead) {
-          store.transition(task.id, ['tasked'], 'blocked', ACTOR, {
-            blockedReason: `Child '${dead.title}' is ${dead.state} and can no longer finish: revise the plan or run maop task replan ${task.id}`,
-            data: { reason: 'child_cannot_finish', childId: dead.id },
-          })
-        } else if (store.depsSatisfied(task)) {
-          store.assembleParent(task.id, ACTOR)
-        }
+        if (store.depsSatisfied(task)) store.assembleParent(task.id, ACTOR)
         continue
       }
       const role = task.role ? this.catalog.getRole(task.role) : undefined

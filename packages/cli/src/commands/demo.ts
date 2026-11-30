@@ -483,6 +483,7 @@ async function demoPool(): Promise<number> {
     }
     const criteriaC = ['Integration builds on research and feature', 'Checks recorded with the delivery']
     const childC: PlanChildInput = {
+      key: 'integrate',
       dependsOn: ['research', 'feature'],
       title: 'Integrate research and feature',
       outcome: 'Research findings and the implemented feature are integrated and documented.',
@@ -517,7 +518,9 @@ async function demoPool(): Promise<number> {
           'C: integrate, after BOTH A and B. Parent becomes the closing summary.',
       },
       plan: {
-        role: implementRole, // the parent itself closes out as an implement-role task
+        assessment: { size: 'flat', rationale: 'Research and implementation are independent and specifiable now; integration needs both.' },
+        parent: { mode: 'combine', role: implementRole }, // the parent closes out as an implement-role task
+        role: implementRole,
         children: [childA, childB, childC],
         notes: 'Two independent jobs, one dependent job; parent summarizes after all three.',
       },

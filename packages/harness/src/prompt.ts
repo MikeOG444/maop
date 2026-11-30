@@ -23,6 +23,8 @@ export interface PromptExtras {
   planFeedback?: string[]
   /** The task has planned children: its result is checked against its own criteria. */
   isParent?: boolean
+  /** For replanning: the children this task already has, by key. */
+  existingChildren?: { key: string; title: string; state: string }[]
 }
 
 /** How much planning this branch has left (core config.planning). */
@@ -35,7 +37,12 @@ export interface PlanningBudget {
   maxTasksPerIntake: number
 }
 
-function planningContract(roles: { name: string; description: string }[], budget?: PlanningBudget, feedback: string[] = []): string[] {
+function planningContract(
+  roles: { name: string; description: string }[],
+  budget?: PlanningBudget,
+  feedback: string[] = [],
+  existing: { key: string; title: string; state: string }[] = []
+): string[] {
   const level = budget ? budget.depth + 1 : 1
   const lastLevel = budget ? level >= budget.maxDepth : false
   return [
@@ -61,7 +68,7 @@ function planningContract(roles: { name: string; description: string }[], budget
     '- requirements: the source requirements this child serves (PRD section names or criterion ids)',
     '- owner: copy the accountable owner of this task. A child without an owner is never dispatched.',
     "- project: leave it out; children inherit this task's project. The source PRD reference is copied to every child.",
-    '- "dependsOn": keys of sibling children whose verified output this child consumes. Do not write task ids; they do not exist yet.',
+    '- "dependsOn": keys of sibling children (new or existing) whose verified output this child consumes. Use keys, never task ids.',
     '',
     "Children without a dependency between them run in parallel. Add a dependency only when one child consumes the other's output.",
     'Each child runs in its own empty workspace unless it has a repository in scope. A dependent child receives the artifact summary and inline content of each dependency, so ask for text deliverables to be returned in artifact.content.',
@@ -70,6 +77,14 @@ function planningContract(roles: { name: string; description: string }[], budget
           '',
           `Limits: this is planning level ${level} of ${budget.maxDepth}; this intake has room for ${Math.max(0, budget.maxTasksPerIntake - budget.tasksUsed)} more briefs and tasks.`,
           ...(lastLevel ? ['You may not create briefs at this depth: specify executable tasks, or return "blocked" naming what cannot be specified.'] : []),
+        ]
+      : []),
+    ...(existing.length
+      ? [
+          '',
+          'This task was planned before. Its existing children, by key:',
+          ...existing.map((c) => `- "${c.key}": ${c.title} (${c.state})`),
+          'Omit an existing child to keep it unchanged: list only the children to add, under NEW keys. Do not repeat an existing key with a changed assignment (that plan is rejected); to replace a child that can no longer finish, add its replacement under a new key.',
         ]
       : []),
     ...(feedback.length ? ['', 'An earlier plan for this task did not apply. Fix this before planning again:', ...feedback.map((f) => `- ${f}`)] : []),
@@ -237,7 +252,7 @@ export function buildPrompt(assignment: Assignment, role: PinnedRole, extras: Pr
   }
 
   if (step === 'execute' && claim.role === PLANNER_ROLE) {
-    lines.push(...section('Your step: plan', planningContract(extras.availableRoles ?? [], extras.planningBudget, extras.planFeedback)))
+    lines.push(...section('Your step: plan', planningContract(extras.availableRoles ?? [], extras.planningBudget, extras.planFeedback, extras.existingChildren)))
   }
   if (step === 'verify' && extras.deliveryToVerify) {
     const d = extras.deliveryToVerify

@@ -273,8 +273,11 @@ export class Worker {
             .filter((e) => e.type === 'note' && /^plan rejected|^outcome rejected/.test(String(e.data['text'])))
             .map((e) => String(e.data['text']))
             .slice(-3)
-          const stopped = this.store.listPlans(task.id).filter((p) => p.status === 'stopped').at(-1)
+          const stopped = this.store.listPlans(task.id).filter((p) => p.status === 'stopped' && p.revision === task.revision).at(-1)
           if (stopped?.stopReason) extras.planFeedback.push(stopped.stopReason)
+          extras.existingChildren = this.store
+            .listTasks({ parentId: task.id, limit: 2000 })
+            .map((c) => ({ key: c.planKey ?? c.title, title: c.title, state: c.state }))
           extras.availableRoles = this.catalog
             .listRoles()
             .filter((r) => r.config.name !== PLANNER_ROLE)

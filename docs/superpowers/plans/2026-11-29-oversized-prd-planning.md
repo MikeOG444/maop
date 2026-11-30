@@ -8,7 +8,11 @@
 
 **Tech Stack:** TypeScript (Node ≥ 20, tsx), better-sqlite3, zod, Hono, vitest; dashboard is plain JS.
 
-**Spec:** `docs/prd/oversized-prd-planning.md`. Also: `docs/spec/task-records.md` §6.2, the parent-closing rule recorded 2026-11-29.
+**Spec:** `docs/prd/oversized-prd-planning.md` (the product baseline). Also: `docs/spec/task-records.md` §2 (the handoff contract, commit `7970d95`) and §6.2 (the parent-closing rule recorded 2026-11-29).
+
+**Execution:** Native. An independent review after Tasks 1–6, then a final branch review.
+
+**Builds on the handoff fix (`7970d95`):** every brief and task in the tree is held to `assessHandoff` (criteria with stable ids, scope, pinned sources, prerequisites; execution also needs a role and deliverable). Plan children may reference PRD criteria by id. That commit took schema v3, so this plan's migration is **v4**.
 
 ## Global Constraints
 
@@ -20,7 +24,15 @@
 - Applying a plan again after a retry preserves the existing work tree and creates no duplicate children.
 - Dependent execution is held until prerequisites are **verified** (`DEP_SATISFIED_STATES`, unchanged).
 - Assemble parent: MAOP builds the delivery from the exact verified child outputs, without an execution agent. Combine parent: the owning role produces it. In both cases an independent verifier checks it against the parent's own criteria (and the PRD context). A failed criterion keeps the parent open.
-- Limits are configurable per project: planning depth and total generated work per intake. Defaults chosen here (the PRD fixes none): `planning.maxDepth: 3`, `planning.maxTasksPerIntake: 40`, `planning.maxPlanningRounds: 3`.
+- Limits are configurable per project (`planning` in `maop.config.json`). Approved defaults:
+  - `maxDepth: 3` planning levels, root at level 1. A task at depth `d` (root `d = 0`) plans at level `d + 1`, and may create briefs only while `d + 1 < maxDepth`.
+  - `maxTasksPerIntake: 40` generated briefs and tasks per intake, excluding the root.
+  - `maxPlanningRounds: 3` distinct planning rounds per task revision.
+
+  Replays consume no budget.
+- Oversized means: some outcome needs its own planning pass before its executable tasks can be specified. It is never decided by length.
+- New plans (those with an `assessment`) use an explicit stable `key` on every child. An identical replay changes nothing. A changed assignment under an existing key is rejected, naming the key: it needs an explicit revision of that child (`maop task revise`) or a replacement under a new key.
+- The pinned source PRD (the root's versioned `doc:` references) is available to every descendant and verifier. The store copies missing root `doc:` references into each child's `context` at plan application.
 - Release demonstration: nobody resubmits a child brief, starts a worker, or repairs dependencies by hand.
 
 ## Review Focus
@@ -29,14 +41,14 @@
 2. **`dependsOn` naming a non-sibling** (a cousin's key, or a task id). Reject the plan with the unknown key named, never drop the dependency silently. *Test: Task 2, `rejects dependsOn outside the sibling set`.*
 3. **A canceled or failed child under an assemble parent.** The parent can never satisfy its deps. It must become `blocked` and name the child, not wait silently in `tasked`. *Test: Task 6, `an assemble parent names a child that can no longer finish`.*
 4. **The work limit across replans.** Reused children must not count twice against `maxTasksPerIntake`. *Test: Task 4, `reused children do not consume the work budget`.*
-5. **Upgrading a v2 database with existing trees.** Legacy rows get `lineage` null and are treated as roots or depth-unknown (depth computed from `parent_id`). Planning on them still works. *Test: Task 1, `opens a v2 database and computes depth for legacy rows`.*
+5. **Upgrading a v3 database with existing trees.** Legacy rows get `lineage` null and are treated as roots or depth-unknown (depth computed from `parent_id`). Planning on them still works. *Test: Task 1, `opens a v2 database and computes depth for legacy rows`.*
 
 ---
 
 ### Task 1: Work-tree record (schema v3, lineage, plans table)
 
 **Files:**
-- Modify: `packages/core/src/schema.ts` (SCHEMA_VERSION 2 → 3; new columns and table)
+- Modify: `packages/core/src/schema.ts` (SCHEMA_VERSION 3 → 4; new `ADDED_COLUMNS` and the `plans` table)
 - Modify: `packages/core/src/store.ts` (constructor migration, `rowToTask`, `createTask`, new reads)
 - Modify: `packages/core/src/types.ts` (Task fields, `TaskLineage`, `PlanRecord`)
 - Test: `packages/core/test/store.tree.test.ts`
@@ -45,16 +57,16 @@
 - Produces:
   - `TaskLineage = { rootId: string; rootRevision: number; depth: number; requirements: string[] }`
   - `Task.lineage: TaskLineage | null`, `Task.planKey: string | null`, `Task.closing: 'assemble' | 'combine' | null`
-  - `PlanRecord = { id; taskId; revision; attempt; size: 'single'|'flat'|'oversized'|'unstated'; rationale: string; status: 'applied'|'stopped'; children: { key: string; taskId: string; reused: boolean }[]; stopReason: string | null; createdBy; createdAt }`
+  - `PlanRecord = { id; taskId; revision; attempt; size: 'single'|'flat'|'oversized'|'unstated'; rationale: string; status: 'applied'|'replayed'|'stopped'; planHash: string; children: { key: string; taskId: string; reused: boolean }[]; stopReason: string | null; createdBy; createdAt }`
   - `Store.listPlans(taskId: string): PlanRecord[]`, `Store.rootOf(taskId: string): Task`, `Store.descendants(rootId: string): Task[]` (breadth-first, excludes the root), `Store.depthOf(task: Task): number` (lineage.depth, else counted through `parent_id`)
   - Internal: `Store.createTask(input, actor, opts: { hold?; parent?: Task; planKey?: string; requirements?: string[] })`. With `parent`, lineage = `{ rootId: parent.lineage?.rootId ?? parent.id, rootRevision: parent.lineage?.rootRevision ?? parent.revision, depth: depthOf(parent) + 1, requirements }`.
 
 - [ ] **Step 1: Write failing tests** in `store.tree.test.ts`:
   - `children record root, root revision, depth and requirements`: create a root, plan two children through `completeStep` (existing plan path) with `requirements: ['R1']`, and assert `child.lineage` equals `{ rootId: root.id, rootRevision: 1, depth: 1, requirements: ['R1'] }`. A grandchild via a brief gets `depth: 2` and the same `rootId`.
-  - `opens a v2 database and computes depth for legacy rows`: build a v2 file with the old `SCHEMA_SQL` (copy the v2 DDL into the test as a fixture string), insert a parent/child pair, open it with `new Store(path)`, and assert `meta.schema_version === '3'`, `getTask(child).lineage === null`, `depthOf(child) === 1`, and `rootOf(child).id === parent`.
+  - `opens a v3 database and computes depth for legacy rows`: create a store, drop the v4 columns' meaning by writing a parent/child pair with `lineage` NULL and `meta.schema_version = '3'`, reopen it, and assert `meta.schema_version === '4'`, `getTask(child).lineage === null`, `depthOf(child) === 1`, and `rootOf(child).id === parent`.
   - `descendants lists the whole tree breadth-first`.
 - [ ] **Step 2: Run** `npx vitest run store.tree`. Expected: FAIL (`lineage` undefined).
-- [ ] **Step 3: Implement.** Add `tasks.lineage TEXT`, `tasks.plan_key TEXT`, `tasks.closing TEXT`, a `UNIQUE INDEX idx_tasks_plan_key ON tasks(parent_id, plan_key) WHERE plan_key IS NOT NULL`, and the `plans` table (`id, task_id, revision, attempt, size, rationale, status, children JSON, stop_reason, created_by, created_at`, index on `task_id`). Migration: when the stored version is `'2'`, `ALTER TABLE tasks ADD COLUMN` for each column that `PRAGMA table_info(tasks)` lacks, then bump the version (`'1'` goes through the same path). Keep the new columns out of `CREATE TABLE tasks` in `SCHEMA_SQL`, and add them only through the guarded `ALTER`, so fresh and upgraded databases are built the same way.
+- [ ] **Step 3: Implement.** Through `ADDED_COLUMNS`, add `tasks.lineage TEXT`, `tasks.plan_key TEXT`, `tasks.plan_spec_hash TEXT` (Task 3) and `tasks.closing TEXT`, a `UNIQUE INDEX idx_tasks_plan_key ON tasks(parent_id, plan_key) WHERE plan_key IS NOT NULL`, and the `plans` table (`id, task_id, revision, attempt, size, rationale, status, children JSON, stop_reason, created_by, created_at`, index on `task_id`). The guarded-ALTER migration from `7970d95` builds fresh and upgraded databases the same way. Create the unique index after the columns exist.
 - [ ] **Step 4: Run** `npx vitest run`. Expected: all pass (existing tests unaffected; `lineage` is null for non-plan tasks).
 - [ ] **Step 5: Commit** `feat(core): durable work tree — lineage, plan keys, plans table (schema v3)`.
 
@@ -98,7 +110,10 @@
 - [ ] **Step 1: Write failing tests:**
   - `single routes the task straight to its role`: plan `{ assessment: { size: 'single', … }, role: 'implementer' }` with no children. The task goes `tasked` with `role` set, and the plans row is `size: 'single'`.
   - `records size and rationale for every plan`
-  - `reapplying the same plan creates no duplicate children`: apply, return the parent to `planning` (`Store.requestReplan`, Task 4), and apply the same plan again. Expect the same child ids, the children row in `plans` marked `reused: true`, and the same child count.
+  - `an identical replay changes nothing and consumes no round`: apply, `requestReplan`, and apply the same plan again. Expect the same child ids, child count, child revisions and parent deps, and a plans row with `status: 'replayed'` that the round count ignores.
+  - `a changed assignment under an existing key is rejected`: replay with key A's outcome changed. Expect `plan_rejected`, a note naming key A and both remedies (``maop task revise <child>`` or a new key), and no change to A.
+  - `new plans need an explicit key on every child` (an `assessment` present, one child without a key: rejected).
+  - `children inherit the pinned source PRD`: the root has a versioned `doc:` reference, and every child and grandchild has it in `context`.
   - `replan keeps running children untouched`: claim child A (executing), replan with keys A and C. A keeps its state, claim and revision; C is new.
   - `dependsOn may name an existing sibling's key`
   - `the parent's deps become all children, old and new, without duplicates`
@@ -129,7 +144,7 @@
   - `total work per intake is capped`: maxTasksPerIntake 3, and a root plan of 4 children is stopped. No children are created.
   - `reused children do not consume the work budget`: maxTasksPerIntake 3, a plan of 3, then a replan with the same 3 plus 0 new is not stopped by the budget. It is stopped by no-progress instead.
   - `a replan that adds nothing is stopped as no progress`
-  - `planning rounds per task are capped`
+  - `distinct planning rounds per task revision are capped at 3, and replays are free`: three distinct plans are applied, an identical fourth replays, and a distinct fourth is stopped. After a spec revision of the task, the count restarts.
   - `the stop is recorded on the plans row with status stopped and the reason`
 - [ ] **Step 2: Run** `npx vitest run store.limits`. Expected: FAIL.
 - [ ] **Step 3: Implement** the checks at the top of `applyPlan`, before any child is created. On a stop, record the plans row and move the task to `blocked`. Wire the `replan` CLI command and route, both calling `requestReplan`.
@@ -181,7 +196,7 @@
   - `assembles a parent once every child is verified, with links and no agent run` (no `runs` row for the parent's execute step)
   - `an independent verifier passes the assembled parent, which then closes with links`
   - `each child passes but the parent stays open when its own criterion fails` (state `blocked`, reason lists the failed criterion)
-  - `once satisfied the parent closes`: revise the parent's criteria, reassemble, pass, `done`, and the links point to the exact verified child versions.
+  - `all children pass while the parent stays open; adding the missing work passes the original criterion`. The root's PRD-2 fails on the assembled result, so it is `blocked`. `requestReplan` with the old keys plus a new key for the missing work leaves the old children untouched. The new child is verified, the root reassembles, and an independent verifier passes PRD-2, unchanged since intake. The root is `done`, its links include the new child's exact version, and the root's criteria are still at revision 1.
   - `an assemble parent names a child that can no longer finish`
   - `a combine parent is executed by its role and verified against its own criteria`
   - `the parent verify prompt carries the PRD context and the parent-criteria instruction`
@@ -201,7 +216,7 @@
   - `WorkTreeNode = { task: Pick<Task,'id'|'title'|'state'|'role'|'closing'|'project'|'deps'|'blockedReason'> & { depth: number; kind: 'root'|'brief'|'task' }; plan: Pick<PlanRecord,'size'|'rationale'|'status'|'stopReason'> | null; waitingOn: string[]; pendingDecisions: Pick<Decision,'id'|'title'>[]; verified: { deliveryId: string; href: string } | null; children: WorkTreeNode[] }`
   - `Store.workTree(rootId: string): WorkTreeNode`
   - `GET /api/tasks/:id/tree` returns the tree of `rootOf(id)`. `GET /api/trees` lists roots that have children or are planning: `{ id, title, state, counts: Record<TaskState, number> }[]`.
-  - Dashboard: a `Map` tab (`#map`). It lists roots; selecting one renders the nested tree with state tags, `waits for <titles>` for unmet deps, the blocker text, `decision needed` linking to `#decisions`, the plan size and rationale on hover, and `verified result` opening the delivery. Task titles open the task panel (existing `data-open-task`).
+  - Dashboard: a `Map` tab (`#map`), the workflow map's scope for this milestone: the work tree with statuses, dependencies, blockers, decisions and verified results. An interactive graph layout is out of scope here, and the release demo prints the same tree from the API. It lists roots; selecting one renders the nested tree with state tags, `waits for <titles>` for unmet deps, the blocker text, `decision needed` linking to `#decisions`, the plan size and rationale on hover, and `verified result` opening the delivery. Task titles open the task panel (existing `data-open-task`).
 - [ ] **Step 1: Write failing tests** for both routes. The tree has the right nesting and depths. `waitingOn` names unmet deps. A pending decision appears on its node. `verified.href` resolves through `/api/deliveries/:id`. 404 for unknown ids.
 - [ ] **Step 2: Run** `npx vitest run api.tree`. Expected: FAIL.
 - [ ] **Step 3: Implement** the routes and `workTree`, then the Map view (refreshes on stream events like the other views).
@@ -244,7 +259,7 @@ Covers: one branch hits a decision, blocker, or planning limit and shows why. In
   - brief C returns a plan containing a brief (depth limit);
   - task D delivers.
 
-  Assert: D reaches `done` while A, B and C are open. A has a pending decision in `/api/decisions`. B and C carry reasons (`Planning stopped: planning.maxDepth (2)` for C). The root waits, and `/api/tasks/:root/tree` shows all four states. Then `requestReplan(root)` with the same plan: the child ids and count are unchanged, and A–D keep their states.
+  Assert: D reaches `done` while A, B and C are open. Resolving A's decision (approved) resumes A to `done` without changing D (same revision, state, delivery and verification ids). A has a pending decision in `/api/decisions`. B and C carry reasons (`Planning stopped: planning.maxDepth (2)` for C). The root waits, and `/api/tasks/:root/tree` shows all four states. Then `requestReplan(root)` with the same plan: the child ids and count are unchanged, and A–D keep their states.
 - [ ] **Step 2: Run** `npx vitest run tree.interruptions`. Expected: PASS if Tasks 1–7 are correct. Any failure is a defect in the owning task; fix it there, not in this test.
 - [ ] **Step 3: Commit** `test: interruptions stay on their branch`.
 

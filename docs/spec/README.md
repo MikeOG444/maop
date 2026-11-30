@@ -25,9 +25,10 @@ status markers, and the distinction is load-bearing:
 | [authority.md](authority.md) | Task-scoped access, cross-project assignment, verifier independence, approval rules, branch protection, worktrees, merge, and deployment — with an honest account of which rules are enforced by code and which are procedural today. |
 | [harness.md](harness.md) | The worker-harness contract: assignment and outcome schemas, the two reporting channels, portable checkpoints, cancellation and lease-expiry semantics, and the conformance checklist a new runner must pass. |
 | [execution.md](execution.md) | Claim expiry and recovery, attempt accounting, idempotency and fencing, external-action reconciliation, evidence of delivery and acknowledgment, and the retention/purge contract. |
+| [projects.md](projects.md) | The project registry: setup rules (open, clone, create — previewed, never overwriting), the Projects folder and default project, relink and archive, the release target the owner sees and the base (`scope.baseBranch` + `scope.baseCommit`) a release pins, and which projects the pool serves. |
 | [pool.md](pool.md) | The worker pool: the demand signal and its deliberate overcounting, the spawn policy and verify-independence rule, capacity accounting, worker lifecycle (idle exit, graceful shutdown, crash backoff), audit events, the trusted spawn boundary, and failure surfacing. |
 
-Reading order for newcomers: task-records → state-machine → execution, then the other three
+Reading order for newcomers: task-records → state-machine → execution, then the others
 as your work demands. Each document cross-references the siblings where their contracts meet.
 
 ## Changing the spec

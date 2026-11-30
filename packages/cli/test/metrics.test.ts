@@ -69,7 +69,8 @@ describe('maop metrics', () => {
     }
     const all = JSON.parse((await cli(['--from', RANGE.from, '--to', RANGE.to, '--json'])).out) as ScopedMetrics
     expect(all.totals.tasks.total).toBe(10)
-    expect(all.breakdown.rows.map((r) => r.id)).toEqual(['alpha', 'beta', 'gamma'])
+    // the configured project ('default') is always registered, so it is listed with zero activity
+    expect(all.breakdown.rows.map((r) => r.id)).toEqual(['alpha', 'default', 'beta', 'gamma'])
   })
 
   it('prints totals, coverage, the breakdown and the retention notice', async () => {

@@ -16,6 +16,8 @@ import { focusDecision, initDecisions, renderDecisions } from './decisions.js'
 import { initPrd, prdCardsHtml, renderPrdView } from './prd.js'
 import { fmtCost, initMetrics, renderMetricsView, runsTable } from './metrics.js'
 import { renderStorage } from './cleanup.js'
+import { initProjects, loadProjects, renderProjectsView, withProject } from './projects.js'
+import { initNewPrd } from './newprd.js'
 
 // ---------------------------------------------------------------------------
 // State groupings
@@ -47,7 +49,7 @@ const SUMMARY_GROUPS = [
 ]
 
 const TERMINAL = new Set(['done', 'failed', 'canceled', 'superseded'])
-const VIEWS = ['board', 'prd', 'decisions', 'workers', 'roles', 'metrics', 'storage']
+const VIEWS = ['board', 'prd', 'projects', 'decisions', 'workers', 'roles', 'metrics', 'storage']
 
 // Views are active by default; a remembered toggle (localStorage) adds the
 // rest, reflected in the address as an argument: #board/history, #workers/offline.
@@ -190,7 +192,7 @@ function taskCard(t) {
 
 async function renderBoard(epoch) {
   const showHistory = state.route.arg === 'history'
-  const b = await api(showHistory ? '/api/board?history=1' : '/api/board')
+  const b = await api(withProject(showHistory ? '/api/board?history=1' : '/api/board'))
   if (epoch !== viewEpoch || state.view !== 'board') return
   const tasks = b.tasks ?? []
   const hiddenN = Number(b.hidden?.finished ?? 0) + Number(b.hidden?.archived ?? 0)
@@ -774,6 +776,7 @@ async function ackTask(id, btn) {
 const RENDERERS = {
   board: renderBoard,
   prd: renderPrd,
+  projects: (epoch) => renderProjectsView($view, () => epoch === viewEpoch && state.view === 'projects'),
   decisions: renderDecisionsView,
   workers: renderWorkers,
   roles: renderRoles,
@@ -966,6 +969,9 @@ initPrd({
   },
 })
 initMetrics({ taskHref })
+// the header project filter (projects.js) narrows the list views; Projects and New PRD changes refresh them
+initProjects({ onFilterChange: () => scheduleRefresh(), onChanged: () => scheduleRefresh() })
+initNewPrd({ onChanged: () => { loadProjects().catch(() => {}); scheduleRefresh() } })
 refreshSummary().catch(() => {})
 route()
 connectStream()

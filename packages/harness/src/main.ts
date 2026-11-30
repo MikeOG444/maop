@@ -7,7 +7,7 @@ import { Worker } from './worker.ts'
 function fail(message: string): never {
   console.error(`maop-worker: ${message}`)
   console.error(
-    'usage: maop-worker --roles a,b [--runner mock|claude|herder] [--id w-1] [--project p] [--poll ms] [--idle-exit ms]'
+    'usage: maop-worker --roles a,b [--runner mock|claude|herder] [--id w-1] [--project p | --projects a,b] [--poll ms] [--idle-exit ms]'
   )
   process.exit(1)
 }
@@ -28,6 +28,7 @@ async function main(): Promise<void> {
       runner: { type: 'string' },
       id: { type: 'string' },
       project: { type: 'string' },
+      projects: { type: 'string' },
       poll: { type: 'string' },
       'idle-exit': { type: 'string' },
     },
@@ -77,14 +78,17 @@ async function main(): Promise<void> {
 
   let config = loadConfig(process.cwd())
   if (values.project) config = { ...config, project: values.project }
+  // --projects a,b: serve several projects (the pool passes every active one)
+  const projects = (values.projects ?? '').split(',').map((p) => p.trim()).filter(Boolean)
+  if (values.project && projects.length) fail('use --project or --projects, not both')
   if (pollMs != null) config = { ...config, pollMs }
 
   const store = new Store(config.dbPath)
   const catalog = await loadCatalog(config.catalogDir)
 
-  const worker = new Worker({ config, store, catalog, roles, runner: runnerKind, id: values.id, idleExitMs })
+  const worker = new Worker({ config, store, catalog, roles, runner: runnerKind, id: values.id, idleExitMs, projects: projects.length ? projects : undefined })
   console.log(
-    `[maop] worker ${worker.id} starting — roles=${roles.join(',')} runner=${runnerKind} project=${config.project} db=${config.dbPath}` +
+    `[maop] worker ${worker.id} starting — roles=${roles.join(',')} runner=${runnerKind} project${projects.length > 1 ? 's' : ''}=${projects.length ? projects.join(',') : config.project} db=${config.dbPath}` +
       (idleExitMs != null ? ` idle-exit=${idleExitMs}ms` : '')
   )
   await worker.run()

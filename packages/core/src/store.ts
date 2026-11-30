@@ -373,7 +373,7 @@ export class Store {
   createTask(
     input: TaskSpecInput,
     actor = 'system',
-    opts: { hold?: boolean; planKey?: string; planSpecHash?: string; requirements?: string[] } = {}
+    opts: { hold?: boolean; planKey?: string; planSpecHash?: string; requirements?: string[]; eventData?: Record<string, unknown> } = {}
   ): Task {
     const parsed = TaskSpecInputSchema.parse(input)
     // A task in a project with a repository works in that repository unless
@@ -447,6 +447,7 @@ export class Store {
         role: spec.role ?? null,
         ...(opts.hold ? { hold: true } : {}),
         ...(gaps.length ? { handoffGaps: gaps.map((g) => g.field) } : {}),
+        ...(opts.eventData ?? {}),
       })
     }).immediate()
     return this.getTask(id)!
@@ -577,7 +578,7 @@ export class Store {
   }
 
   /** Amend the spec: bumps revision, snapshots it, and re-routes via `tasked`. */
-  reviseTask(id: string, patch: Partial<TaskSpecInput>, reason: string, actor: string): Task | null {
+  reviseTask(id: string, patch: Partial<TaskSpecInput>, reason: string, actor: string, opts: { eventData?: Record<string, unknown> } = {}): Task | null {
     const task = this.getTask(id)
     if (!task || TERMINAL_STATES.includes(task.state)) return null
     const parsedPatch = TaskSpecInputSchema.partial().parse(patch)
@@ -658,7 +659,7 @@ export class Store {
       // an explicit revision supersedes the planned assignment: a later plan
       // may carry the revised one under the same key
       this.db.prepare(`UPDATE tasks SET plan_spec_hash = NULL WHERE id = ?`).run(id)
-      this.event(id, EVENT.TASK_REVISED, actor, { revision, reason, state })
+      this.event(id, EVENT.TASK_REVISED, actor, { revision, reason, state, ...(opts.eventData ?? {}) })
     }).immediate()
     return this.getTask(id)!
   }

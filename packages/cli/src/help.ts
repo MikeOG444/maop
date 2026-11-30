@@ -7,6 +7,9 @@ ${bold('Usage:')} maop <command> [options]
 ${bold('Setup')}
   init [--force]                       Write maop.config.json, create .maop/, scaffold the catalog
 
+${bold('Projects')}
+  projects [--all]                     Repositories MAOP works in (open|clone|new|folder|default|relink|archive …)
+
 ${bold('Tasks')}
   intake <file> [--dispatch] [--title T] [...]        Bring a PRD/spec/doc in as a task (see docs/intake.md)
   task create --title T --outcome O --owner X [...]   Create a task (or --file spec.json)
@@ -15,6 +18,7 @@ ${bold('Tasks')}
   task cancel <id> --reason R [--by name]             Cancel a live task
   task ack <id> [--by name]                           Acknowledge a presented task
   task revise <id> --file patch.json --reason R       Amend the spec (bumps revision, re-routes)
+  task release <id> [--dry-run]                       Release a parked draft PRD (shows the target, pins the base)
 
 ${bold('Decisions')}
   decisions [--status pending|approved|denied]        Decision inbox (default: pending)

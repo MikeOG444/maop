@@ -326,6 +326,8 @@ export async function previewProjectSetup(ctx: SetupContext, input: SetupInput):
   if (existing) {
     // opening (or pointing a clone/create at) a registered path selects it; never a second registration
     const blocking = problems.filter((p) => p.code === 'inside-workspaces')
+    // clone/create aimed at a registered project's folder: offer a free sibling
+    const alt = input.mode === 'open' || !path ? undefined : freeSibling(path, registry)
     return {
       ok: input.mode === 'open' && blocking.length === 0,
       mode: input.mode,
@@ -337,9 +339,10 @@ export async function previewProjectSetup(ctx: SetupContext, input: SetupInput):
       problems:
         input.mode === 'open'
           ? blocking
-          : [...blocking, { code: 'path-exists', message: `${path} is already project "${existing.name}"`, hint: 'open it instead, or choose another destination' }],
+          : [...blocking, { code: 'path-exists', message: `${path} is already project "${existing.name}"`, hint: `use ${alt}, or choose another destination` }],
       warnings,
       existing,
+      ...(alt ? { suggestion: { path: alt, name: basename(alt) } } : {}),
       repo,
     }
   }

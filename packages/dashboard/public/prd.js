@@ -5,6 +5,8 @@
 import { api } from './api.js'
 import { esc, shortId } from './util.js'
 import { needsYouHtml, poolBannerHtml, preserveUi, stateTag, statusLine, statusTag, STATUS_CLS } from './ui.js'
+import { withProject } from './projects.js'
+import { draftsHtml, newPrdBarHtml } from './newprd.js'
 
 // Per-PRD view state that must survive live refreshes.
 const views = new Map() // rootId → { zoom, collapsed:Set, selected, showMap }
@@ -62,12 +64,12 @@ export function prdCardsHtml(prds) {
 }
 
 async function renderPrdList($view, isCurrent) {
-  const prds = await api('/api/prds')
+  const prds = await api(withProject('/api/prds'))
   if (!isCurrent()) return
   preserveUi($view, () => {
-    $view.innerHTML = prds.length
+    $view.innerHTML = newPrdBarHtml() + draftsHtml(prds) + (prds.length
       ? `<h2 class="view-h">PRDs</h2>${prdCardsHtml([...prds].reverse())}`
-      : `<div class="empty">No PRDs yet. Release one with <code>npm run maop -- intake &lt;file&gt; --dispatch</code>; it appears here as it is planned.</div>`
+      : `<div class="empty">No PRDs yet. Choose <b>New PRD</b> to paste or upload one, or run <code>npm run maop -- intake &lt;file&gt; --dispatch</code>; it appears here as it is planned.</div>`)
   })
 }
 

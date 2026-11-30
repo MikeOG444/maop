@@ -24,6 +24,7 @@ import { listPrds, prdProgress, ProgressContext } from './progress.ts'
 import { mountMetricsRoutes } from './api.metrics.ts'
 import { mountCleanupApi } from './api.cleanup.ts'
 import { archivedProjects, inView, RECENT_MS, scopeNeedsYou, scopeTasks, viewScope } from './history.ts'
+import { mountProjectRoutes, projectFilter } from './api.projects.ts'
 
 export interface ApiOptions {
   config: MaopConfig
@@ -80,6 +81,11 @@ function serveStatic(reqPath: string): Response | null {
   } catch {
     return null
   }
+}
+
+/** Needs-you items in one project (decisions with no task belong to "all projects" only). */
+function inProject<T extends { task: { id: string } | null }>(store: Store, items: T[], project: string | undefined): T[] {
+  return project ? items.filter((i) => i.task !== null && store.getTask(i.task.id)?.project === project) : items
 }
 
 export function createApp(opts: ApiOptions): Hono {
@@ -214,24 +220,29 @@ export function createApp(opts: ApiOptions): Hono {
     const ctx = progress()
     const scope = viewScope((k) => c.req.query(k))
     const archived = archivedProjects(store)
+    const project = projectFilter(c) // ?project= narrows every list; '' or absent = all projects
     // newest first under the cap, so recent work is never the part that drops off
-    const scoped = scopeTasks(store.listTasks({ newestFirst: true, limit: 2000 }), scope, archived)
+    const scoped = scopeTasks(store.listTasks({ newestFirst: true, limit: 2000, project }), scope, archived)
     const tasks = scoped.tasks.map((t) => ({ ...t, status: ctx.explain(t), prd: ctx.prdOf(t) }))
     const prds = listPrds(ctx).filter((p) => {
+      if (project && p.project !== project) return false
       const t = store.getTask(p.id)
       return !t || inView(t, scope, archived)
     })
     return c.json({
       tasks,
       prds,
-      needsYou: scopeNeedsYou(store, ctx.needsYou(), scope, archived),
+      needsYou: inProject(store, scopeNeedsYou(store, ctx.needsYou(), scope, archived), project),
       pool: ctx.poolProblem(),
-      scope: { history: scope.history, includeArchived: scope.includeArchived, recentMs: RECENT_MS },
+      scope: { history: scope.history, includeArchived: scope.includeArchived, recentMs: RECENT_MS, project: project ?? '' },
       hidden: scoped.hidden,
     })
   })
 
-  app.get('/api/prds', (c) => c.json(listPrds(progress())))
+  app.get('/api/prds', (c) => {
+    const project = projectFilter(c)
+    return c.json(listPrds(progress()).filter((p) => !project || p.project === project))
+  })
 
   // A PRD's progress view: its annotated work tree, what needs the owner,
   // the verified results, and the pool problem holding its work. Any task id
@@ -242,7 +253,9 @@ export function createApp(opts: ApiOptions): Hono {
     return c.json(prdProgress(progress(), store.rootOf(id).id))
   })
 
-  app.get('/api/attention', (c) => c.json(scopeNeedsYou(store, progress().needsYou(), viewScope((k) => c.req.query(k)))))
+  app.get('/api/attention', (c) =>
+    c.json(inProject(store, scopeNeedsYou(store, progress().needsYou(), viewScope((k) => c.req.query(k))), projectFilter(c)))
+  )
 
   app.get('/api/tasks/:id/cost', (c) => {
     const cost = store.taskCost(c.req.param('id'))
@@ -472,6 +485,9 @@ export function createApp(opts: ApiOptions): Hono {
   // -- cleanup, retention, storage (api.cleanup.ts) -----------------------------------
 
   mountCleanupApi(app, { config: opts.config, store })
+  // -- projects, settings, intake and release (api.projects.ts) ---------------------
+
+  mountProjectRoutes(app, { config: opts.config, store, progress })
 
   // -- static dashboard (must stay last: catch-all) ----------------------------------
 

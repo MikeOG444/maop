@@ -10,3 +10,5 @@ export { ProjectRegistry, SETTING, slugify, type Project, type ProjectSource, ty
 export * from './projects.ts'
 export * from './metrics.ts'
 export * from './cleanup.ts'
+export * from './intake.ts'
+export * from './project-ops.ts'

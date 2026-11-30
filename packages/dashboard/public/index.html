@@ -13,12 +13,14 @@
   <nav class="tabs" id="tabs" aria-label="Views">
     <a href="#board" data-tab="board">Board</a>
     <a href="#prd" data-tab="prd">PRDs</a>
+    <a href="#projects" data-tab="projects">Projects</a>
     <a href="#decisions" data-tab="decisions">Decisions<span class="badge hidden" id="decBadge">0</span></a>
     <a href="#workers" data-tab="workers">Workers</a>
     <a href="#roles" data-tab="roles">Roles</a>
     <a href="#metrics" data-tab="metrics">Metrics</a>
     <a href="#storage" data-tab="storage">Storage</a>
   </nav>
+  <label class="proj-filter"><span class="sr-only">Show project</span><select id="projFilter" aria-label="Show project"><option value="">All projects</option></select></label>
   <a class="ny-chip hidden" id="nyChip" href="#board">Needs you <b>0</b></a>
   <div class="chips" id="chips" aria-label="Task summary"></div>
   <span class="conn" id="conn" title="Connecting…"><span class="dot" id="connDot"></span><span class="conn-label" id="connLabel">connecting</span></span>

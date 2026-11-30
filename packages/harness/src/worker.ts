@@ -151,6 +151,11 @@ export interface WorkerOptions {
    * the worker's own decision — nothing ever SIGTERMs a possibly-busy worker.
    */
   idleExitMs?: number
+  /**
+   * Projects this worker serves (registered on its workers row; claims are
+   * bounded by the set). Default: [config.project].
+   */
+  projects?: string[]
 }
 
 /**
@@ -171,6 +176,7 @@ export class Worker {
   private readonly requestedRoles: string[]
   private readonly leaseMs: number
   private readonly idleExitMs: number | undefined
+  private readonly projects: string[]
   private readonly runner: Runner
   private readonly warnedMissingRoles = new Set<string>()
 
@@ -190,6 +196,8 @@ export class Worker {
     this.name = opts.name ?? this.id
     this.leaseMs = opts.leaseMs ?? opts.config.leaseMs
     this.idleExitMs = opts.idleExitMs
+    const projects = [...new Set((opts.projects ?? []).map((p) => p.trim()).filter(Boolean))]
+    this.projects = projects.length ? projects : [opts.config.project]
   }
 
   /** Roles we can actually serve right now: requested ∩ catalog (planner always eligible). */
@@ -228,7 +236,8 @@ export class Worker {
       // the claim.created event as selfVerifyWaived by the store
       allowSelfVerify: this.config.allowSelfVerify,
       leaseMs: this.leaseMs,
-      project: this.config.project,
+      // one project: name it; several: the registered set bounds the claim
+      project: this.projects.length === 1 ? this.projects[0] : undefined,
     })
     if (!assignment) return false
 
@@ -449,7 +458,7 @@ export class Worker {
       meta: { roleVersions },
       // project-membership guard (authority.md §3.3): registering the served
       // project(s) bounds every later claim by this agentId to that set
-      projects: [this.config.project],
+      projects: this.projects,
     })
 
     // Graceful shutdown: the first SIGTERM/SIGINT only sets the stopping flag

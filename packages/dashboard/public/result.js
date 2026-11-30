@@ -54,7 +54,7 @@ function copyRow(label, cmd) {
 
 function viewHtml({ view: v, diff, open }) {
   const head = `<h2 id="code-h">Code result</h2>`
-  if (v.status === 'inline') return `${head}<div class="muted">${esc(v.message)}</div>`
+  if (v.status === 'inline' || v.status === 'no-code') return `${head}<div class="muted">${esc(v.message)}</div>`
   const pill = {
     published: '<span class="pill pass">published</span>',
     verified: '<span class="pill pass">verified</span>',
@@ -65,7 +65,7 @@ function viewHtml({ view: v, diff, open }) {
   const rows = [
     ['Repository', v.repo],
     ['Base', v.base ? `${v.base.branch ?? '(detached)'} @ ${v.base.commit.slice(0, 12)}` : null],
-    ['Commit', v.commit ? `${v.commit.slice(0, 12)}${v.hubBranch ? ` · MAOP branch ${v.hubBranch}` : ''}` : null],
+    ['Commit', v.commit ? `${v.commit.slice(0, 12)}${v.hubBranch ? ` · MAOP hub branch ${v.hubBranch}` : ''}` : null],
     ['Published as', v.published?.branch ?? null],
     ['Workspace', v.workspace],
   ].filter(([, x]) => x)
@@ -108,10 +108,15 @@ function viewHtml({ view: v, diff, open }) {
           ${v.publication.nextRetryAt ? `MAOP retries automatically at ${esc(new Date(v.publication.nextRetryAt).toLocaleString())}.` : 'MAOP stopped retrying automatically.'}</span>
       </div>`
     : ''
+  // merge / push are offered only while not done for this result (commands.merge / commands.push)
+  const merged = v.merged
+    ? `<div class="res-done">Merged into <b>${esc(v.merged.into)}</b> at <span class="mono">${esc(v.merged.commit.slice(0, 12))}</span>${v.merged.fastForward ? ' (fast-forward)' : ''}.</div>`
+    : ''
+  const pushed = (v.pushed ?? []).map((p) => `<div class="res-done">Pushed <span class="mono">${esc(p.branch)}</span> to <b>${esc(p.remote)}</b>.</div>`).join('')
   const actions = canAct
-    ? `<div class="res-actions">
-        <button type="button" data-result-action="merge">Merge into ${esc(v.base?.branch ?? 'base')}</button>
-        <button type="button" data-result-action="push" ${v.remotes.length ? '' : 'disabled title="No remote configured: add one first"'}>Push ${esc(v.published.branch)}${v.remotes.length ? '' : ''}</button>
+    ? `${merged}${pushed}<div class="res-actions">
+        ${v.commands.merge ? `<button type="button" data-result-action="merge">Merge into ${esc(v.base?.branch ?? 'base')}</button>` : ''}
+        ${v.commands.push ? `<button type="button" data-result-action="push" ${v.remotes.length ? '' : 'disabled title="No remote configured: add one first"'}>Push ${esc(v.published.branch)}</button>` : ''}
         <button type="button" class="ghost" data-result-action="remote">Add remote…</button>
         <span class="muted">Nothing is merged or pushed unless you ask; each action is recorded.</span>
       </div>`

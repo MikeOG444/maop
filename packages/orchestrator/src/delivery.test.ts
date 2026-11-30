@@ -288,6 +288,16 @@ describe('a sub-parent that depends on a sibling code task', () => {
     expect(state(root.id)).toBe('done')
   })
 
+  it('a PRD in a repository project that delivered only text finishes as no-code, not pending forever', async () => {
+    const project = await start('create', join(dir, 'text-only'))
+    const root = releasePrd(project, 'Greeting feature', [textKid('a'), textKid('b')])
+    await drive(() => state(root.id) === 'done')
+    const view = await orch.delivery.result(root.id)
+    expect(view.status).toBe('no-code')
+    expect(view.message).toBe('This PRD finished with an inline result; it made no code changes (see Results above).')
+    expect(view.commands.merge).toBeNull()
+  })
+
   it("sub-tasks receive the commit their parent depends on (ancestors' non-child deps are handed down)", async () => {
     const project = await start('create', join(dir, 'code-sub'))
     const root = releasePrd(project, 'Greeting feature', [
@@ -521,6 +531,11 @@ describe('explicit result actions', () => {
 
     const res = await app.request(`/api/prds/${root.id}/result?diff=1`)
     const view = (await res.json()) as Record<string, any>
+    // done is done: merge and push are no longer offered, and the view says what happened
+    expect(view.merged).toMatchObject({ into: 'main', commit, fastForward: true })
+    expect(view.pushed).toEqual([expect.objectContaining({ remote: 'origin', branch })])
+    expect([view.commands.merge, view.commands.push]).toEqual([null, null])
+    expect(view.message).toContain(`Merged into main at ${commit.slice(0, 12)} (fast-forward).`)
     expect(view.actions.map((a: { kind: string; status: string }) => `${a.kind}:${a.status}`)).toEqual([
       'maop.publish:succeeded',
       'maop.merge:failed',

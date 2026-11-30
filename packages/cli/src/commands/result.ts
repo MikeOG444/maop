@@ -29,6 +29,8 @@ function printView(v: ResultView, withDiff: boolean): void {
   if (v.base) console.log(`  base:      ${v.base.branch ?? '(detached)'}@${v.base.commit.slice(0, 12)}`)
   if (v.commit) console.log(`  commit:    ${v.commit}${v.hubBranch ? dim(`  (MAOP hub ${v.hubBranch})`) : ''}`)
   if (v.published) console.log(`  branch:    ${bold(v.published.branch)}`)
+  if (v.merged) console.log(`  merged:    into ${v.merged.into} at ${v.merged.commit.slice(0, 12)}${v.merged.fastForward ? ' (fast-forward)' : ''}`)
+  for (const p of v.pushed) console.log(`  pushed:    ${p.branch} → ${p.remote}`)
   if (v.verification) console.log(`  verified:  ${v.verification.verdict} by ${v.verification.by} at ${v.verification.at}`)
   for (const c of v.verification?.criteria ?? []) console.log(`    ${c.status.padEnd(9)} ${c.criterion}${c.evidence ? dim(` — ${c.evidence}`) : ''}`)
   for (const c of v.checks) console.log(`  check:     ${c.name} ${c.status}${c.detail ? dim(` — ${c.detail}`) : ''}`)

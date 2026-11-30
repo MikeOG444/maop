@@ -166,7 +166,7 @@ function versionText(d) {
   return bits.filter(Boolean).join(' · ')
 }
 
-function deliverableRow(d) {
+export function deliverableRow(d) {
   if (d.status === 'unavailable') {
     return `<li class="res-item"><a href="${esc(hooks.taskHref(d.taskId))}">${esc(d.title)}</a> <span class="pill fail">unavailable</span>
       <div class="muted">Its verified version (${esc(shortId(d.deliveryId))}) is no longer stored — it may have been purged.</div></li>`
@@ -175,8 +175,10 @@ function deliverableRow(d) {
     return `<li class="res-item"><a href="${esc(hooks.taskHref(d.taskId))}">${esc(d.title)}</a> <span class="pill skipped">pending</span>
       <span class="muted">${esc(d.state.replace(/_/g, ' '))}</span></li>`
   }
+  // a child's branch lives in MAOP's hub copy of the repository, not in the
+  // owner's checkout (only the PRD's verified result is published there)
   const git = d.kind === 'git' && (d.repo || d.branch)
-    ? `<div class="muted mono res-git">${esc([d.repo, d.branch].filter(Boolean).join(' · '))}</div>`
+    ? `<div class="muted res-git">${d.branch ? `MAOP hub branch <span class="mono">${esc(d.branch)}</span>` : 'MAOP hub'}${d.repo ? ` <span class="muted">(hub copy of <span class="mono">${esc(d.repo)}</span>; not a branch in that checkout)</span>` : ''}</div>`
     : ''
   return `
   <li class="res-item">

@@ -68,8 +68,8 @@ export class ResultActionError extends Error {
 export interface ResultView {
   prd: { id: string; title: string; state: string }
   project: { id: string; name: string; path: string | null } | null
-  /** inline: no repository. pending: no code result yet. conflict: integration stopped for the owner. verifying: delivered, not yet verified. verified: passed, publication pending. published: in the project repo. */
-  status: 'inline' | 'pending' | 'conflict' | 'verifying' | 'verified' | 'published'
+  /** inline: no repository. pending: no code result yet. conflict: integration stopped for the owner. verifying: delivered, not yet verified. verified: passed, publication pending. published: in the project repo. no-code: the PRD finished with a verified inline (text) result and made no code changes. */
+  status: 'inline' | 'pending' | 'conflict' | 'verifying' | 'verified' | 'published' | 'no-code'
   message: string
   repo: string | null
   base: BaseRef | null
@@ -77,6 +77,10 @@ export interface ResultView {
   /** The branch the result lives on in MAOP's hub (task/… or maop/integrate/…). */
   hubBranch: string | null
   published: { branch: string; commit: string; at: string } | null
+  /** The owner's succeeded merge of this result commit, if any (then merge is not offered again). */
+  merged: { into: string; commit: string; fastForward: boolean; at: string } | null
+  /** The remotes this result branch was pushed to at this commit (push is offered only while some remote lacks it). */
+  pushed: { remote: string; branch: string; at: string }[]
   /** The publication of the verified result: latest attempt, how many, why the last failed, when MAOP tries again (null: it does not). */
   publication: { status: string; attempts: number; error: string | null; nextRetryAt: string | null } | null
   delivery: { id: string; summary: string; attempt: number; links: { taskId: string; title: string; deliveryId: string; summary: string }[] } | null
@@ -405,6 +409,8 @@ export class ProjectDelivery {
       commit: null,
       hubBranch: null,
       published: null,
+      merged: null,
+      pushed: [],
       publication: null,
       delivery: null,
       verification: null,
@@ -485,6 +491,10 @@ export class ProjectDelivery {
     } else if (delivery && (root.state === 'delivered' || root.state === 'verifying')) {
       view.status = 'verifying'
       view.message = `Code result ${view.commit?.slice(0, 12)} delivered; an independent verifier is checking it.`
+    } else if (['verified', 'presented', 'done'].includes(root.state) && this.store.git.verifiedDelivery(root.id)?.delivery.artifact.kind !== 'git') {
+      // the PRD finished with a verified inline (text) result: there is no code result to wait for
+      view.status = 'no-code'
+      view.message = 'This PRD finished with an inline result; it made no code changes (see Results above).'
     } else {
       view.message = 'No code result yet: the result appears here once the PRD’s work is integrated and verified.'
     }
@@ -508,15 +518,32 @@ export class ProjectDelivery {
       createdAt: a.createdAt,
       updatedAt: a.updatedAt,
     }))
+    // what the owner already did with this exact result: done actions are not offered again
+    if (view.commit) {
+      const done = this.store.git.resultActions(root.id).filter((a) => a.status === 'succeeded')
+      const merge = done.filter((a) => a.kind === RESULT_ACTION.MERGE && (a.payload as { sourceCommit?: string } | null)?.sourceCommit === view.commit).at(-1)
+      if (merge) {
+        const p = merge.payload as { targetBranch: string }
+        const r = (merge.result ?? {}) as { mergedAs?: string; fastForward?: boolean; alreadyMerged?: boolean }
+        view.merged = { into: p.targetBranch, commit: r.mergedAs ?? view.commit, fastForward: !!r.fastForward, at: merge.updatedAt }
+      }
+      for (const a of done.filter((x) => x.kind === RESULT_ACTION.PUSH && (x.payload as { commit?: string } | null)?.commit === view.commit)) {
+        const p = a.payload as { remote: string; branch: string }
+        if (!view.pushed.some((x) => x.remote === p.remote)) view.pushed.push({ remote: p.remote, branch: p.branch, at: a.updatedAt })
+      }
+    }
     const branch = view.published?.branch
     if (branch && view.base) {
       const baseRef = view.base.commit.slice(0, 12)
       view.commands.switch = `git -C ${q(repo)} switch ${q(branch)}`
       view.commands.diff = `git -C ${q(repo)} diff ${baseRef}..${q(branch)}`
       view.commands.log = `git -C ${q(repo)} log --oneline ${baseRef}..${q(branch)}`
-      view.commands.merge = `maop result ${root.id} merge`
-      view.commands.push = `maop result ${root.id} push`
+      if (!view.merged) view.commands.merge = `maop result ${root.id} merge`
+      // pushed to every remote there is: nothing left to push
+      if (view.remotes.length === 0 || view.remotes.some((r) => !view.pushed.some((p) => p.remote === r.name))) view.commands.push = `maop result ${root.id} push`
     }
+    if (view.merged) view.message += ` Merged into ${view.merged.into} at ${view.merged.commit.slice(0, 12)}${view.merged.fastForward ? ' (fast-forward)' : ''}.`
+    for (const p of view.pushed) view.message += ` Pushed ${p.branch} to ${p.remote}.`
     if (view.workspace) view.commands.open = `code ${q(view.workspace)}`
     return view
   }

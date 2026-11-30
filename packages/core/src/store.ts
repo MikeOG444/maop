@@ -6,6 +6,7 @@ import { claimEligibility, type ClaimCandidate } from './eligibility.ts'
 import { newId, nowIso } from './ids.ts'
 import type { PlanningLimits } from './config.ts'
 import { ProjectRegistry } from './registry.ts'
+import { PURGE_DEFAULT_STATES, purgeEligibility, purgedBeforeKey, validatePurgeStates } from './purge.ts'
 import { ADDED_COLUMNS, ADDED_INDEXES_SQL, SCHEMA_SQL, SCHEMA_VERSION } from './schema.ts'
 import {
   assessHandoff,
@@ -183,8 +184,6 @@ function rowToRun(r: Record<string, unknown>): RunRecord {
   }
 }
 
-const PURGE_DEFAULT_STATES: TaskState[] = ['done', 'canceled', 'superseded']
-const PURGEABLE_STATES: readonly TaskState[] = ['done', 'canceled', 'superseded', 'failed']
 
 function rowToDecision(r: Record<string, unknown>): Decision {
   return {
@@ -1992,111 +1991,19 @@ export class Store {
 
   // -- purge -------------------------------------------------------------------
 
-  purge(opts: { before: string; states?: TaskState[]; dryRun?: boolean }, actor = 'system'): PurgeResult {
-    const states = opts.states ?? PURGE_DEFAULT_STATES
-    if (states.length === 0) throw new Error('purge: states must be non-empty')
-    for (const s of states) {
-      if (!PURGEABLE_STATES.includes(s)) {
-        throw new Error(`purge: state '${s}' is not terminal (allowed: ${PURGEABLE_STATES.join(', ')})`)
-      }
-    }
+  /**
+   * Delete terminal task records older than `before` (optionally one
+   * project's), with every row attached to them. Eligibility is purge.ts's
+   * shared computation; a real purge also advances each affected project's
+   * `purgedBefore:<id>` watermark.
+   */
+  purge(opts: { before: string; states?: TaskState[]; dryRun?: boolean; project?: string }, actor = 'system'): PurgeResult {
+    const states = opts.states ?? [...PURGE_DEFAULT_STATES]
+    validatePurgeStates(states)
     const dryRun = opts.dryRun ?? false
     return this.db.transaction((): PurgeResult => {
-      const ph = states.map(() => '?').join(',')
-      const candidates = (
-        this.db.prepare(`SELECT id FROM tasks WHERE state IN (${ph}) AND updated_at < ?`).all(...states, opts.before) as {
-          id: string
-        }[]
-      ).map((r) => r.id)
-
-      // deps is a JSON array column, so references are resolved here, not in SQL
-      const allTasks = this.db.prepare(`SELECT id, parent_id, deps, superseded_by FROM tasks`).all() as {
-        id: string
-        parent_id: string | null
-        deps: string
-        superseded_by: string | null
-      }[]
-      const childrenOf = new Map<string, string[]>()
-      const dependentsOf = new Map<string, string[]>()
-      // superseded task id(s) pointing at a replacement: the replacement is
-      // non-purgeable while any of them survives, or the survivor's
-      // superseded_by would dangle.
-      const supersededPointersAt = new Map<string, string[]>()
-      for (const t of allTasks) {
-        if (t.parent_id) (childrenOf.get(t.parent_id) ?? childrenOf.set(t.parent_id, []).get(t.parent_id)!).push(t.id)
-        for (const dep of J.parse<string[]>(t.deps, [])) {
-          ;(dependentsOf.get(dep) ?? dependentsOf.set(dep, []).get(dep)!).push(t.id)
-        }
-        if (t.superseded_by) {
-          ;(
-            supersededPointersAt.get(t.superseded_by) ??
-            supersededPointersAt.set(t.superseded_by, []).get(t.superseded_by)!
-          ).push(t.id)
-        }
-      }
-      const pendingDecisions = new Set(
-        (
-          this.db.prepare(`SELECT DISTINCT task_id FROM decisions WHERE status = 'pending' AND task_id IS NOT NULL`).all() as {
-            task_id: string
-          }[]
-        ).map((r) => r.task_id)
-      )
-      // Defense in depth: a terminal task should never carry an active claim,
-      // but if one somehow does, purging would delete the claim out from under
-      // a live worker.
-      const activeClaimTasks = new Set(
-        (
-          this.db.prepare(`SELECT DISTINCT task_id FROM claims WHERE status = 'active'`).all() as {
-            task_id: string
-          }[]
-        ).map((r) => r.task_id)
-      )
-      // Transactional-outbox safety: a pending/in-flight/unknown external
-      // action must survive (idempotency key included) until it is resolved.
-      const unresolvedActionTasks = new Set(
-        (
-          this.db
-            .prepare(
-              `SELECT DISTINCT task_id FROM external_actions
-               WHERE status IN ('pending','in_flight','unknown') AND task_id IS NOT NULL`
-            )
-            .all() as { task_id: string }[]
-        ).map((r) => r.task_id)
-      )
-
-      // Skips are transitive: a rescued task counts as live for everything it
-      // depends on and for its parent, so iterate until the set is stable.
-      const purgeSet = new Set(candidates)
-      const skipped: { id: string; reason: string }[] = []
-      let changed = true
-      while (changed) {
-        changed = false
-        for (const id of [...purgeSet]) {
-          let reason: string | null = null
-          if (pendingDecisions.has(id)) reason = 'pending decision'
-          if (!reason && activeClaimTasks.has(id)) reason = 'active claim'
-          if (!reason && unresolvedActionTasks.has(id)) reason = 'unresolved external action'
-          if (!reason) {
-            const liveChild = (childrenOf.get(id) ?? []).find((c) => !purgeSet.has(c))
-            if (liveChild) reason = `child ${liveChild} is not purgeable`
-          }
-          if (!reason) {
-            const liveDependent = (dependentsOf.get(id) ?? []).find((d) => !purgeSet.has(d))
-            if (liveDependent) reason = `dependency of surviving task ${liveDependent}`
-          }
-          if (!reason) {
-            const liveSuperseded = (supersededPointersAt.get(id) ?? []).find((s) => !purgeSet.has(s))
-            if (liveSuperseded) reason = `superseded_by target of surviving task ${liveSuperseded}`
-          }
-          if (reason) {
-            purgeSet.delete(id)
-            skipped.push({ id, reason })
-            changed = true
-          }
-        }
-      }
-
-      const taskIds = [...purgeSet].sort()
+      const { taskIds, skipped } = purgeEligibility(this.db, { before: opts.before, states, project: opts.project })
+      const projectsHit = dryRun ? [] : this.projectsOf(taskIds)
       const tables: { name: string; col: string }[] = [
         { name: 'tasks', col: 'id' },
         { name: 'task_revisions', col: 'task_id' },
@@ -2131,10 +2038,33 @@ export class Store {
         counts[t.name] = n
       }
       if (!dryRun) {
-        this.event(null, EVENT.PURGE, actor, { tasks: taskIds.length, cutoff: opts.before, states: [...states], counts })
+        this.event(null, EVENT.PURGE, actor, {
+          tasks: taskIds.length,
+          cutoff: opts.before,
+          states: [...states],
+          counts,
+          ...(opts.project !== undefined ? { project: opts.project } : {}),
+        })
+        for (const p of projectsHit) {
+          const key = purgedBeforeKey(p)
+          const cur = this.projects.getSetting(key)
+          if (!cur || cur < opts.before) this.projects.setSetting(key, opts.before, actor)
+        }
       }
-      return { dryRun, cutoff: opts.before, states: [...states], taskIds, counts, skipped }
+      return { dryRun, cutoff: opts.before, states: [...states], taskIds, counts, skipped, project: opts.project ?? null }
     }).immediate()
+  }
+
+  /** Distinct projects of the given task ids. */
+  private projectsOf(taskIds: string[]): string[] {
+    const out = new Set<string>()
+    for (const batch of chunk(taskIds, PURGE_CHUNK_SIZE)) {
+      const rows = this.db
+        .prepare(`SELECT DISTINCT project FROM tasks WHERE id IN (${batch.map(() => '?').join(',')})`)
+        .all(...batch) as { project: string }[]
+      for (const r of rows) out.add(r.project)
+    }
+    return [...out].sort()
   }
 
   // -- decisions ---------------------------------------------------------------

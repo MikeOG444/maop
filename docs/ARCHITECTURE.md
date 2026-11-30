@@ -133,6 +133,7 @@ Functional, not flashy: server-rendered static page + SSE.
 - **Decision inbox** — the *only* place human action is required: pending approvals/decisions with approve/deny and a note field. Everything else is passive observation.
 - **Workers** — registry, heartbeats, current claims.
 - **Roles** — catalog contents, pinned versions.
+- **Metrics** — totals drilled All projects → Project → PRD over one time range (24h / 7d / 30d / all / custom), with cost/token coverage and the retention notice; role stats and recent runs below (see *Metrics surfaces*).
 
 ## Telemetry & retention
 
@@ -148,6 +149,14 @@ Stale, released, and expired runs are recorded on purpose: lost work is still lo
 - `taskCost(taskId)` (`@maop/core`) — cost/token rollup for one task and its planner-created subtree.
 - `GET /api/metrics` — the same aggregates over HTTP, feeding the dashboard.
 - `maop report` — the CLI view of the above.
+- `scopedMetrics(store, { from, to, project, prdId })` (`@maop/core` `metrics.ts`) — the owner's drill-down, **All projects → Project → PRD**, for one time range. Served as `GET /api/metrics/scoped?from&to&project&prd`, printed by `maop metrics [--project] [--prd] [--range 24h|7d|30d|all | --from --to] [--json]`, and shown by the dashboard Metrics view (`#metrics?project=…&prd=…&range=7d`). The CLI's `--json` and the API return the identical object for the same inputs. Semantics:
+  - **Range** is half-open `[from, to)`, either bound optional (unbounded = all time). Bounds are normalized to ISO-UTC (`new Date(x).toISOString()`) before the lexical comparison with stored `created_at`, as `/api/metrics ?since` does; an unparseable or inverted range is a 400.
+  - **A task counts when its own `created_at` is in range. Runs** (runtime = Σ `duration_ms`, cost, input/output tokens) **and verifications** (pass/fail by verdict) **count by their own `created_at`**, attributed to the task they belong to — a PRD created last month shows the runs it had this week.
+  - **Every task lands in exactly one bucket**: its own project (`tasks.project`; children inherit it), and inside the project either the PRD tree it reaches through same-project parent links — a root is a PRD when it grew children, is planning, or was intaken from a document, the dashboard's PRD rule — or the project's **"tasks outside any PRD"** bucket (standalone root tasks, orphans).
+  - So a **PRD** total is its root plus every descendant, each once; a **project** total is the sum of its PRDs plus its loose bucket; **All** is the sum of every registered project, archived ones included (flagged `archived`). At every level the totals are the sum of the breakdown rows.
+  - **Breakdown one level down**: All → every project (zero rows included); Project → each PRD with activity in range (newest first) + the loose bucket when non-empty; PRD → the PRD's own task ("self": its planning, assembly and verification runs) + each direct child subtree with activity in range.
+  - **Coverage**: `runs.total` counts every run; `costRecorded` / `tokensRecorded` count the runs whose usage was recorded (released and expired runs carry none), so the UI says "cost recorded for 12 of 15 runs" instead of implying a complete dollar figure.
+  - **Retention notice**: `retention.limited` is true when the range starts before (or is unbounded and there is) a cutoff for any project in scope — the per-project watermark setting `purgedBefore:<projectId>` written by cleanup, or the latest global `purge` event's `data.cutoff`. The CLI and dashboard then print `retention.message`, e.g. "Detail before Nov 1, 2026 was cleaned up; totals for this range may be incomplete."
 
 ### The role-version feedback loop
 

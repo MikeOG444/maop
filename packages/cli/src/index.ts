@@ -5,6 +5,7 @@ import { cmdTask } from './commands/task.ts'
 import { cmdIntake } from './commands/intake.ts'
 import { cmdPurge } from './commands/purge.ts'
 import { cmdReport } from './commands/report.ts'
+import { cmdMetrics } from './commands/metrics.ts'
 import { cmdDecide, cmdDecisions } from './commands/decisions.ts'
 import { cmdWorkers } from './commands/workers.ts'
 import { cmdRoles } from './commands/roles.ts'
@@ -44,6 +45,8 @@ export async function runCli(argv: string[]): Promise<number> {
         return await cmdPurge(rest)
       case 'report':
         return await cmdReport(rest)
+      case 'metrics':
+        return await cmdMetrics(rest)
       case 'decisions':
         return await cmdDecisions(rest)
       case 'decide':

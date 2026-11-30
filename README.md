@@ -103,6 +103,7 @@ Keep the record useful over time:
 
 ```bash
 npm run maop report                 # telemetry: totals, per-role stats, top costs, improvement signals
+npm run maop metrics -- --project p  # totals + breakdown: All projects → Project → PRD, one time range
 npm run maop purge                  # dry run: what old terminal tasks would be deleted
 npm run maop -- purge --yes --workspaces --vacuum   # actually delete, with workspaces + VACUUM
 ```

@@ -1,13 +1,11 @@
-import { existsSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
-import type { PurgeResult, Task, TaskState } from '@maop/core'
+import { cleanupApply, cleanupPreview, type CleanupWorkspace, type PurgeResult, type Task, type TaskState } from '@maop/core'
 import { CliError, parseArgs } from '../args.ts'
 import { openContext } from '../context.ts'
 import { age, bold, dim, table, truncate } from '../output.ts'
 
 const HELP = `${bold('maop purge')} — delete old terminal tasks and every record attached to them
 
-Usage: maop purge [--older-than 30d] [--states done,canceled] [--yes] [--workspaces] [--vacuum]
+Usage: maop purge [--older-than 30d] [--states done,canceled] [--project p] [--yes] [--workspaces] [--vacuum]
 
 Options:
   --older-than D   Age cutoff on last update: <N>d, <N>h or <N>m (default 30d)
@@ -15,11 +13,14 @@ Options:
                    'failed' only when named explicitly)
   --yes            Actually delete. Without it this is a dry run that reports
                    what would go and changes nothing.
-  --workspaces     Also remove each purged task's workspace directory
+  --project p      Only this project's tasks
+  --workspaces     Also remove reclaimable workspace directories (never one
+                   holding the only copy of a commit; see 'maop cleanup --help')
   --vacuum         Run VACUUM afterwards to reclaim database file space
 
-Tasks are skipped (with reasons) when a pending decision, a live child, or a
-surviving dependent still needs them.`
+Tasks are skipped (with reasons) when a pending decision, a live child, a
+surviving dependent, or a surviving result linking their delivery still needs
+them. 'maop cleanup' is the fuller view (per project and age, sizes, workers).`
 
 export function parseOlderThan(raw: string): number {
   const m = /^(\d+)([dhm])$/.exec(raw)
@@ -38,7 +39,7 @@ export function cutoffIso(ms: number, flag: string): string {
 export async function cmdPurge(argv: string[]): Promise<number> {
   const args = parseArgs(
     argv,
-    { 'older-than': 'string', states: 'string', yes: 'boolean', workspaces: 'boolean', vacuum: 'boolean' },
+    { 'older-than': 'string', states: 'string', project: 'string', yes: 'boolean', workspaces: 'boolean', vacuum: 'boolean' },
     'purge'
   )
   if (args.helpRequested) {
@@ -52,12 +53,14 @@ export async function cmdPurge(argv: string[]): Promise<number> {
     ? (statesRaw.split(',').map((s) => s.trim()).filter(Boolean) as TaskState[])
     : undefined
   const yes = args.bool('yes')
+  const project = args.str('project')
+  const withWorkspaces = args.bool('workspaces')
 
   const { config, store } = openContext()
   try {
     const runPurge = (dryRun: boolean): PurgeResult => {
       try {
-        return store.purge({ before, states, dryRun })
+        return store.purge({ before, states, dryRun, project })
       } catch (err) {
         // Invalid --states etc. must surface as a clean one-liner, not a stack.
         if (err instanceof Error && !(err instanceof CliError)) throw new CliError(err.message)
@@ -72,7 +75,24 @@ export async function cmdPurge(argv: string[]): Promise<number> {
       const t = store.getTask(id)
       if (t) details.set(id, t)
     }
-    const result = yes ? runPurge(false) : dry
+    // Workspaces go through the cleanup engine (its commit protections), and
+    // are evaluated before the records go, while their tasks are still known.
+    let workspaces: CleanupWorkspace[] = []
+    let result: PurgeResult = dry
+    const ctx = { store, workspacesDir: config.workspacesDir, dbPath: config.dbPath }
+    try {
+      if (withWorkspaces && yes) {
+        const res = await cleanupApply(ctx, { before, states, project, workspaces: true, sizes: false })
+        result = res.purge ?? dry
+        workspaces = res.preview.groups.flatMap((g) => g.workspaces)
+      } else {
+        if (withWorkspaces) workspaces = (await cleanupPreview(ctx, { before, states, project, records: false, workspaces: true, sizes: false })).groups.flatMap((g) => g.workspaces)
+        if (yes) result = runPurge(false)
+      }
+    } catch (err) {
+      if (err instanceof Error && !(err instanceof CliError)) throw new CliError(err.message)
+      throw err
+    }
 
     const verb = yes ? 'Purged' : 'Would purge'
     console.log(
@@ -98,16 +118,11 @@ export async function cmdPurge(argv: string[]): Promise<number> {
       .join('  ')
     console.log(`\n${yes ? 'Rows deleted' : 'Rows that would be deleted'}: ${countStr}`)
 
-    if (args.bool('workspaces')) {
-      const removed: string[] = []
-      for (const id of result.taskIds) {
-        const dir = join(config.workspacesDir, id)
-        if (!existsSync(dir)) continue
-        if (yes) rmSync(dir, { recursive: true, force: true })
-        removed.push(dir)
-      }
+    if (withWorkspaces) {
+      const removed = workspaces.filter((w) => w.reclaimable)
       console.log(`${yes ? 'Removed' : 'Would remove'} ${removed.length} workspace director${removed.length === 1 ? 'y' : 'ies'}`)
-      for (const d of removed) console.log(dim(`  ${d}`))
+      for (const w of removed) console.log(dim(`  ${w.path}`))
+      for (const w of workspaces.filter((x) => !x.reclaimable)) console.log(dim(`  kept ${w.path}: ${w.reason}`))
     }
 
     if (args.bool('vacuum')) {

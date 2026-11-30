@@ -46,8 +46,11 @@ projects up through the same rules (one implementation in `@maop/core`).
   history attaches without rewriting rows. Every distinct `tasks.project` is
   registered on open (legacy, no path).
 - One project per real path; ids are unique slugs; the name is display-only.
-- Opening never moves, copies, or modifies the repo. Clone/init only ever write
-  into a directory that does not exist or is empty.
+- Opening never moves, copies, or modifies the repo. Clone only writes into a
+  directory that does not exist or is empty. New may also initialize Git in a
+  non-empty folder that is not a repository (git init + one empty commit; the
+  existing files are left untracked), and never in a folder that is or contains
+  a repository, a registered project, or MAOP's own data.
 - "Forget project" removes the registry entry only; MAOP never deletes a user
   checkout. Archive is reversible.
 - The base is the committed HEAD of the project repo at release time; agents

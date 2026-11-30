@@ -7,6 +7,9 @@ const RESULT_HELP = `${bold('maop result')} — a PRD's code result: where it is
 
 Usage:
   maop result <prd-id> [--diff] [--json]           Repo, published branch, base, commit, diff stat, verification, commands
+  maop result <prd-id> open [--finder|--code]      Open the result locally: check its branch out into its own
+                                                   folder next to the project (nothing is merged), and
+                                                   optionally show it in Finder or VS Code
   maop result <prd-id> merge [--by name]           Merge the verified result into its base branch (refused on a dirty
                                                    checkout or when conflicts would need resolving)
   maop result <prd-id> push [--remote r] [--by n]  Push the published branch to the project's remote
@@ -63,13 +66,13 @@ function printView(v: ResultView, withDiff: boolean): void {
 }
 
 export async function cmdResult(argv: string[]): Promise<number> {
-  const args = parseArgs(argv, { diff: 'boolean', json: 'boolean', by: 'string', remote: 'string' }, 'result')
+  const args = parseArgs(argv, { diff: 'boolean', json: 'boolean', by: 'string', remote: 'string', finder: 'boolean', code: 'boolean' }, 'result')
   if (args.helpRequested) {
     console.log(RESULT_HELP)
     return 0
   }
   const [id, verb, ...rest] = args.positionals
-  if (!id) throw new CliError('usage: maop result <prd-id> [merge|push|publish|remote add <name> <url>] [--diff]')
+  if (!id) throw new CliError('usage: maop result <prd-id> [open|merge|push|publish|remote add <name> <url>] [--diff]')
   const { store, config } = openContext()
   try {
     if (!store.getTask(id)) throw new CliError(`no task with id '${id}'`)
@@ -81,6 +84,25 @@ export async function cmdResult(argv: string[]): Promise<number> {
       return 0
     }
     const by = asActor(args.str('by'))
+    if (verb === 'open') {
+      if (args.bool('finder') && args.bool('code')) throw new CliError('use --finder or --code, not both')
+      const app = args.bool('code') ? 'vscode' : args.bool('finder') ? 'finder' : undefined
+      try {
+        const copy = await delivery.openLocal(id, by, app)
+        if (args.bool('json')) console.log(JSON.stringify(copy, null, 2))
+        else {
+          console.log(`${bold(copy.created ? 'Opened locally' : copy.updated ? 'Updated the local copy' : 'Local copy')}: ${copy.path}`)
+          console.log(`  branch ${copy.branch ?? `(detached at ${copy.head?.slice(0, 12)})`}${copy.dirty ? `, ${copy.dirty} uncommitted change(s)` : ''}`)
+          if (copy.note) console.log(`  ${dim(copy.note)}`)
+          console.log(`  ${dim('open it:')} code ${copy.path}   ${dim('or')}   open ${copy.path}`)
+          console.log(`  ${dim('Nothing was merged; your project folder and its branch are untouched. Remove the copy with')} git -C ${copy.path} worktree remove .`)
+        }
+      } catch (err) {
+        if (err instanceof ResultActionError) throw new CliError(err.message)
+        throw err
+      }
+      return 0
+    }
     let out
     try {
       if (verb === 'publish') out = await delivery.retryPublish(id, by)
@@ -89,7 +111,7 @@ export async function cmdResult(argv: string[]): Promise<number> {
       else if (verb === 'remote') {
         if (rest[0] !== 'add' || !rest[1] || !rest[2]) throw new CliError('usage: maop result <prd-id> remote add <name> <url>')
         out = await delivery.request(id, 'remote', by, { name: rest[1], url: rest[2] })
-      } else throw new CliError(`unknown result action '${verb}' (merge, push, publish, remote add)`)
+      } else throw new CliError(`unknown result action '${verb}' (open, merge, push, publish, remote add)`)
     } catch (err) {
       if (err instanceof ResultActionError) throw new CliError(err.message)
       throw err

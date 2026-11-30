@@ -278,8 +278,21 @@ export function createApp(opts: ApiOptions): Hono {
     const id = c.req.param('id')
     const action = c.req.param('action')
     if (!store.getTask(id)) return c.json({ error: 'not found' }, 404)
-    if (action !== 'merge' && action !== 'push' && action !== 'remote' && action !== 'publish') return c.json({ error: `unknown result action: ${action}` }, 404)
+    if (!['merge', 'push', 'remote', 'publish', 'open', 'reveal'].includes(action)) return c.json({ error: `unknown result action: ${action}` }, 404)
     const body = await readJsonObject(c)
+    if (action === 'open' || action === 'reveal') {
+      const app = body?.app
+      if (!body || typeof body.by !== 'string' || body.by === '' || (app !== undefined && app !== 'finder' && app !== 'vscode') || (action === 'reveal' && app === undefined)) {
+        return c.json({ error: `body must be { by: string, app${action === 'open' ? '?' : ''}: 'finder' | 'vscode' }` }, 400)
+      }
+      try {
+        const out = action === 'open' ? await delivery.openLocal(id, body.by, app as 'finder' | 'vscode' | undefined) : (await delivery.reveal(id, app as 'finder' | 'vscode'), {})
+        return c.json({ ...out, result: await delivery.result(id) })
+      } catch (err) {
+        if (err instanceof ResultActionError) return c.json({ error: err.message }, err.status)
+        throw err
+      }
+    }
     const strOpt = (v: unknown) => v === undefined || typeof v === 'string'
     if (!body || typeof body.by !== 'string' || body.by === '' || !strOpt(body.remote) || !strOpt(body.name) || !strOpt(body.url)) {
       return c.json({ error: 'body must be { by: string, remote?: string, name?: string, url?: string }' }, 400)
@@ -289,7 +302,7 @@ export function createApp(opts: ApiOptions): Hono {
       const out =
         action === 'publish'
           ? await delivery.retryPublish(id, body.by)
-          : await delivery.request(id, action, body.by, {
+          : await delivery.request(id, action as 'merge' | 'push' | 'remote', body.by, {
               remote: body.remote as string | undefined,
               name: body.name as string | undefined,
               url: body.url as string | undefined,

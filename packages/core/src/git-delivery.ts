@@ -175,13 +175,27 @@ export class GitDeliveries {
   }
 
   /**
-   * The verified git commits of a task's satisfied dependencies in the same
-   * project, in dependency order: what its workspace must contain before its
-   * agent starts (a combined parent's children are dependencies too).
+   * The verified git commits a task's workspace must contain before its agent
+   * starts, in dependency order: first everything its parent chain was
+   * promised (each ancestor's satisfied non-child dependencies, outermost
+   * ancestor first: a sub-task of a parent that depends on a code task builds
+   * on that commit too), then the task's own satisfied dependencies (a
+   * combined parent's children are dependencies too). Same project only; each
+   * task at most once.
    */
   prerequisiteCommits(task: Task): VerifiedCommit[] {
+    const chain: Task[] = []
+    for (let p = task.parentId ? this.store.getTask(task.parentId) : undefined; p; p = p.parentId ? this.store.getTask(p.parentId) : undefined) {
+      chain.unshift(p)
+    }
+    const depIds: string[] = []
+    for (const a of chain) for (const d of a.deps) if (this.store.getTask(d)?.parentId !== a.id) depIds.push(d)
+    depIds.push(...task.deps)
     const out: VerifiedCommit[] = []
-    for (const depId of task.deps) {
+    const seen = new Set<string>()
+    for (const depId of depIds) {
+      if (seen.has(depId)) continue
+      seen.add(depId)
       const dep = this.store.getTask(depId)
       if (!dep || dep.project !== task.project || !DEP_SATISFIED_STATES.includes(dep.state)) continue
       const v = this.verifiedDelivery(dep.id)
@@ -191,10 +205,20 @@ export class GitDeliveries {
     return out
   }
 
-  /** An assemble parent in a repository project whose verified children include code: integrated, not text-assembled. */
+  /** The deps of `task` that are its own children: the set an assemble parent closes over. */
+  private childDeps(task: Task): string[] {
+    return task.deps.filter((d) => this.store.getTask(d)?.parentId === task.id)
+  }
+
+  /**
+   * An assemble parent in a repository project whose verified children
+   * include code: integrated, not text-assembled. Only children count (the
+   * same set integrationPlan merges), so a parent that keeps a non-child code
+   * dependency but has text-only children is text-assembled, not stuck.
+   */
   needsIntegration(task: Task): boolean {
     if (task.closing !== 'assemble' || !this.repoProject(task)) return false
-    return task.deps.some((d) => this.verifiedDelivery(d)?.delivery.artifact.kind === 'git')
+    return this.childDeps(task).some((d) => this.verifiedDelivery(d)?.delivery.artifact.kind === 'git')
   }
 
   /**

@@ -76,7 +76,7 @@ const child = (key: string, title: string, mock: unknown, dependsOn: string[] = 
   dependsOn,
 })
 
-function releasePrd(project: Project, title: string, children: unknown[]): Task {
+function releasePrd(project: Project, title: string, children: unknown[], size: 'flat' | 'oversized' = 'flat'): Task {
   return store.createTask(
     {
       project: project.id,
@@ -87,7 +87,7 @@ function releasePrd(project: Project, title: string, children: unknown[]): Task 
       deliverable: 'An integrated, verified commit',
       scope: {
         notes: 'the app repo',
-        mock: { plan: { status: 'delivered', plan: { assessment: { size: 'flat', rationale: 'two related code changes' }, parent: { mode: 'assemble' }, children } } },
+        mock: { plan: { status: 'delivered', plan: { assessment: { size, rationale: 'two related code changes' }, parent: { mode: 'assemble' }, children } } },
       },
     },
     'human:mike'
@@ -217,6 +217,60 @@ describe('one PRD, two related code changes, one verified integrated result', ()
     const after = store.git.publication(root.id, view.commit!)!
     expect([after.id, after.status, (after.result as { reconciled?: boolean }).reconciled]).toEqual([action.id, 'succeeded', true])
     expect(git(project.path!, 'rev-parse', view.published!.branch)).toBe(view.commit)
+  })
+})
+
+describe('a sub-parent that depends on a sibling code task', () => {
+  const textKid = (key: string) => ({
+    key,
+    kind: 'task',
+    title: `Doc ${key}`,
+    role: 'implementer',
+    outcome: `doc ${key}`,
+    owner: 'human:mike',
+    acceptanceCriteria: [`${key} written`],
+    deliverable: 'text',
+    scope: { notes: 'docs' },
+  })
+  const brief = (key: string, title: string, children: unknown[], dependsOn: string[]) => ({
+    key,
+    kind: 'brief',
+    title,
+    outcome: `${title} done`,
+    owner: 'human:mike',
+    acceptanceCriteria: [`${title} done`],
+    deliverable: 'the sub-results',
+    dependsOn,
+    scope: { notes: 'sub', mock: { plan: { status: 'delivered', plan: { assessment: { size: 'flat', rationale: 'r' }, parent: { mode: 'assemble' }, children } } } },
+  })
+  const api = child('api', 'API code', { files: { 'src/api.js': 'export const api = 1\n' } })
+
+  it('with text-only children is text-assembled instead of stuck in tasked (needsIntegration counts only children)', async () => {
+    const project = await start('create', join(dir, 'text-sub'))
+    const root = releasePrd(project, 'Greeting feature', [api, brief('docs', 'Docs', [textKid('a'), textKid('b')], ['api'])], 'oversized')
+    await drive(() => state(root.id) === 'done' && store.git.publication(root.id, store.git.rootResult(root.id)?.commit ?? '')?.status === 'succeeded', 80)
+    const docs = kids(root).find((k) => k.planKey === 'docs')!
+    expect(state(docs.id)).toBe('done')
+    expect(store.git.needsIntegration(store.getTask(docs.id)!)).toBe(false)
+    expect(store.git.verifiedDelivery(docs.id)!.delivery.artifact.kind).toBe('text')
+    expect(state(root.id)).toBe('done')
+  })
+
+  it("sub-tasks receive the commit their parent depends on (ancestors' non-child deps are handed down)", async () => {
+    const project = await start('create', join(dir, 'code-sub'))
+    const root = releasePrd(project, 'Greeting feature', [
+      api,
+      brief('ext', 'Extend the API', [child('use', 'Use the API', { files: { 'src/use.js': "import './api.js'\n" } })], ['api']),
+    ], 'oversized')
+    await drive(() => state(root.id) === 'done' && store.git.publication(root.id, store.git.rootResult(root.id)?.commit ?? '')?.status === 'succeeded', 80)
+    const apiTask = kids(root).find((k) => k.planKey === 'api')!
+    const ext = kids(root).find((k) => k.planKey === 'ext')!
+    const use = store.listTasks({ parentId: ext.id })[0]!
+    expect(store.git.prerequisiteCommits(use).map((p) => p.taskId)).toEqual([apiTask.id])
+    const apiCommit = store.git.verifiedDelivery(apiTask.id)!.delivery.artifact.commit!
+    const useCommit = store.git.verifiedDelivery(use.id)!.delivery.artifact.commit!
+    expect(git(project.path!, 'merge-base', '--is-ancestor', apiCommit, useCommit)).toBe('') // exit 0: built on the API
+    expect(state(root.id)).toBe('done')
   })
 })
 

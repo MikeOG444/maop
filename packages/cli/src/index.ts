@@ -13,6 +13,7 @@ import { cmdOrchestrator } from './commands/orchestrator.ts'
 import { cmdWorker } from './commands/worker.ts'
 import { cmdEvents } from './commands/events.ts'
 import { cmdDemo } from './commands/demo.ts'
+import { cmdResult } from './commands/result.ts'
 
 export { CliError } from './args.ts'
 
@@ -62,6 +63,8 @@ export async function runCli(argv: string[]): Promise<number> {
         return await cmdEvents(rest)
       case 'demo':
         return await cmdDemo(rest)
+      case 'result':
+        return await cmdResult(rest)
       default:
         process.stderr.write(`maop: unknown command '${command}'\n\n`)
         console.log(ROOT_HELP)

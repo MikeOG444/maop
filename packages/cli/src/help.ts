@@ -16,6 +16,11 @@ ${bold('Tasks')}
   task ack <id> [--by name]                           Acknowledge a presented task
   task revise <id> --file patch.json --reason R       Amend the spec (bumps revision, re-routes)
 
+${bold('Results')}
+  result <prd-id> [--diff]                            A PRD's code result: published branch maop/…, diff, evidence, commands
+  result <prd-id> merge|push [--remote r]             Merge into the base branch / push the branch (explicit, recorded)
+  result <prd-id> remote add <name> <url>             Add a remote to the project repository
+
 ${bold('Decisions')}
   decisions [--status pending|approved|denied]        Decision inbox (default: pending)
   decide <id> approve|deny [--note n] [--by name]     Resolve a decision

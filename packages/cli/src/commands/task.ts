@@ -8,6 +8,7 @@ import {
 } from '@maop/core'
 import { CliError, parseArgs, type Args } from '../args.ts'
 import { asActor, openContext, readJsonFile, rethrowValidation, type CliContext } from '../context.ts'
+import { taskRelease } from './release.ts'
 import { age, bold, dim, field, hhmmss, renderEvent, table, truncate } from '../output.ts'
 
 const HELP = `${bold('maop task')} — create and manage tasks in the shared record
@@ -20,6 +21,8 @@ Usage:
   maop task cancel <id> --reason R [--by name]
   maop task ack <id> [--by name]
   maop task revise <id> --file patch.json --reason R [--by name]
+  maop task release <id> [--dry-run]
+      Release a parked draft PRD: shows the target and pins the base.
   maop task replan <id> --reason R [--by name]
       Send a planned task back to planning, keeping its work tree (after a
       planning stop, or to add missing work).
@@ -64,6 +67,8 @@ export async function cmdTask(argv: string[]): Promise<number> {
       return taskAck(rest)
     case 'revise':
       return taskRevise(rest)
+    case 'release':
+      return taskRelease(rest)
     case undefined:
     case 'help':
     case '--help':

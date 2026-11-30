@@ -13,6 +13,7 @@ import { cmdOrchestrator } from './commands/orchestrator.ts'
 import { cmdWorker } from './commands/worker.ts'
 import { cmdEvents } from './commands/events.ts'
 import { cmdDemo } from './commands/demo.ts'
+import { cmdProjects } from './commands/projects.ts'
 
 export { CliError } from './args.ts'
 
@@ -38,6 +39,8 @@ export async function runCli(argv: string[]): Promise<number> {
         return await cmdInit(rest)
       case 'task':
         return await cmdTask(rest)
+      case 'projects':
+        return await cmdProjects(rest)
       case 'intake':
         return await cmdIntake(rest)
       case 'purge':

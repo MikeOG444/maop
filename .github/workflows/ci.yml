@@ -28,12 +28,7 @@ jobs:
 
       - name: Dashboard JS syntax check
         run: |
-          node --check packages/dashboard/public/app.js
-          node --check packages/dashboard/public/api.js
-          node --check packages/dashboard/public/util.js
-          node --check packages/dashboard/public/ui.js
-          node --check packages/dashboard/public/decisions.js
-          node --check packages/dashboard/public/prd.js
+          for f in packages/dashboard/public/*.js; do node --check "$f"; done
 
       - name: End-to-end demo
         run: npm run maop --silent -- demo

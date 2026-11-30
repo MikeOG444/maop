@@ -50,6 +50,14 @@ yourself about to edit code, stop: that work belongs in a child task.
    ("code is clean").
 4. Scope each child tightly: repo, branch, paths it may touch, and constraints. Two
    children writing the same paths concurrently is a planning bug.
+   In a project with a repository, each code child works on its own branch from
+   the project's pinned base. A code child that `dependsOn` another starts with
+   that prerequisite's verified commit already merged into its workspace, so
+   build dependent changes as dependencies rather than asking a child to redo
+   work. When every child is verified, MAOP merges their verified commits onto
+   one integration branch (plan order) and an independent verifier checks the
+   integrated commit against the parent's criteria; independent children that
+   change the same lines conflict there and stop the parent for the owner.
 5. Return status `delivered` with the decomposition in `plan.children` (and
    `plan.role` when the parent itself should carry a role afterwards). Put your
    reasoning — what you considered and rejected — in `plan.notes` so a replacement

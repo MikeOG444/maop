@@ -7,6 +7,7 @@ import { newId, nowIso } from './ids.ts'
 import type { PlanningLimits } from './config.ts'
 import { ProjectRegistry } from './registry.ts'
 import { PURGE_DEFAULT_STATES, purgeEligibility, purgedBeforeKey, validatePurgeStates } from './purge.ts'
+import { GitDeliveries } from './git-delivery.ts'
 import { ADDED_COLUMNS, ADDED_INDEXES_SQL, SCHEMA_SQL, SCHEMA_VERSION } from './schema.ts'
 import {
   assessHandoff,
@@ -245,6 +246,8 @@ export class Store {
   readonly db: Database.Database
   /** The project registry and owner settings (schema v5). */
   readonly projects: ProjectRegistry
+  /** Project code delivery records: base, prerequisites, integration, result actions (git-delivery.ts). */
+  readonly git: GitDeliveries
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true })
@@ -289,6 +292,7 @@ export class Store {
     // (legacy, path-less) project, so its history stays reachable.
     this.projects = new ProjectRegistry(this.db)
     this.projects.registerLegacy()
+    this.git = new GitDeliveries(this)
   }
 
   close(): void {
@@ -1526,6 +1530,9 @@ export class Store {
       const links = this.childLinks(task.id)
       const children = this.listTasks({ parentId: task.id, limit: 2000 }).filter((c) => task.deps.includes(c.id))
       if (links.length !== children.length || links.length === 0) return
+      // code children in a repository project are integrated on a branch, not
+      // concatenated as text (the orchestrator's integration loop records it)
+      if (this.git.needsIntegration(task)) return
       const attempt = this.listDeliveries(task.id).length + 1
       // The assembled result is a real artifact: the exact verified child
       // versions, in plan order, so the parent's own criteria can be checked

@@ -4,6 +4,7 @@
 
 import { api } from './api.js'
 import { esc, shortId } from './util.js'
+import { refreshResult, resultSlotHtml } from './result.js'
 import { needsYouHtml, poolBannerHtml, preserveUi, stateTag, statusLine, statusTag, STATUS_CLS } from './ui.js'
 import { withProject } from './projects.js'
 import { draftsHtml, newPrdBarHtml } from './newprd.js'
@@ -124,10 +125,12 @@ function paint($view, data) {
       ${needsYouHtml(data.needsYou, { taskHref: hooks.taskHref, title: 'Needs you on this PRD', scoped: true })}
       ${poolBannerHtml(data.pool, { taskHref: hooks.taskHref })}
       ${resultsHtml(data)}
+      ${resultSlotHtml(data.root.task.id)}
       ${mapHtml(data, vs)}
       ${listHtml(data)}`
   })
   layoutMap()
+  refreshResult(data.root.task.id)
   if (hoverId && nodes.has(hoverId)) {
     const el = document.querySelector(`.mn[data-map-node="${CSS.escape(hoverId)}"]`)
     if (el && (el.matches(':hover') || el.contains(document.activeElement))) showTip(el, hoverId)

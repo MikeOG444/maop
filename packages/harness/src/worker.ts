@@ -6,6 +6,7 @@ import { createRunner, type Runner, type RunnerKind } from './runners/index.ts'
 import type { RunContext, RunResult } from './runners/types.ts'
 import { checkOutcome } from './plan-check.ts'
 import { prepareVerifyWorkspace, prepareWorkspace } from './workspace.ts'
+import { prepareProjectWorkspace, saveToHub, type ProjectWorkspace } from './hub.ts'
 
 /**
  * Headroom past the role's timeoutMs plus the runner's declared overheadMs
@@ -295,10 +296,23 @@ export class Worker {
         // never the branch tip; setup fails (and the attempt retries) when that
         // commit is unavailable. Inline text is verified from the stored content.
         const verifying = claim.step === 'verify' ? this.store.latestDelivery(task.id) : undefined
-        const workspaceDir =
-          verifying?.artifact.kind === 'git'
-            ? await prepareVerifyWorkspace(task, verifying, this.config)
-            : await prepareWorkspace(task, this.config)
+        // A task in a repository project works in a clone of the project's
+        // hub, on its own branch from the pinned base, with its prerequisites'
+        // verified commits merged in (hub.ts); everything else as before.
+        const project = claim.step === 'execute' ? this.store.git.repoProject(task) : null
+        let projectWs: ProjectWorkspace | null = null
+        let workspaceDir: string
+        if (verifying?.artifact.kind === 'git') {
+          workspaceDir = await prepareVerifyWorkspace(task, verifying, this.config)
+        } else if (project) {
+          projectWs = await prepareProjectWorkspace(this.store, task, project, this.config, {
+            mergePrerequisites: claim.role !== PLANNER_ROLE,
+            actor: this.agentId,
+          })
+          workspaceDir = projectWs.dir
+        } else {
+          workspaceDir = await prepareWorkspace(task, this.config)
+        }
 
         try {
           await installSkillsIntoWorkspace(role.config, this.config.catalogDir, workspaceDir)
@@ -310,6 +324,7 @@ export class Worker {
           const extras: PromptExtras = {}
         const depSummaries = dependencySummaries(this.store, task)
         if (depSummaries.length) extras.depSummaries = depSummaries
+        if (projectWs) extras.workspaceNotes = projectWs.notes
         if (claim.step === 'execute' && claim.role === PLANNER_ROLE) {
           const planning = this.config.planning ?? { maxDepth: 3, maxTasksPerIntake: 40, maxPlanningRounds: 3 }
           extras.planningBudget = {
@@ -348,7 +363,22 @@ export class Worker {
         // The backstop wraps EVERY runner (role-catalog.md §3.2): runner-native
         // timeout enforcement fires first where it exists; a runner is aborted
         // at timeoutMs + its declared overhead + grace.
-        const result = await runWithBackstop(
+        // Prerequisites whose verified commits conflict: the run does not
+        // start, and the task is blocked naming them (never retried blindly).
+        const prerequisiteConflict = projectWs?.conflict
+        const result = prerequisiteConflict
+          ? {
+              outcome: {
+                status: 'blocked' as const,
+                blocker: {
+                  reason: prerequisiteConflict.message,
+                  needs: `prerequisites whose verified commits do not change the same lines (${prerequisiteConflict.files.join(', ')})`,
+                  ownerHint: task.owner || undefined,
+                },
+                usage: { runner: this.runnerKind },
+              },
+            }
+          : await runWithBackstop(
           (c) => this.runner.run(c),
           {
             assignment,
@@ -373,6 +403,19 @@ export class Worker {
         } else {
           outcome = result.outcome
           sessionId = result.sessionId ?? sessionId
+        }
+        // Project code: the delivered commit is saved to the hub BEFORE the
+        // delivery is recorded, so it never exists only in this workspace.
+        if (projectWs && releaseReason == null && outcome.status === 'delivered' && outcome.artifact?.kind === 'git' && outcome.artifact.commit) {
+          try {
+            const sha = await saveToHub(projectWs.dir, projectWs.hub, outcome.artifact.commit, projectWs.branch)
+            outcome = {
+              ...outcome,
+              artifact: { ...outcome.artifact, commit: sha, repo: projectWs.project.path!, branch: projectWs.branch, base: projectWs.base },
+            }
+          } catch (err) {
+            outcome = { status: 'failed', notes: `the delivered commit could not be saved to the project hub, so the delivery was not recorded: ${String(err).slice(0, 1500)}` }
+          }
         }
       } catch (err) {
         // workspace/setup/runner failure: report through the fenced write so

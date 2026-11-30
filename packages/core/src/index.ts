@@ -12,3 +12,18 @@ export * from './metrics.ts'
 export * from './cleanup.ts'
 export * from './intake.ts'
 export * from './project-ops.ts'
+export {
+  GitDeliveries,
+  INTEGRATOR,
+  INTEGRATION_CONFLICT,
+  PREREQUISITE_CONFLICT,
+  RESULT_ACTION,
+  RESULT_ACTION_KINDS,
+  type BaseRef,
+  type IntegrationPart,
+  type IntegrationPlan,
+  type OwnerResultAction,
+  type PublishCandidate,
+  type VerifiedCommit,
+  type VerifiedDelivery,
+} from './git-delivery.ts'

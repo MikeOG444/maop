@@ -875,3 +875,11 @@ button:disabled { opacity: .55; cursor: not-allowed; }
   .target .kv { grid-template-columns: 90px 1fr; }
   .proj-filter select { max-width: 150px; }
 }
+/* PRD code result (result.js) */
+.res-facts { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 8px 0; }
+.res-facts dt { color: var(--muted); }
+.res-facts dd { margin: 0; overflow-wrap: anywhere; }
+.res-cmd { display: flex; align-items: center; gap: 8px; margin: 4px 0; flex-wrap: wrap; }
+.res-cmd code { flex: 1; min-width: 0; overflow-wrap: anywhere; background: var(--panel-2); border: 1px solid var(--border); border-radius: var(--radius); padding: 2px 6px; }
+.res-diff { max-height: 480px; overflow: auto; }
+.res-crit, .res-log { list-style: none; margin: 6px 0; padding: 0; display: grid; gap: 4px; }

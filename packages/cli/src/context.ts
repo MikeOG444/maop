@@ -24,7 +24,11 @@ export function openContext(opts: { requireProject?: boolean } = {}): CliContext
   if ((opts.requireProject ?? true) && !hasConfig && !existsSync(config.dbPath)) {
     throw new CliError(`no MAOP project in ${root} (no maop.config.json or .maop/maop.db) — run 'npm run maop init' first`)
   }
-  return { config, store: new Store(config.dbPath) }
+  const store = new Store(config.dbPath)
+  // the configured project always exists (as in the API, pool and intake), so
+  // every command sees the same registry the dashboard does
+  store.projects.registerLegacy(config.project)
+  return { config, store }
 }
 
 export function openCatalog(config: MaopConfig): Catalog {

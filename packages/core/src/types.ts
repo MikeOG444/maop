@@ -166,6 +166,8 @@ export const ArtifactRefSchema = z.object({
   content: z.string().optional(),
   /** Parent tasks only: the verified versions of the planned children this delivery rolls up. */
   links: z.array(ArtifactLinkSchema).optional(),
+  /** Code in a registered project: the base the work started from (filled by the harness / integrator). */
+  base: z.object({ branch: z.string().nullable().optional(), commit: z.string() }).optional(),
 })
 export type ArtifactRef = z.infer<typeof ArtifactRefSchema>
 
@@ -673,6 +675,8 @@ export interface PurgeResult {
   taskIds: string[]
   counts: Record<string, number>
   skipped: { id: string; reason: string }[]
+  /** The project the purge was limited to; null = every project. */
+  project?: string | null
 }
 
 // ---------------------------------------------------------------------------
@@ -702,6 +706,20 @@ export const EVENT = {
   POOL_BLOCKED: 'pool.blocked',
   RUN_RECORDED: 'run.recorded',
   PURGE: 'purge',
+  // One cleanup apply (records, stale workers, workspaces), task_id null.
+  CLEANUP: 'cleanup',
+  // Project registry rows (task_id null).
+  PROJECT_REGISTERED: 'project.registered',
+  PROJECT_UPDATED: 'project.updated',
+  PROJECT_ARCHIVED: 'project.archived',
+  PROJECT_UNARCHIVED: 'project.unarchived',
+  PROJECT_FORGOTTEN: 'project.forgotten',
+  SETTING_CHANGED: 'setting.changed',
+  // Project code delivery (git-delivery.ts).
+  BASE_PINNED: 'delivery.base_pinned',
+  INTEGRATION_RECORDED: 'integration.recorded',
+  INTEGRATION_CONFLICT: 'integration.conflict',
+  RESULT_PUBLISHED: 'result.published',
   NOTE: 'note',
 } as const
 export type EventType = (typeof EVENT)[keyof typeof EVENT]

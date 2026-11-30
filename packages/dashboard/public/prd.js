@@ -4,7 +4,10 @@
 
 import { api } from './api.js'
 import { esc, shortId } from './util.js'
+import { refreshResult, resultSlotHtml } from './result.js'
 import { needsYouHtml, poolBannerHtml, preserveUi, stateTag, statusLine, statusTag, STATUS_CLS } from './ui.js'
+import { withProject } from './projects.js'
+import { draftsHtml, newPrdBarHtml } from './newprd.js'
 
 // Per-PRD view state that must survive live refreshes.
 const views = new Map() // rootId → { zoom, collapsed:Set, selected, showMap }
@@ -62,12 +65,12 @@ export function prdCardsHtml(prds) {
 }
 
 async function renderPrdList($view, isCurrent) {
-  const prds = await api('/api/prds')
+  const prds = await api(withProject('/api/prds'))
   if (!isCurrent()) return
   preserveUi($view, () => {
-    $view.innerHTML = prds.length
+    $view.innerHTML = newPrdBarHtml() + draftsHtml(prds) + (prds.length
       ? `<h2 class="view-h">PRDs</h2>${prdCardsHtml([...prds].reverse())}`
-      : `<div class="empty">No PRDs yet. Release one with <code>npm run maop -- intake &lt;file&gt; --dispatch</code>; it appears here as it is planned.</div>`
+      : `<div class="empty">No PRDs yet. Choose <b>New PRD</b> to paste or upload one, or run <code>npm run maop -- intake &lt;file&gt; --dispatch</code>; it appears here as it is planned.</div>`)
   })
 }
 
@@ -122,10 +125,12 @@ function paint($view, data) {
       ${needsYouHtml(data.needsYou, { taskHref: hooks.taskHref, title: 'Needs you on this PRD', scoped: true })}
       ${poolBannerHtml(data.pool, { taskHref: hooks.taskHref })}
       ${resultsHtml(data)}
+      ${resultSlotHtml(data.root.task.id)}
       ${mapHtml(data, vs)}
       ${listHtml(data)}`
   })
   layoutMap()
+  refreshResult(data.root.task.id)
   if (hoverId && nodes.has(hoverId)) {
     const el = document.querySelector(`.mn[data-map-node="${CSS.escape(hoverId)}"]`)
     if (el && (el.matches(':hover') || el.contains(document.activeElement))) showTip(el, hoverId)
@@ -161,7 +166,7 @@ function versionText(d) {
   return bits.filter(Boolean).join(' · ')
 }
 
-function deliverableRow(d) {
+export function deliverableRow(d) {
   if (d.status === 'unavailable') {
     return `<li class="res-item"><a href="${esc(hooks.taskHref(d.taskId))}">${esc(d.title)}</a> <span class="pill fail">unavailable</span>
       <div class="muted">Its verified version (${esc(shortId(d.deliveryId))}) is no longer stored — it may have been purged.</div></li>`
@@ -170,8 +175,10 @@ function deliverableRow(d) {
     return `<li class="res-item"><a href="${esc(hooks.taskHref(d.taskId))}">${esc(d.title)}</a> <span class="pill skipped">pending</span>
       <span class="muted">${esc(d.state.replace(/_/g, ' '))}</span></li>`
   }
+  // a child's branch lives in MAOP's hub copy of the repository, not in the
+  // owner's checkout (only the PRD's verified result is published there)
   const git = d.kind === 'git' && (d.repo || d.branch)
-    ? `<div class="muted mono res-git">${esc([d.repo, d.branch].filter(Boolean).join(' · '))}</div>`
+    ? `<div class="muted res-git">${d.branch ? `MAOP hub branch <span class="mono">${esc(d.branch)}</span>` : 'MAOP hub'}${d.repo ? ` <span class="muted">(hub copy of <span class="mono">${esc(d.repo)}</span>; not a branch in that checkout)</span>` : ''}</div>`
     : ''
   return `
   <li class="res-item">

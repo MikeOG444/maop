@@ -25,6 +25,8 @@ export interface PromptExtras {
   isParent?: boolean
   /** For replanning: the children this task already has, by key. */
   existingChildren?: { key: string; title: string; state: string }[]
+  /** Project code: what the workspace holds (base, branch, merged prerequisites). */
+  workspaceNotes?: string[]
 }
 
 /** How much planning this branch has left (core config.planning). */
@@ -72,6 +74,7 @@ function planningContract(
     '',
     "Children without a dependency between them run in parallel. Add a dependency only when one child consumes the other's output.",
     'Each child runs in its own empty workspace unless it has a repository in scope. A dependent child receives the artifact summary and inline content of each dependency, so ask for text deliverables to be returned in artifact.content.',
+    "In a project with a repository, every code task works on its own branch from the project's pinned base. A code task that dependsOn another starts with that prerequisite's verified commit already merged into its workspace, so it can build on it. When every child is verified, MAOP merges the children's verified commits onto one integration branch and verifies the integrated commit against THIS task's criteria: children that do not depend on each other must not change the same lines, or the integration conflicts and stops for the owner.",
     ...(budget
       ? [
           '',
@@ -214,6 +217,7 @@ export function buildPrompt(assignment: Assignment, role: PinnedRole, extras: Pr
   if (task.scope.notes) scopeLines.push(`- Notes: ${task.scope.notes}`)
   scopeLines.push('- Work only inside this scope. Work that falls outside it is a scope mismatch, not an invitation.')
   lines.push(...section('Scope', scopeLines))
+  if (extras.workspaceNotes?.length) lines.push(...section('Workspace', extras.workspaceNotes.map((n) => `- ${n}`)))
 
   if (task.context.length) {
     lines.push(...section('Context references', task.context.map((c) => `- ${c}`)))

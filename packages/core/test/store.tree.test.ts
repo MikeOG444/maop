@@ -53,7 +53,7 @@ describe('the durable work tree', () => {
       s1.close()
       const s2 = new Store(path)
       expect((s2.db.prepare(`SELECT value FROM meta WHERE key = 'schema_version'`).get() as { value: string }).value).toBe(String(SCHEMA_VERSION))
-      expect(SCHEMA_VERSION).toBe(4)
+      expect(SCHEMA_VERSION).toBe(5)
       const c = s2.getTask(child.id)!
       expect(c.lineage).toBeNull()
       expect(s2.depthOf(c)).toBe(1)

@@ -2,7 +2,7 @@
  * SQLite schema for the shared task record.
  * Everything agents coordinate through lives here (guiding principle 3).
  */
-export const SCHEMA_VERSION = 4
+export const SCHEMA_VERSION = 5
 
 export const SCHEMA_SQL = /* sql */ `
 CREATE TABLE IF NOT EXISTS meta (
@@ -202,6 +202,30 @@ CREATE TABLE IF NOT EXISTS runs (
 );
 CREATE INDEX IF NOT EXISTS idx_runs_task ON runs(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_runs_role ON runs(role, created_at);
+
+-- v5: the project registry. id is the slug stored in tasks.project, so every
+-- task ever recorded attaches to its project without rewriting rows.
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  path TEXT,
+  source TEXT NOT NULL DEFAULT 'legacy',
+  remote_url TEXT,
+  status TEXT NOT NULL DEFAULT 'active',
+  retention_days INTEGER,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  archived_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_path ON projects(path) WHERE path IS NOT NULL;
+
+-- v5: owner settings shared by the CLI and the dashboard (e.g. projectsFolder).
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project, state);
 `
 
 /**

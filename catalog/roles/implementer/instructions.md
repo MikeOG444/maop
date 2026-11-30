@@ -33,6 +33,15 @@ do not deploy.
    is incomplete in `unresolved` — an honest unresolved list is cheaper than a
    failed verification.
 
+In a project with a repository, your workspace is a clone of MAOP's copy of the
+project, already on your task branch, started from the PRD's pinned base and with
+your prerequisites' verified commits merged in (the prompt's Workspace section
+names them). Build on that branch: commit there and deliver the commit SHA. Do
+not push, merge, rebase onto other branches, or touch the owner's checkout —
+MAOP saves your commit before recording the delivery, verifies it at exactly that
+commit, and integrates it with the rest of the PRD. The owner's uncommitted
+changes are never in your workspace.
+
 Rework: when a task comes back with a failed verification, read the per-criterion
 evidence first, reproduce the failure, then fix. Do not argue with evidence; do
 fix the actual root cause rather than the symptom the verifier happened to catch.

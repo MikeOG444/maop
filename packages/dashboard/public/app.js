@@ -4,6 +4,8 @@
 //
 // Addresses (all deep-linkable, all survive a reload):
 //   #board  #prd  #prd/<id>  #decisions  #decisions/<id>  #workers  #roles  #metrics
+//   #metrics?project=<id>&prd=<id>&range=7d (scope + range; see metrics.js)
+//   #board/history (finished work and archived projects too)  #workers/offline  #storage
 //   any of them + ?task=<id> (task detail) or ?result=<deliveryId> (a verified version)
 //   #task/<id> lands on that task inside its PRD
 
@@ -12,6 +14,10 @@ import { esc, hasData, jsonDetails, relTime, shortId, timeSpan } from './util.js
 import { askText, findByKey, identity, needsYouHtml, poolBannerHtml, preserveUi, stateTag, statusLine, statusTag, STATUS_CLS } from './ui.js'
 import { focusDecision, initDecisions, renderDecisions } from './decisions.js'
 import { initPrd, prdCardsHtml, renderPrdView } from './prd.js'
+import { fmtCost, initMetrics, renderMetricsView, runsTable } from './metrics.js'
+import { renderStorage } from './cleanup.js'
+import { initProjects, loadProjects, renderProjectsView, withProject } from './projects.js'
+import { initNewPrd } from './newprd.js'
 
 // ---------------------------------------------------------------------------
 // State groupings
@@ -43,7 +49,32 @@ const SUMMARY_GROUPS = [
 ]
 
 const TERMINAL = new Set(['done', 'failed', 'canceled', 'superseded'])
-const VIEWS = ['board', 'prd', 'decisions', 'workers', 'roles', 'metrics']
+const VIEWS = ['board', 'prd', 'projects', 'decisions', 'workers', 'roles', 'metrics', 'storage']
+
+// Views are active by default; a remembered toggle (localStorage) adds the
+// rest, reflected in the address as an argument: #board/history, #workers/offline.
+const VIEW_TOGGLES = { board: { arg: 'history', key: 'maop.history' }, workers: { arg: 'offline', key: 'maop.showOffline' } }
+
+function storedFlag(key) {
+  try {
+    return localStorage.getItem(key) === '1'
+  } catch {
+    return false
+  }
+}
+
+function setStoredFlag(key, on) {
+  try {
+    if (on) localStorage.setItem(key, '1')
+    else localStorage.removeItem(key)
+  } catch {
+    /* no storage: the address still carries it */
+  }
+}
+
+function toggleHtml(view, on, label) {
+  return `<button class="view-toggle${on ? ' on' : ''}" data-view-toggle="${esc(view)}" aria-pressed="${on}">${esc(label)}</button>`
+}
 
 // ---------------------------------------------------------------------------
 // App state + routing
@@ -51,7 +82,7 @@ const VIEWS = ['board', 'prd', 'decisions', 'workers', 'roles', 'metrics']
 
 const state = {
   view: 'board',
-  route: { view: 'board', arg: null, task: null, result: null },
+  route: { view: 'board', arg: null, task: null, result: null, query: '' },
   openTaskId: null,
   openResultId: null,
   connected: null, // null until the stream first answers
@@ -85,21 +116,27 @@ function parseRoute() {
   }
   let view = head === 'map' ? 'prd' : head
   if (view !== 'task' && !VIEWS.includes(view)) view = 'board'
-  return { view, arg, task: params.get('task'), result: params.get('result') }
+  // the view's own query (e.g. the metrics scope and range), without the panel keys
+  const own = new URLSearchParams(params)
+  own.delete('task')
+  own.delete('result')
+  return { view, arg, task: params.get('task'), result: params.get('result'), query: own.toString() }
 }
 
 function baseHash(r = state.route) {
-  return r.view + (r.arg ? `/${encodeURIComponent(r.arg)}` : '')
+  return r.view + (r.arg ? `/${encodeURIComponent(r.arg)}` : '') + (r.query ? `?${r.query}` : '')
 }
 
 /** A link to a task's detail, on top of the current view. */
 function taskHref(id) {
-  return `#${baseHash()}?task=${encodeURIComponent(id)}`
+  const base = baseHash()
+  return `#${base}${base.includes('?') ? '&' : '?'}task=${encodeURIComponent(id)}`
 }
 
 /** A link to one exact verified version, on top of the current view. */
 function resultHref(id) {
-  return `#${baseHash()}?result=${encodeURIComponent(id)}`
+  const base = baseHash()
+  return `#${base}${base.includes('?') ? '&' : '?'}result=${encodeURIComponent(id)}`
 }
 
 function openTask(id) {
@@ -154,11 +191,17 @@ function taskCard(t) {
 }
 
 async function renderBoard(epoch) {
-  const b = await api('/api/board')
+  const showHistory = state.route.arg === 'history'
+  const b = await api(withProject(showHistory ? '/api/board?history=1' : '/api/board'))
   if (epoch !== viewEpoch || state.view !== 'board') return
   const tasks = b.tasks ?? []
+  const hiddenN = Number(b.hidden?.finished ?? 0) + Number(b.hidden?.archived ?? 0)
+  const toolbar = `<div class="view-toolbar">${toggleHtml('board', showHistory, showHistory ? 'Hide history' : `Show history${hiddenN ? ` (${hiddenN})` : ''}`)}
+    <span class="muted">${showHistory ? 'All work, finished and archived projects included' : 'Current work and anything finished in the last day'}${b.hidden?.archived ? ` · ${Number(b.hidden.archived)} in archived projects hidden` : ''}</span></div>`
   if (tasks.length === 0) {
-    $view.innerHTML = `${needsYouHtml(b.needsYou, { taskHref })}${poolBannerHtml(b.pool, { taskHref })}<div class="empty">No tasks yet. Release a PRD with <code>npm run maop -- intake &lt;file&gt; --dispatch</code>, or create a task with <code>npm run maop -- task create</code>.</div>`
+    $view.innerHTML = `${needsYouHtml(b.needsYou, { taskHref })}${poolBannerHtml(b.pool, { taskHref })}${toolbar}<div class="empty">${hiddenN && !showHistory
+      ? `No current work. ${hiddenN} finished task${hiddenN === 1 ? ' is' : 's are'} in history.`
+      : 'No tasks yet. Release a PRD with <code>npm run maop -- intake &lt;file&gt; --dispatch</code>, or create a task with <code>npm run maop -- task create</code>.'}</div>`
     return
   }
   const byCol = new Map(COLUMNS.map((c) => [c, []]))
@@ -167,6 +210,7 @@ async function renderBoard(epoch) {
     $view.innerHTML = `
     ${needsYouHtml(b.needsYou, { taskHref })}
     ${poolBannerHtml(b.pool, { taskHref })}
+    ${toolbar}
     ${b.prds?.length ? `<section class="board-prds" aria-labelledby="prds-h"><h2 class="view-h" id="prds-h">PRDs</h2>${prdCardsHtml([...b.prds].reverse())}</section>` : ''}
     <div class="board">${COLUMNS.map((col) => {
       const items = byCol.get(col)
@@ -240,6 +284,13 @@ async function renderWorkers(epoch) {
     api('/api/pool', { silent: true }).catch(() => null),
   ])
   if (epoch !== viewEpoch || state.view !== 'workers') return
+  const showOffline = state.route.arg === 'offline'
+  const offlineN = workers.filter((w) => w.status !== 'online').length
+  const toolbar = offlineN || showOffline
+    ? `<div class="view-toolbar">${toggleHtml('workers', showOffline, showOffline ? 'Hide offline' : `Show offline (${offlineN})`)}
+        <a href="#storage" class="muted">Remove stale entries in Storage</a></div>`
+    : ''
+  const shown = showOffline ? workers : workers.filter((w) => w.status === 'online')
   if (!workers.length) {
     const empty = pool?.enabled
       ? `<div class="empty">No workers yet — the pool starts them as work becomes claimable.</div>`
@@ -247,11 +298,16 @@ async function renderWorkers(epoch) {
     $view.innerHTML = poolPanel(pool) + empty
     return
   }
+  if (!shown.length) {
+    $view.innerHTML = `${poolPanel(pool)}${toolbar}<div class="empty">No workers online.</div>`
+    return
+  }
   $view.innerHTML = `
   ${poolPanel(pool)}
+  ${toolbar}
   <div class="table-wrap"><table>
     <thead><tr><th>Status</th><th>Name</th><th>ID</th><th>Roles</th><th>Runner</th><th>Last heartbeat</th><th>Started</th></tr></thead>
-    <tbody>${workers.map((w) => `
+    <tbody>${shown.map((w) => `
       <tr>
         <td><span class="status-dot ${w.status === 'online' ? 'online' : ''}"></span>${esc(w.status)}</td>
         <td>${esc(w.name)}${isPoolWorker(w.id) ? ` <span class="pill skipped" title="started and managed by the worker pool">pool</span>` : ''}
@@ -297,102 +353,8 @@ async function renderRoles(epoch) {
 // Metrics view
 // ---------------------------------------------------------------------------
 
-const RUN_STATUS_CLS = {
-  delivered: 'g-done',
-  blocked: 'g-attention', awaiting_approval: 'g-attention', scope_mismatch: 'g-attention',
-  failed: 'g-failed',
-  stale: 'g-queued', released: 'g-queued', expired: 'g-queued',
-}
-
-function runStatusTag(r) {
-  const status = String(r?.outcomeStatus ?? '?')
-  const cls = RUN_STATUS_CLS[status] ?? ''
-  const tag = `<span class="tag ${cls}">${esc(status.replace(/_/g, ' '))}</span>`
-  return r?.transition ? `${tag} <span class="mono muted run-transition">${esc(r.transition)}</span>` : tag
-}
-
-function fmtCost(v) {
-  return v == null || Number.isNaN(Number(v)) ? '—' : `$${Number(v).toFixed(4)}`
-}
-
-function fmtInt(v) {
-  return v == null || Number.isNaN(Number(v)) ? '—' : Number(v).toLocaleString()
-}
-
-function runClock(iso) {
-  const t = Date.parse(iso ?? '')
-  if (Number.isNaN(t)) return '—'
-  return `<span title="${esc(iso)}">${esc(new Date(t).toTimeString().slice(0, 8))}</span>`
-}
-
-function runRow(r, withTask) {
-  const dur = r.durationMs == null ? '—' : `${(Number(r.durationMs) / 1000).toFixed(1)}s`
-  return `
-      <tr>
-        <td class="mono">${runClock(r.createdAt)}</td>
-        ${withTask ? `<td><button class="link mono" data-open-task="${esc(r.taskId)}">${esc(shortId(r.taskId ?? ''))}</button></td>` : ''}
-        <td>${esc(r.step)}</td>
-        <td>${esc(r.role)}</td>
-        <td class="mono">${esc(r.model ?? r.runner ?? '—')}</td>
-        <td class="num">${fmtInt(r.inputTokens)} / ${fmtInt(r.outputTokens)}</td>
-        <td class="num">${fmtCost(r.costUsd)}</td>
-        <td class="num">${esc(dur)}</td>
-        <td>${runStatusTag(r)}</td>
-      </tr>`
-}
-
-function runsTable(runs, { withTask = true } = {}) {
-  return `
-  <div class="table-wrap"><table>
-    <thead><tr><th>Time</th>${withTask ? '<th>Task</th>' : ''}<th>Step</th><th>Role</th><th>Model</th><th>Tokens in/out</th><th>Cost</th><th>Duration</th><th>Outcome</th></tr></thead>
-    <tbody>${runs.map((r) => runRow(r, withTask)).join('')}</tbody>
-  </table></div>`
-}
-
 async function renderMetrics(epoch) {
-  const m = await api('/api/metrics')
-  if (epoch !== viewEpoch || state.view !== 'metrics') return
-  const roles = Array.isArray(m?.roles) ? m.roles : []
-  const runs = Array.isArray(m?.recentRuns) ? m.recentRuns : []
-  if (!roles.length && !runs.length) {
-    $view.innerHTML = `<div class="empty">No runs recorded yet — telemetry appears once workers execute tasks.</div>`
-    return
-  }
-  const totals = roles.reduce((acc, r) => ({
-    cost: acc.cost + Number(r.totalCostUsd ?? 0),
-    tokens: acc.tokens + Number(r.totalInputTokens ?? 0) + Number(r.totalOutputTokens ?? 0),
-    runs: acc.runs + Number(r.runs ?? 0),
-    delivered: acc.delivered + Number(r.delivered ?? 0),
-  }), { cost: 0, tokens: 0, runs: 0, delivered: 0 })
-  $view.innerHTML = `
-  <div class="stat-row">
-    <div class="stat-card"><div class="stat-val">${esc(fmtCost(totals.cost))}</div><div class="stat-label">total cost</div></div>
-    <div class="stat-card"><div class="stat-val">${esc(fmtInt(totals.tokens))}</div><div class="stat-label">tokens in+out</div></div>
-    <div class="stat-card"><div class="stat-val">${Number(totals.runs)}</div><div class="stat-label">runs</div></div>
-    <div class="stat-card"><div class="stat-val">${Number(totals.delivered)}</div><div class="stat-label">delivered</div></div>
-  </div>
-  <section class="metrics-sec">
-    <h2 class="metrics-h">By role</h2>
-    <div class="table-wrap"><table>
-      <thead><tr><th>Role</th><th>Version</th><th>Runs</th><th>Delivered</th><th>Verify pass/fail</th><th>Stale/rel/exp</th><th>Cost</th><th>Cost per delivered</th></tr></thead>
-      <tbody>${roles.map((r) => `
-        <tr>
-          <td><b>${esc(r.role)}</b></td>
-          <td class="mono" title="${esc(r.roleVersion ?? '')}">${esc(String(r.roleVersion ?? '—').slice(0, 8))}</td>
-          <td class="num">${Number(r.runs ?? 0)}</td>
-          <td class="num">${Number(r.delivered ?? 0)}</td>
-          <td class="num">${Number(r.verifyPass ?? 0)} / ${Number(r.verifyFail ?? 0)}</td>
-          <td class="num">${Number(r.staleOrReleased ?? 0)}</td>
-          <td class="num">${esc(fmtCost(r.totalCostUsd))}</td>
-          <td class="num">${esc(fmtCost(r.costPerDelivered))}</td>
-        </tr>`).join('')}
-      </tbody>
-    </table></div>
-  </section>
-  <section class="metrics-sec">
-    <h2 class="metrics-h">Recent runs</h2>
-    ${runs.length ? runsTable(runs) : `<div class="empty">No runs recorded yet — telemetry appears once workers execute tasks.</div>`}
-  </section>`
+  await renderMetricsView($view, state.route.query, () => epoch === viewEpoch && state.view === 'metrics')
 }
 
 // ---------------------------------------------------------------------------
@@ -814,10 +776,12 @@ async function ackTask(id, btn) {
 const RENDERERS = {
   board: renderBoard,
   prd: renderPrd,
+  projects: (epoch) => renderProjectsView($view, () => epoch === viewEpoch && state.view === 'projects'),
   decisions: renderDecisionsView,
   workers: renderWorkers,
   roles: renderRoles,
   metrics: renderMetrics,
+  storage: (epoch) => renderStorage($view, () => epoch === viewEpoch && state.view === 'storage'),
 }
 
 async function renderCurrentView() {
@@ -853,9 +817,16 @@ async function route() {
     history.replaceState(null, '', target)
     return route()
   }
+  // a remembered toggle with a bare address: put it in the address
+  const toggle = VIEW_TOGGLES[r.view]
+  if (toggle && !r.arg && storedFlag(toggle.key)) {
+    r.arg = toggle.arg
+    const q = r.task ? `?task=${encodeURIComponent(r.task)}` : r.result ? `?result=${encodeURIComponent(r.result)}` : ''
+    history.replaceState(null, '', `#${baseHash(r)}${q}`)
+  }
   const prev = state.route
   state.route = r
-  const baseChanged = prev.view !== r.view || prev.arg !== r.arg || !$view.innerHTML
+  const baseChanged = prev.view !== r.view || prev.arg !== r.arg || prev.query !== r.query || !$view.innerHTML
   // a deep-linked decision takes focus on arrival only, never when a panel opens over it
   if (baseChanged && r.view === 'decisions' && r.arg) focusDecision(r.arg)
   if (baseChanged) {
@@ -952,6 +923,15 @@ document.addEventListener('click', (e) => {
     closePanel()
     return
   }
+  const viewToggle = e.target.closest('[data-view-toggle]')
+  if (viewToggle) {
+    const view = viewToggle.dataset.viewToggle
+    const t = VIEW_TOGGLES[view]
+    const on = state.route.arg !== t.arg
+    setStoredFlag(t.key, on)
+    location.hash = `#${view}${on ? `/${t.arg}` : ''}`
+    return
+  }
   const taskAction = e.target.closest('[data-task-action]')
   if (taskAction) {
     const { taskAction: action, id } = taskAction.dataset
@@ -988,6 +968,10 @@ initPrd({
     if (state.route.view === 'prd') state.route = { ...state.route, arg: id }
   },
 })
+initMetrics({ taskHref })
+// the header project filter (projects.js) narrows the list views; Projects and New PRD changes refresh them
+initProjects({ onFilterChange: () => scheduleRefresh(), onChanged: () => scheduleRefresh() })
+initNewPrd({ onChanged: () => { loadProjects().catch(() => {}); scheduleRefresh() } })
 refreshSummary().catch(() => {})
 route()
 connectStream()

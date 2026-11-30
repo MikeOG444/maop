@@ -28,6 +28,8 @@ import type { Catalog } from '@maop/catalog'
 import { describeGaps, explainWaiting, workerClaimant, type MaopConfig, type Store, type Task } from '@maop/core'
 import { createApp } from './api.ts'
 import { WorkerPool } from './pool.ts'
+import { RetentionLoop } from './retention.ts'
+import { ProjectDelivery } from './delivery.ts'
 
 // MAOP repo root (orchestrator/src → ../../..): where node_modules/.bin/tsx
 // and packages/harness/src/main.ts live for pool-spawned workers.
@@ -46,6 +48,8 @@ export class Orchestrator {
   private readonly config: MaopConfig
   private readonly store: Store
   private readonly catalog: Catalog
+  /** Project code delivery: integration, publication and result actions (async Git work, delivery.ts). */
+  readonly delivery: ProjectDelivery
 
   // Advisory de-duplication only: correctness never depends on these sets.
   // After a restart the worst case is one repeated 'note' event.
@@ -59,6 +63,7 @@ export class Orchestrator {
     this.config = opts.config
     this.store = opts.store
     this.catalog = opts.catalog
+    this.delivery = new ProjectDelivery({ store: opts.store, config: opts.config })
   }
 
   /** One deterministic, idempotent pass over the shared record. */
@@ -277,7 +282,17 @@ export class Orchestrator {
       runPoolTick()
       poolTimer = setInterval(runPoolTick, this.config.pollMs)
     }
-    const app = createApp({ config: this.config, store: this.store, catalog: this.catalog, pool })
+    // Retention (retention.ts): at start, then hourly; a no-op unless the owner set days.
+    const retention = new RetentionLoop({ store: this.store, workspacesDir: this.config.workspacesDir, dbPath: this.config.dbPath })
+    retention.start()
+    // Project code delivery runs Git, so it is async and on its own interval;
+    // ProjectDelivery serializes its passes, so a slow merge never overlaps the next.
+    const runDeliveryTick = (): void => {
+      this.delivery.tick().catch((err) => console.error('[maop] delivery tick failed:', err instanceof Error ? err.message : err))
+    }
+    runDeliveryTick()
+    const deliveryTimer = setInterval(runDeliveryTick, this.config.pollMs)
+    const app = createApp({ config: this.config, store: this.store, catalog: this.catalog, pool, delivery: this.delivery })
     const server = serve({ fetch: app.fetch, port: this.config.port, hostname: '127.0.0.1' })
     // listen() fails asynchronously, so without a handler a busy port becomes
     // an unhandled 'error' event and a raw stack trace — against the CLI
@@ -287,7 +302,9 @@ export class Orchestrator {
     })
     server.on('error', (err: NodeJS.ErrnoException) => {
       clearInterval(timer)
+      clearInterval(deliveryTimer)
       if (poolTimer) clearInterval(poolTimer)
+      void retention.stop()
       // Children do not die with the parent. stop() SIGTERMs them all before
       // its first await, so the unawaited call still delivers the signals;
       // the orphaned children finish their current attempt and exit on their
@@ -306,7 +323,10 @@ export class Orchestrator {
     return {
       stop: async () => {
         clearInterval(timer)
+        clearInterval(deliveryTimer)
         if (poolTimer) clearInterval(poolTimer)
+        await retention.stop()
+        await this.delivery.idle()
         // Await the pool's drain (SIGTERM, grace, SIGKILL stragglers) so the
         // caller can close the store only after every child-exit audit row
         // has been written.

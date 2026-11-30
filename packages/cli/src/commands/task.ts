@@ -8,6 +8,7 @@ import {
 } from '@maop/core'
 import { CliError, parseArgs, type Args } from '../args.ts'
 import { asActor, openContext, readJsonFile, rethrowValidation, type CliContext } from '../context.ts'
+import { taskRelease } from './release.ts'
 import { age, bold, dim, field, hhmmss, renderEvent, table, truncate } from '../output.ts'
 
 const HELP = `${bold('maop task')} — create and manage tasks in the shared record
@@ -20,9 +21,15 @@ Usage:
   maop task cancel <id> --reason R [--by name]
   maop task ack <id> [--by name]
   maop task revise <id> --file patch.json --reason R [--by name]
+  maop task release <id> [--dry-run]
+      Release a parked draft PRD: shows the target and pins the base.
   maop task replan <id> --reason R [--by name]
       Send a planned task back to planning, keeping its work tree (after a
       planning stop, or to add missing work).
+  maop task rework <child-id> [--by name]
+      After an integration conflict: replace that verified child with a new
+      task (same spec) that starts from the other conflicting children's
+      verified commits; the parent integrates the replacement.
   maop task confirm-criteria <id> --criterion C [--criterion C…] [--by owner]
       The owner records acceptance criteria on a criteria-only revision,
       keeping claims, checkpoints and saved output (legacy work).
@@ -54,6 +61,8 @@ export async function cmdTask(argv: string[]): Promise<number> {
       return taskList(rest)
     case 'replan':
       return taskReplan(rest)
+    case 'rework':
+      return taskRework(rest)
     case 'confirm-criteria':
       return taskConfirmCriteria(rest)
     case 'show':
@@ -64,6 +73,8 @@ export async function cmdTask(argv: string[]): Promise<number> {
       return taskAck(rest)
     case 'revise':
       return taskRevise(rest)
+    case 'release':
+      return taskRelease(rest)
     case undefined:
     case 'help':
     case '--help':
@@ -427,6 +438,7 @@ async function taskRevise(argv: string[]): Promise<number> {
     }
     if (!task) throw new CliError(`task ${id} is terminal and cannot be revised`)
     console.log(`revised ${task.id} → revision ${task.revision} (${task.state})`)
+    if (ctx.store.isDraft(task.id)) console.log(`  still a draft: release it to dispatch (maop task release ${task.id})`)
     return 0
   } finally {
     ctx.store.close()
@@ -455,6 +467,35 @@ async function taskConfirmCriteria(argv: string[]): Promise<number> {
     }
     if (!task) throw new CliError(`task ${id} is terminal`)
     console.log(`confirmed ${task.acceptanceCriteria.length} criteria on ${task.id} → revision ${task.revision} (${task.state})`)
+    return 0
+  } finally {
+    ctx.store.close()
+  }
+}
+
+// -- rework ---------------------------------------------------------------------
+
+async function taskRework(argv: string[]): Promise<number> {
+  const args = parseArgs(argv, { by: 'string' }, 'task rework')
+  if (args.helpRequested) {
+    console.log(HELP)
+    return 0
+  }
+  const id = args.positionals[0]
+  if (!id) throw new CliError(`usage: maop task rework <child-id> [--by name]`)
+  const ctx = openContext()
+  try {
+    requireTask(ctx, id)
+    let out
+    try {
+      out = ctx.store.git.reworkConflictChild(id, asActor(args.str('by')))
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      throw new CliError(`cannot rework: ${message}${message.startsWith('only the owner') ? ' (pass --by <owner>)' : ''}`)
+    }
+    console.log(`${out.superseded.id} superseded by ${out.replacement.id} ('${out.replacement.title}')`)
+    console.log(`  it starts from the verified commits of: ${out.replacement.deps.join(', ') || '(none)'}`)
+    console.log(`  ${out.parent.id} → ${out.parent.state}; it integrates the replacement once it is verified`)
     return 0
   } finally {
     ctx.store.close()

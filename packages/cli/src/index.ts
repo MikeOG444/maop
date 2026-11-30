@@ -4,7 +4,9 @@ import { cmdInit } from './commands/init.ts'
 import { cmdTask } from './commands/task.ts'
 import { cmdIntake } from './commands/intake.ts'
 import { cmdPurge } from './commands/purge.ts'
+import { cmdCleanup } from './commands/cleanup.ts'
 import { cmdReport } from './commands/report.ts'
+import { cmdMetrics } from './commands/metrics.ts'
 import { cmdDecide, cmdDecisions } from './commands/decisions.ts'
 import { cmdWorkers } from './commands/workers.ts'
 import { cmdRoles } from './commands/roles.ts'
@@ -13,6 +15,8 @@ import { cmdOrchestrator } from './commands/orchestrator.ts'
 import { cmdWorker } from './commands/worker.ts'
 import { cmdEvents } from './commands/events.ts'
 import { cmdDemo } from './commands/demo.ts'
+import { cmdProjects } from './commands/projects.ts'
+import { cmdResult } from './commands/result.ts'
 
 export { CliError } from './args.ts'
 
@@ -38,12 +42,18 @@ export async function runCli(argv: string[]): Promise<number> {
         return await cmdInit(rest)
       case 'task':
         return await cmdTask(rest)
+      case 'projects':
+        return await cmdProjects(rest)
       case 'intake':
         return await cmdIntake(rest)
       case 'purge':
         return await cmdPurge(rest)
+      case 'cleanup':
+        return await cmdCleanup(rest)
       case 'report':
         return await cmdReport(rest)
+      case 'metrics':
+        return await cmdMetrics(rest)
       case 'decisions':
         return await cmdDecisions(rest)
       case 'decide':
@@ -62,6 +72,8 @@ export async function runCli(argv: string[]): Promise<number> {
         return await cmdEvents(rest)
       case 'demo':
         return await cmdDemo(rest)
+      case 'result':
+        return await cmdResult(rest)
       default:
         process.stderr.write(`maop: unknown command '${command}'\n\n`)
         console.log(ROOT_HELP)

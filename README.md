@@ -45,7 +45,21 @@ Not ready to commit? Save a draft instead:
 npm run maop -- intake my-prd.md
 ```
 
-Without `--dispatch` the task always parks in `intake` — a durable state that is never dispatched and never starts a worker, even when the spec is complete — with any gaps recorded. Release it later in chat (the `maop-intake` Claude Code skill interviews you and dispatches) or with `maop task revise` (a revision that leaves the spec complete moves it out of `intake`). See [docs/intake.md](docs/intake.md) for both paths.
+Without `--dispatch` the task always parks in `intake` — a durable state that is never dispatched and never starts a worker, even when the spec is complete — with any gaps recorded. Release it later in chat (the `maop-intake` Claude Code skill interviews you and dispatches), with `maop task release <id>` or Release in the dashboard (both show the target and pin the base at that moment), or with `maop task revise` (a revision that leaves the spec complete moves it out of `intake`). See [docs/intake.md](docs/intake.md) for both paths.
+
+### Projects
+
+A project is a Git repository MAOP works in. Released work branches from the project's committed HEAD (uncommitted changes are never visible to agents), and the base is pinned on the PRD when you release it. Set a Projects folder once, then open, clone, or create projects — every change is previewed first and nothing is ever overwritten:
+
+```bash
+npm run maop -- projects folder ~/Projects
+npm run maop -- projects open ~/code/my-repo          # in place: never moved or copied
+npm run maop -- projects clone https://github.com/acme/widget.git
+npm run maop -- projects new my-idea                   # git init + an initial commit
+npm run maop -- intake my-prd.md --project my-repo --outcome "…" --owner human:you --dispatch
+```
+
+The dashboard's **Projects** tab does the same, and **PRDs → New PRD** pastes a PRD, shows where it will land (project, repository, base branch, base commit) and saves a draft or releases it. The pool serves every active project; archive a finished one to stop serving it (history stays). See [docs/spec/projects.md](docs/spec/projects.md).
 
 The pool's limits live in the project config:
 
@@ -103,6 +117,7 @@ Keep the record useful over time:
 
 ```bash
 npm run maop report                 # telemetry: totals, per-role stats, top costs, improvement signals
+npm run maop metrics -- --project p  # totals + breakdown: All projects → Project → PRD, one time range
 npm run maop purge                  # dry run: what old terminal tasks would be deleted
 npm run maop -- purge --yes --workspaces --vacuum   # actually delete, with workspaces + VACUUM
 ```

@@ -6,6 +6,7 @@ import { createRunner, type Runner, type RunnerKind } from './runners/index.ts'
 import type { RunContext, RunResult } from './runners/types.ts'
 import { checkOutcome } from './plan-check.ts'
 import { prepareVerifyWorkspace, prepareWorkspace } from './workspace.ts'
+import { prepareProjectWorkspace, saveToHub, type ProjectWorkspace } from './hub.ts'
 
 /**
  * Headroom past the role's timeoutMs plus the runner's declared overheadMs
@@ -151,6 +152,18 @@ export interface WorkerOptions {
    * the worker's own decision — nothing ever SIGTERMs a possibly-busy worker.
    */
   idleExitMs?: number
+  /**
+   * Projects this worker serves (registered on its workers row; claims are
+   * bounded by the set). Default: [config.project].
+   */
+  projects?: string[]
+  /**
+   * Serve every active (non-archived) registered project, re-read from the
+   * registry on each poll, instead of a fixed list: a project created or
+   * unarchived after the worker started is served at once, and an archived
+   * one is dropped. Pool workers run this way (`--projects @active`).
+   */
+  followActiveProjects?: boolean
 }
 
 /**
@@ -171,6 +184,9 @@ export class Worker {
   private readonly requestedRoles: string[]
   private readonly leaseMs: number
   private readonly idleExitMs: number | undefined
+  private projects: string[]
+  private readonly followActiveProjects: boolean
+  private registeredProjects = ''
   private readonly runner: Runner
   private readonly warnedMissingRoles = new Set<string>()
 
@@ -190,6 +206,46 @@ export class Worker {
     this.name = opts.name ?? this.id
     this.leaseMs = opts.leaseMs ?? opts.config.leaseMs
     this.idleExitMs = opts.idleExitMs
+    const projects = [...new Set((opts.projects ?? []).map((p) => p.trim()).filter(Boolean))]
+    this.projects = projects.length ? projects : [opts.config.project]
+    this.followActiveProjects = opts.followActiveProjects ?? false
+    if (this.followActiveProjects) this.projects = this.activeProjects()
+  }
+
+  private activeProjects(): string[] {
+    return this.store.projects.list().map((p) => p.id)
+  }
+
+  /** Register (or refresh) this worker's row with its current project set. */
+  private register(): void {
+    const roleVersions: Record<string, string> = {}
+    for (const role of this.eligibleRoles()) {
+      const pinned = this.catalog.getRole(role)
+      if (pinned) roleVersions[role] = pinned.version
+    }
+    this.store.upsertWorker({
+      id: this.agentId,
+      name: this.name,
+      roles: this.requestedRoles,
+      runner: this.runnerKind,
+      // followsActiveProjects tells the pool this worker re-reads the registry each poll
+      meta: { roleVersions, ...(this.followActiveProjects ? { followsActiveProjects: true } : {}) },
+      // project-membership guard (authority.md §3.3): registering the served
+      // project(s) bounds every later claim by this agentId to that set
+      projects: this.projects,
+    })
+    this.registeredProjects = this.projects.join(',')
+  }
+
+  /** In follow mode, pick up registry changes and re-register when the set moved. */
+  private refreshProjects(): void {
+    if (!this.followActiveProjects) return
+    this.projects = this.activeProjects()
+    const key = this.projects.join(',')
+    if (key !== this.registeredProjects) {
+      this.log(`now serving projects: ${key || '(none)'}`)
+      this.register()
+    }
   }
 
   /** Roles we can actually serve right now: requested ∩ catalog (planner always eligible). */
@@ -213,6 +269,9 @@ export class Worker {
   async tick(): Promise<boolean> {
     const roles = this.eligibleRoles()
     if (roles.length === 0) return false
+    this.refreshProjects()
+    // no active project to serve: an empty registered set would otherwise mean "unrestricted"
+    if (this.projects.length === 0) return false
 
     const roleVersions: Record<string, string> = {}
     for (const role of roles) {
@@ -228,7 +287,8 @@ export class Worker {
       // the claim.created event as selfVerifyWaived by the store
       allowSelfVerify: this.config.allowSelfVerify,
       leaseMs: this.leaseMs,
-      project: this.config.project,
+      // one project: name it; several: the registered set bounds the claim
+      project: this.projects.length === 1 ? this.projects[0] : undefined,
     })
     if (!assignment) return false
 
@@ -286,10 +346,23 @@ export class Worker {
         // never the branch tip; setup fails (and the attempt retries) when that
         // commit is unavailable. Inline text is verified from the stored content.
         const verifying = claim.step === 'verify' ? this.store.latestDelivery(task.id) : undefined
-        const workspaceDir =
-          verifying?.artifact.kind === 'git'
-            ? await prepareVerifyWorkspace(task, verifying, this.config)
-            : await prepareWorkspace(task, this.config)
+        // A task in a repository project works in a clone of the project's
+        // hub, on its own branch from the pinned base, with its prerequisites'
+        // verified commits merged in (hub.ts); everything else as before.
+        const project = claim.step === 'execute' ? this.store.git.repoProject(task) : null
+        let projectWs: ProjectWorkspace | null = null
+        let workspaceDir: string
+        if (verifying?.artifact.kind === 'git') {
+          workspaceDir = await prepareVerifyWorkspace(task, verifying, this.config)
+        } else if (project) {
+          projectWs = await prepareProjectWorkspace(this.store, task, project, this.config, {
+            mergePrerequisites: claim.role !== PLANNER_ROLE,
+            actor: this.agentId,
+          })
+          workspaceDir = projectWs.dir
+        } else {
+          workspaceDir = await prepareWorkspace(task, this.config)
+        }
 
         try {
           await installSkillsIntoWorkspace(role.config, this.config.catalogDir, workspaceDir)
@@ -301,6 +374,7 @@ export class Worker {
           const extras: PromptExtras = {}
         const depSummaries = dependencySummaries(this.store, task)
         if (depSummaries.length) extras.depSummaries = depSummaries
+        if (projectWs) extras.workspaceNotes = projectWs.notes
         if (claim.step === 'execute' && claim.role === PLANNER_ROLE) {
           const planning = this.config.planning ?? { maxDepth: 3, maxTasksPerIntake: 40, maxPlanningRounds: 3 }
           extras.planningBudget = {
@@ -339,7 +413,22 @@ export class Worker {
         // The backstop wraps EVERY runner (role-catalog.md §3.2): runner-native
         // timeout enforcement fires first where it exists; a runner is aborted
         // at timeoutMs + its declared overhead + grace.
-        const result = await runWithBackstop(
+        // Prerequisites whose verified commits conflict: the run does not
+        // start, and the task is blocked naming them (never retried blindly).
+        const prerequisiteConflict = projectWs?.conflict
+        const result = prerequisiteConflict
+          ? {
+              outcome: {
+                status: 'blocked' as const,
+                blocker: {
+                  reason: prerequisiteConflict.message,
+                  needs: `prerequisites whose verified commits do not change the same lines (${prerequisiteConflict.files.join(', ')})`,
+                  ownerHint: task.owner || undefined,
+                },
+                usage: { runner: this.runnerKind },
+              },
+            }
+          : await runWithBackstop(
           (c) => this.runner.run(c),
           {
             assignment,
@@ -364,6 +453,19 @@ export class Worker {
         } else {
           outcome = result.outcome
           sessionId = result.sessionId ?? sessionId
+        }
+        // Project code: the delivered commit is saved to the hub BEFORE the
+        // delivery is recorded, so it never exists only in this workspace.
+        if (projectWs && releaseReason == null && outcome.status === 'delivered' && outcome.artifact?.kind === 'git' && outcome.artifact.commit) {
+          try {
+            const sha = await saveToHub(projectWs.dir, projectWs.hub, outcome.artifact.commit, projectWs.branch)
+            outcome = {
+              ...outcome,
+              artifact: { ...outcome.artifact, commit: sha, repo: projectWs.project.path!, branch: projectWs.branch, base: projectWs.base },
+            }
+          } catch (err) {
+            outcome = { status: 'failed', notes: `the delivered commit could not be saved to the project hub, so the delivery was not recorded: ${String(err).slice(0, 1500)}` }
+          }
         }
       } catch (err) {
         // workspace/setup/runner failure: report through the fenced write so
@@ -436,21 +538,7 @@ export class Worker {
   async run(): Promise<void> {
     // Registered so the pool can judge this worker with the same claim-time
     // rules claimNext applies (packages/core/src/eligibility.ts).
-    const roleVersions: Record<string, string> = {}
-    for (const role of this.eligibleRoles()) {
-      const pinned = this.catalog.getRole(role)
-      if (pinned) roleVersions[role] = pinned.version
-    }
-    this.store.upsertWorker({
-      id: this.agentId,
-      name: this.name,
-      roles: this.requestedRoles,
-      runner: this.runnerKind,
-      meta: { roleVersions },
-      // project-membership guard (authority.md §3.3): registering the served
-      // project(s) bounds every later claim by this agentId to that set
-      projects: [this.config.project],
-    })
+    this.register()
 
     // Graceful shutdown: the first SIGTERM/SIGINT only sets the stopping flag
     // — no new claims; a run in progress finishes and completes its fenced

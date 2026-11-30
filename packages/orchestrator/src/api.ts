@@ -21,6 +21,12 @@ import {
 import type { Catalog } from '@maop/catalog'
 import type { WorkerPool } from './pool.ts'
 import { listPrds, prdProgress, ProgressContext } from './progress.ts'
+import { localOnly } from './api.guard.ts'
+import { mountMetricsRoutes } from './api.metrics.ts'
+import { mountCleanupApi } from './api.cleanup.ts'
+import { archivedProjects, inView, RECENT_MS, scopeNeedsYou, scopeTasks, viewScope } from './history.ts'
+import { mountProjectRoutes, projectFilter } from './api.projects.ts'
+import { ProjectDelivery, ResultActionError } from './delivery.ts'
 
 export interface ApiOptions {
   config: MaopConfig
@@ -28,6 +34,8 @@ export interface ApiOptions {
   catalog: Catalog
   /** The orchestrator's worker pool, when config.pool.enabled; absent otherwise. */
   pool?: WorkerPool
+  /** The orchestrator's project code delivery (one is made when absent). */
+  delivery?: ProjectDelivery
 }
 
 const DASHBOARD_DIR = fileURLToPath(new URL('../../dashboard/public', import.meta.url))
@@ -79,10 +87,18 @@ function serveStatic(reqPath: string): Response | null {
   }
 }
 
+/** Needs-you items in one project (decisions with no task belong to "all projects" only). */
+function inProject<T extends { task: { id: string } | null }>(store: Store, items: T[], project: string | undefined): T[] {
+  return project ? items.filter((i) => i.task !== null && store.getTask(i.task.id)?.project === project) : items
+}
+
 export function createApp(opts: ApiOptions): Hono {
   const { store, catalog, pool } = opts
   const app = new Hono()
+  // every API request must come from this machine's own origin (api.guard.ts)
+  app.use('/api/*', localOnly)
   const progress = () => new ProgressContext(store, opts.config, pool)
+  const delivery = opts.delivery ?? new ProjectDelivery({ store, config: opts.config })
 
   app.onError((err, c) => {
     // JSON errors only; never leak a stack trace to the client
@@ -205,14 +221,35 @@ export function createApp(opts: ApiOptions): Hono {
 
   // The Board in one read: every task with why it stands where it does, the
   // PRDs it belongs to, what needs the owner, and any pool problem.
+  // Active by default (history.ts): current work plus what finished in the
+  // last day, archived projects left out; ?history=1 shows everything.
   app.get('/api/board', (c) => {
     const ctx = progress()
+    const scope = viewScope((k) => c.req.query(k))
+    const archived = archivedProjects(store)
+    const project = projectFilter(c) // ?project= narrows every list; '' or absent = all projects
     // newest first under the cap, so recent work is never the part that drops off
-    const tasks = store.listTasks({ newestFirst: true, limit: 2000 }).map((t) => ({ ...t, status: ctx.explain(t), prd: ctx.prdOf(t) }))
-    return c.json({ tasks, prds: listPrds(ctx), needsYou: ctx.needsYou(), pool: ctx.poolProblem() })
+    const scoped = scopeTasks(store.listTasks({ newestFirst: true, limit: 2000, project }), scope, archived)
+    const tasks = scoped.tasks.map((t) => ({ ...t, status: ctx.explain(t), prd: ctx.prdOf(t) }))
+    const prds = listPrds(ctx).filter((p) => {
+      if (project && p.project !== project) return false
+      const t = store.getTask(p.id)
+      return !t || inView(t, scope, archived)
+    })
+    return c.json({
+      tasks,
+      prds,
+      needsYou: inProject(store, scopeNeedsYou(store, ctx.needsYou(), scope, archived), project),
+      pool: ctx.poolProblem(),
+      scope: { history: scope.history, includeArchived: scope.includeArchived, recentMs: RECENT_MS, project: project ?? '' },
+      hidden: scoped.hidden,
+    })
   })
 
-  app.get('/api/prds', (c) => c.json(listPrds(progress())))
+  app.get('/api/prds', (c) => {
+    const project = projectFilter(c)
+    return c.json(listPrds(progress()).filter((p) => !project || p.project === project))
+  })
 
   // A PRD's progress view: its annotated work tree, what needs the owner,
   // the verified results, and the pool problem holding its work. Any task id
@@ -223,7 +260,46 @@ export function createApp(opts: ApiOptions): Hono {
     return c.json(prdProgress(progress(), store.rootOf(id).id))
   })
 
-  app.get('/api/attention', (c) => c.json(progress().needsYou()))
+  app.get('/api/attention', (c) =>
+    c.json(inProject(store, scopeNeedsYou(store, progress().needsYou(), viewScope((k) => c.req.query(k))), projectFilter(c)))
+  )
+
+  // A PRD's code result: repo, published branch, base, integrated commit,
+  // diff stat (?diff=1 adds the bounded diff), verification, workspace and
+  // the commands to open it; plus the owner's explicit actions on it.
+  app.get('/api/prds/:id/result', async (c) => {
+    const id = c.req.param('id')
+    if (!store.getTask(id)) return c.json({ error: 'not found' }, 404)
+    const diff = c.req.query('diff')
+    return c.json(await delivery.result(id, { diff: diff === '1' || diff === 'true' }))
+  })
+
+  app.post('/api/prds/:id/result/:action', async (c) => {
+    const id = c.req.param('id')
+    const action = c.req.param('action')
+    if (!store.getTask(id)) return c.json({ error: 'not found' }, 404)
+    if (action !== 'merge' && action !== 'push' && action !== 'remote' && action !== 'publish') return c.json({ error: `unknown result action: ${action}` }, 404)
+    const body = await readJsonObject(c)
+    const strOpt = (v: unknown) => v === undefined || typeof v === 'string'
+    if (!body || typeof body.by !== 'string' || body.by === '' || !strOpt(body.remote) || !strOpt(body.name) || !strOpt(body.url)) {
+      return c.json({ error: 'body must be { by: string, remote?: string, name?: string, url?: string }' }, 400)
+    }
+    try {
+      // publish: the owner retries a failed publication right away
+      const out =
+        action === 'publish'
+          ? await delivery.retryPublish(id, body.by)
+          : await delivery.request(id, action, body.by, {
+              remote: body.remote as string | undefined,
+              name: body.name as string | undefined,
+              url: body.url as string | undefined,
+            })
+      return c.json({ ...out, result: await delivery.result(id) })
+    } catch (err) {
+      if (err instanceof ResultActionError) return c.json({ error: err.message }, err.status)
+      throw err
+    }
+  })
 
   app.get('/api/tasks/:id/cost', (c) => {
     const cost = store.taskCost(c.req.param('id'))
@@ -293,6 +369,22 @@ export function createApp(opts: ApiOptions): Hono {
     const task = store.requestReplan(id, body.by, body.reason)
     if (!task) return c.json({ error: 'task cannot be replanned' }, 409)
     return c.json(task)
+  })
+
+  // The owner's exit from an integration conflict: replace a conflicting
+  // verified child with a new task that starts from the other children's
+  // verified commits (GitDeliveries.reworkConflictChild).
+  app.post('/api/tasks/:id/rework', async (c) => {
+    const id = c.req.param('id')
+    if (!store.getTask(id)) return c.json({ error: 'not found' }, 404)
+    const body = await readJsonObject(c)
+    if (!body || typeof body.by !== 'string' || body.by === '') return c.json({ error: 'body must be { by: string }' }, 400)
+    try {
+      return c.json(store.git.reworkConflictChild(id, body.by))
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      return c.json({ error: message }, message.startsWith('only the owner') ? 403 : 409)
+    }
   })
 
   // The owner confirms acceptance criteria on a traceable revision, keeping
@@ -417,6 +509,7 @@ export function createApp(opts: ApiOptions): Hono {
       recentRuns: store.listRuns({ limit: 50 }),
     })
   })
+  mountMetricsRoutes(app, store)
 
   // -- SSE event stream ------------------------------------------------------------
 
@@ -448,6 +541,13 @@ export function createApp(opts: ApiOptions): Hono {
       }
     })
   )
+
+  // -- cleanup, retention, storage (api.cleanup.ts) -----------------------------------
+
+  mountCleanupApi(app, { config: opts.config, store })
+  // -- projects, settings, intake and release (api.projects.ts) ---------------------
+
+  mountProjectRoutes(app, { config: opts.config, store, progress })
 
   // -- static dashboard (must stay last: catch-all) ----------------------------------
 

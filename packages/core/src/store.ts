@@ -5,6 +5,9 @@ import { dirname } from 'node:path'
 import { claimEligibility, type ClaimCandidate } from './eligibility.ts'
 import { newId, nowIso } from './ids.ts'
 import type { PlanningLimits } from './config.ts'
+import { ProjectRegistry } from './registry.ts'
+import { PURGE_DEFAULT_STATES, purgeEligibility, purgedBeforeKey, validatePurgeStates } from './purge.ts'
+import { GitDeliveries } from './git-delivery.ts'
 import { ADDED_COLUMNS, ADDED_INDEXES_SQL, SCHEMA_SQL, SCHEMA_VERSION } from './schema.ts'
 import {
   assessHandoff,
@@ -182,8 +185,6 @@ function rowToRun(r: Record<string, unknown>): RunRecord {
   }
 }
 
-const PURGE_DEFAULT_STATES: TaskState[] = ['done', 'canceled', 'superseded']
-const PURGEABLE_STATES: readonly TaskState[] = ['done', 'canceled', 'superseded', 'failed']
 
 function rowToDecision(r: Record<string, unknown>): Decision {
   return {
@@ -243,6 +244,10 @@ const BACKOFF_CAP_MS = 15 * 60_000
  */
 export class Store {
   readonly db: Database.Database
+  /** The project registry and owner settings (schema v5). */
+  readonly projects: ProjectRegistry
+  /** Project code delivery records: base, prerequisites, integration, result actions (git-delivery.ts). */
+  readonly git: GitDeliveries
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true })
@@ -283,6 +288,11 @@ export class Store {
     if (stored != null && Number(stored) < SCHEMA_VERSION) {
       this.db.prepare(`UPDATE meta SET value = ? WHERE key = 'schema_version'`).run(String(SCHEMA_VERSION))
     }
+    // v4 -> v5: every project id already used by tasks becomes a registered
+    // (legacy, path-less) project, so its history stays reachable.
+    this.projects = new ProjectRegistry(this.db)
+    this.projects.registerLegacy()
+    this.git = new GitDeliveries(this)
   }
 
   close(): void {
@@ -367,9 +377,13 @@ export class Store {
   createTask(
     input: TaskSpecInput,
     actor = 'system',
-    opts: { hold?: boolean; planKey?: string; planSpecHash?: string; requirements?: string[] } = {}
+    opts: { hold?: boolean; planKey?: string; planSpecHash?: string; requirements?: string[]; eventData?: Record<string, unknown> } = {}
   ): Task {
     const parsed = TaskSpecInputSchema.parse(input)
+    // A task in a project with a repository works in that repository unless
+    // its scope names another one.
+    const project = this.projects.get(parsed.project)
+    if (project?.path && !parsed.scope.repo) parsed.scope = { ...parsed.scope, repo: project.path }
     const { criteria, unresolved } = normalizeCriteria(parsed.acceptanceCriteria, [], this.sourceCriteria(parsed.parentId))
     if (unresolved.length) throw new Error(`unknown source criterion reference: ${unresolved.join(', ')}`)
     const spec = { ...parsed, acceptanceCriteria: criteria }
@@ -388,6 +402,15 @@ export class Store {
     // opts.hold parks the task in 'intake' regardless of completeness: intake parking for the CLI's no-dispatch path.
     const state: TaskState = opts.hold || gaps.length > 0 ? 'intake' : 'tasked'
     this.db.transaction(() => {
+      // a project first named by a task is registered (legacy, no path) so
+      // the registry always lists every project that has history
+      if (!project) {
+        this.db
+          .prepare(
+            `INSERT INTO projects(id, name, path, source, status, created_at, updated_at) VALUES(?, ?, NULL, 'legacy', 'active', ?, ?) ON CONFLICT(id) DO NOTHING`
+          )
+          .run(spec.project, spec.project, now, now)
+      }
       this.db
         .prepare(
           `INSERT INTO tasks(id, project, parent_id, title, outcome, owner, role, verify_role,
@@ -428,6 +451,7 @@ export class Store {
         role: spec.role ?? null,
         ...(opts.hold ? { hold: true } : {}),
         ...(gaps.length ? { handoffGaps: gaps.map((g) => g.field) } : {}),
+        ...(opts.eventData ?? {}),
       })
     }).immediate()
     return this.getTask(id)!
@@ -557,8 +581,35 @@ export class Store {
     return changed > 0 ? this.getTask(id)! : null
   }
 
-  /** Amend the spec: bumps revision, snapshots it, and re-routes via `tasked`. */
-  reviseTask(id: string, patch: Partial<TaskSpecInput>, reason: string, actor: string): Task | null {
+  /**
+   * A draft: created held in 'intake' (opts.hold — intake without dispatch)
+   * and never released since (every revision kept it in 'intake'). Only
+   * release (intake.ts releaseDraft) dispatches a draft.
+   */
+  isDraft(taskId: string): boolean {
+    const task = this.getTask(taskId)
+    if (!task || task.state !== 'intake') return false
+    const rows = this.db
+      .prepare(`SELECT type, data FROM events WHERE task_id = ? AND type IN (?, ?) ORDER BY seq ASC`)
+      .all(taskId, EVENT.TASK_CREATED, EVENT.TASK_REVISED) as { type: string; data: string }[]
+    const created = rows.find((r) => r.type === EVENT.TASK_CREATED)
+    if (!created || J.parse<{ hold?: boolean }>(created.data, {}).hold !== true) return false
+    return rows.every((r) => r.type !== EVENT.TASK_REVISED || J.parse<{ state?: string }>(r.data, {}).state === 'intake')
+  }
+
+  /**
+   * Amend the spec: bumps revision, snapshots it, and re-routes via `tasked`
+   * — except a draft, which stays in 'intake' until it is released
+   * (`opts.release`, used only by intake.ts releaseDraft). A scope patch that
+   * names no repository keeps the project's (as createTask fills it).
+   */
+  reviseTask(
+    id: string,
+    patch: Partial<TaskSpecInput>,
+    reason: string,
+    actor: string,
+    opts: { eventData?: Record<string, unknown>; release?: boolean } = {}
+  ): Task | null {
     const task = this.getTask(id)
     if (!task || TERMINAL_STATES.includes(task.state)) return null
     const parsedPatch = TaskSpecInputSchema.partial().parse(patch)
@@ -589,6 +640,9 @@ export class Store {
       ...patch,
       acceptanceCriteria: patchCriteria?.criteria ?? task.acceptanceCriteria,
     })
+    // a scope patch replaces the scope: keep the project's repository when it names none (as createTask fills it)
+    const project = this.projects.get(merged.project)
+    if (parsedPatch.scope && project?.path && !merged.scope.repo) merged.scope = { ...merged.scope, repo: project.path }
     const mergedCriteria = criteriaFromRow(merged.acceptanceCriteria)
     const now = nowIso()
     const revision = task.revision + 1
@@ -597,7 +651,10 @@ export class Store {
     const gaps = assessHandoff({ ...merged, id, acceptanceCriteria: mergedCriteria }, merged.role ? 'execute' : 'plan', {
       depExists: (d) => this.getTask(d) !== undefined,
     })
-    const state: TaskState = gaps.length === 0 ? 'tasked' : 'intake'
+    // a draft stays parked however complete it gets: only its release
+    // dispatches it (base pinned, target checked — intake.ts releaseDraft)
+    const held = !opts.release && this.isDraft(id)
+    const state: TaskState = gaps.length === 0 && !held ? 'tasked' : 'intake'
     this.db.transaction(() => {
       // Retire any active claims first: the work they fence belongs to a dead
       // revision. Mirrors releaseClaim, including the execute-attempt refund,
@@ -639,7 +696,7 @@ export class Store {
       // an explicit revision supersedes the planned assignment: a later plan
       // may carry the revised one under the same key
       this.db.prepare(`UPDATE tasks SET plan_spec_hash = NULL WHERE id = ?`).run(id)
-      this.event(id, EVENT.TASK_REVISED, actor, { revision, reason, state })
+      this.event(id, EVENT.TASK_REVISED, actor, { revision, reason, state, ...(opts.eventData ?? {}) })
     }).immediate()
     return this.getTask(id)!
   }
@@ -1506,6 +1563,9 @@ export class Store {
       const links = this.childLinks(task.id)
       const children = this.listTasks({ parentId: task.id, limit: 2000 }).filter((c) => task.deps.includes(c.id))
       if (links.length !== children.length || links.length === 0) return
+      // code children in a repository project are integrated on a branch, not
+      // concatenated as text (the orchestrator's integration loop records it)
+      if (this.git.needsIntegration(task)) return
       const attempt = this.listDeliveries(task.id).length + 1
       // The assembled result is a real artifact: the exact verified child
       // versions, in plan order, so the parent's own criteria can be checked
@@ -1972,111 +2032,19 @@ export class Store {
 
   // -- purge -------------------------------------------------------------------
 
-  purge(opts: { before: string; states?: TaskState[]; dryRun?: boolean }, actor = 'system'): PurgeResult {
-    const states = opts.states ?? PURGE_DEFAULT_STATES
-    if (states.length === 0) throw new Error('purge: states must be non-empty')
-    for (const s of states) {
-      if (!PURGEABLE_STATES.includes(s)) {
-        throw new Error(`purge: state '${s}' is not terminal (allowed: ${PURGEABLE_STATES.join(', ')})`)
-      }
-    }
+  /**
+   * Delete terminal task records older than `before` (optionally one
+   * project's), with every row attached to them. Eligibility is purge.ts's
+   * shared computation; a real purge also advances each affected project's
+   * `purgedBefore:<id>` watermark.
+   */
+  purge(opts: { before: string; states?: TaskState[]; dryRun?: boolean; project?: string; includePublished?: boolean }, actor = 'system'): PurgeResult {
+    const states = opts.states ?? [...PURGE_DEFAULT_STATES]
+    validatePurgeStates(states)
     const dryRun = opts.dryRun ?? false
     return this.db.transaction((): PurgeResult => {
-      const ph = states.map(() => '?').join(',')
-      const candidates = (
-        this.db.prepare(`SELECT id FROM tasks WHERE state IN (${ph}) AND updated_at < ?`).all(...states, opts.before) as {
-          id: string
-        }[]
-      ).map((r) => r.id)
-
-      // deps is a JSON array column, so references are resolved here, not in SQL
-      const allTasks = this.db.prepare(`SELECT id, parent_id, deps, superseded_by FROM tasks`).all() as {
-        id: string
-        parent_id: string | null
-        deps: string
-        superseded_by: string | null
-      }[]
-      const childrenOf = new Map<string, string[]>()
-      const dependentsOf = new Map<string, string[]>()
-      // superseded task id(s) pointing at a replacement: the replacement is
-      // non-purgeable while any of them survives, or the survivor's
-      // superseded_by would dangle.
-      const supersededPointersAt = new Map<string, string[]>()
-      for (const t of allTasks) {
-        if (t.parent_id) (childrenOf.get(t.parent_id) ?? childrenOf.set(t.parent_id, []).get(t.parent_id)!).push(t.id)
-        for (const dep of J.parse<string[]>(t.deps, [])) {
-          ;(dependentsOf.get(dep) ?? dependentsOf.set(dep, []).get(dep)!).push(t.id)
-        }
-        if (t.superseded_by) {
-          ;(
-            supersededPointersAt.get(t.superseded_by) ??
-            supersededPointersAt.set(t.superseded_by, []).get(t.superseded_by)!
-          ).push(t.id)
-        }
-      }
-      const pendingDecisions = new Set(
-        (
-          this.db.prepare(`SELECT DISTINCT task_id FROM decisions WHERE status = 'pending' AND task_id IS NOT NULL`).all() as {
-            task_id: string
-          }[]
-        ).map((r) => r.task_id)
-      )
-      // Defense in depth: a terminal task should never carry an active claim,
-      // but if one somehow does, purging would delete the claim out from under
-      // a live worker.
-      const activeClaimTasks = new Set(
-        (
-          this.db.prepare(`SELECT DISTINCT task_id FROM claims WHERE status = 'active'`).all() as {
-            task_id: string
-          }[]
-        ).map((r) => r.task_id)
-      )
-      // Transactional-outbox safety: a pending/in-flight/unknown external
-      // action must survive (idempotency key included) until it is resolved.
-      const unresolvedActionTasks = new Set(
-        (
-          this.db
-            .prepare(
-              `SELECT DISTINCT task_id FROM external_actions
-               WHERE status IN ('pending','in_flight','unknown') AND task_id IS NOT NULL`
-            )
-            .all() as { task_id: string }[]
-        ).map((r) => r.task_id)
-      )
-
-      // Skips are transitive: a rescued task counts as live for everything it
-      // depends on and for its parent, so iterate until the set is stable.
-      const purgeSet = new Set(candidates)
-      const skipped: { id: string; reason: string }[] = []
-      let changed = true
-      while (changed) {
-        changed = false
-        for (const id of [...purgeSet]) {
-          let reason: string | null = null
-          if (pendingDecisions.has(id)) reason = 'pending decision'
-          if (!reason && activeClaimTasks.has(id)) reason = 'active claim'
-          if (!reason && unresolvedActionTasks.has(id)) reason = 'unresolved external action'
-          if (!reason) {
-            const liveChild = (childrenOf.get(id) ?? []).find((c) => !purgeSet.has(c))
-            if (liveChild) reason = `child ${liveChild} is not purgeable`
-          }
-          if (!reason) {
-            const liveDependent = (dependentsOf.get(id) ?? []).find((d) => !purgeSet.has(d))
-            if (liveDependent) reason = `dependency of surviving task ${liveDependent}`
-          }
-          if (!reason) {
-            const liveSuperseded = (supersededPointersAt.get(id) ?? []).find((s) => !purgeSet.has(s))
-            if (liveSuperseded) reason = `superseded_by target of surviving task ${liveSuperseded}`
-          }
-          if (reason) {
-            purgeSet.delete(id)
-            skipped.push({ id, reason })
-            changed = true
-          }
-        }
-      }
-
-      const taskIds = [...purgeSet].sort()
+      const { taskIds, skipped } = purgeEligibility(this.db, { before: opts.before, states, project: opts.project, includePublished: opts.includePublished })
+      const projectsHit = dryRun ? [] : this.projectsOf(taskIds)
       const tables: { name: string; col: string }[] = [
         { name: 'tasks', col: 'id' },
         { name: 'task_revisions', col: 'task_id' },
@@ -2110,11 +2078,37 @@ export class Store {
         }
         counts[t.name] = n
       }
-      if (!dryRun) {
-        this.event(null, EVENT.PURGE, actor, { tasks: taskIds.length, cutoff: opts.before, states: [...states], counts })
+      // a purge that deleted nothing leaves no event: nothing was cleaned up
+      if (!dryRun && taskIds.length > 0) {
+        this.event(null, EVENT.PURGE, actor, {
+          tasks: taskIds.length,
+          cutoff: opts.before,
+          states: [...states],
+          counts,
+          // the projects it deleted from (their watermarks advance below)
+          projects: projectsHit,
+          ...(opts.project !== undefined ? { project: opts.project } : {}),
+        })
+        for (const p of projectsHit) {
+          const key = purgedBeforeKey(p)
+          const cur = this.projects.getSetting(key)
+          if (!cur || cur < opts.before) this.projects.setSetting(key, opts.before, actor)
+        }
       }
-      return { dryRun, cutoff: opts.before, states: [...states], taskIds, counts, skipped }
+      return { dryRun, cutoff: opts.before, states: [...states], taskIds, counts, skipped, project: opts.project ?? null }
     }).immediate()
+  }
+
+  /** Distinct projects of the given task ids. */
+  private projectsOf(taskIds: string[]): string[] {
+    const out = new Set<string>()
+    for (const batch of chunk(taskIds, PURGE_CHUNK_SIZE)) {
+      const rows = this.db
+        .prepare(`SELECT DISTINCT project FROM tasks WHERE id IN (${batch.map(() => '?').join(',')})`)
+        .all(...batch) as { project: string }[]
+      for (const r of rows) out.add(r.project)
+    }
+    return [...out].sort()
   }
 
   // -- decisions ---------------------------------------------------------------
@@ -2298,19 +2292,48 @@ export class Store {
       sql += ` ORDER BY created_at ASC LIMIT 1`
       const r = this.db.prepare(sql).get(...params) as Record<string, unknown> | undefined
       if (!r) return null
-      this.db.prepare(`UPDATE external_actions SET status = 'in_flight', updated_at = ? WHERE id = ?`).run(nowIso(), r.id)
-      return this.rowToAction({ ...r, status: 'in_flight' })
+      const now = nowIso()
+      // compare-and-set: only a still-pending action is claimed, so two processes never both run it
+      const moved = this.db.prepare(`UPDATE external_actions SET status = 'in_flight', updated_at = ? WHERE id = ? AND status = 'pending'`).run(now, r.id)
+      if (moved.changes === 0) return null
+      return this.rowToAction({ ...r, status: 'in_flight', updated_at: now })
     }).immediate()
   }
 
-  resolveExternalAction(id: string, status: 'succeeded' | 'failed' | 'unknown', result?: unknown): void {
-    this.db
-      .prepare(`UPDATE external_actions SET status = ?, result = ?, updated_at = ? WHERE id = ?`)
+  /**
+   * Take over an action for reconciliation (compare-and-set): an `unknown`
+   * one, or an `in_flight` one whose process is presumed dead, exactly as it
+   * was read (same status and updated_at). Refreshes it to in_flight under
+   * this process; null when another process got there first or it moved on.
+   */
+  reclaimExternalAction(action: Pick<ExternalAction, 'id' | 'status' | 'updatedAt'>): ExternalAction | null {
+    if (action.status !== 'in_flight' && action.status !== 'unknown') return null
+    const now = nowIso()
+    const moved = this.db
+      .prepare(`UPDATE external_actions SET status = 'in_flight', updated_at = ? WHERE id = ? AND status = ? AND updated_at = ?`)
+      .run(now, action.id, action.status, action.updatedAt)
+    if (moved.changes === 0) return null
+    const r = this.db.prepare(`SELECT * FROM external_actions WHERE id = ?`).get(action.id) as Record<string, unknown>
+    return this.rowToAction(r)
+  }
+
+  /**
+   * Record an action's outcome. Only an action still in flight (or in
+   * doubt, `unknown`) is resolved: a late or duplicate resolution never
+   * overwrites a recorded outcome (a `failed` can never replace a
+   * `succeeded`). Returns false, writing nothing, when the action was not
+   * open.
+   */
+  resolveExternalAction(id: string, status: 'succeeded' | 'failed' | 'unknown', result?: unknown): boolean {
+    const moved = this.db
+      .prepare(`UPDATE external_actions SET status = ?, result = ?, updated_at = ? WHERE id = ? AND status IN ('in_flight','unknown')`)
       .run(status, J.str(result ?? null), nowIso(), id)
+    if (moved.changes === 0) return false
     const r = this.db.prepare(`SELECT task_id, kind FROM external_actions WHERE id = ?`).get(id) as
       | { task_id: string | null; kind: string }
       | undefined
     this.event(r?.task_id ?? null, EVENT.ACTION_RESOLVED, 'system', { actionId: id, status, kind: r?.kind })
+    return true
   }
 
   /** Actions needing reconciliation after a crash: in_flight or unknown. */

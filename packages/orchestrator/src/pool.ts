@@ -292,6 +292,8 @@ export class WorkerPool {
     this.catalog = opts.catalog
     this.repoRoot = opts.repoRoot
     this.spawnFn = opts.spawnFn ?? spawn
+    // the configured project is always a registered project, even before it has a task
+    this.store.projects.registerLegacy(this.config.project)
     if (this.config.pool.enabled && !existsSync(this.tsxBin())) {
       this.block('static', `cannot start workers: ${this.tsxBin()} not found (run npm install in the MAOP repo)`)
     }
@@ -302,30 +304,49 @@ export class WorkerPool {
   }
 
   /**
+   * The projects pool workers serve: every active (non-archived) registered
+   * project, read fresh each pass so a project added, archived or unarchived
+   * while the orchestrator runs is picked up without a restart.
+   */
+  servedProjects(): string[] {
+    return this.store.projects.list().map((p) => p.id)
+  }
+
+  /**
    * One cheap, idempotent spawn pass. Called on the orchestrator's interval
    * (exception-wrapped there) and directly by tests/demo.
    */
   tick(): void {
     if (!this.config.pool.enabled || this.stopped) return
-    const demand = this.store.demandSummary(this.config.project)
+    const served = this.servedProjects()
+    const demand = this.store.demandSummary()
+    // work queued in an archived project is never served; it is reported instead
+    const archived = new Set(this.store.projects.list({ includeArchived: true }).filter((p) => p.status === 'archived').map((p) => p.id))
+    const items = demand.items.filter((i) => !archived.has(i.project))
+    const parked = demand.items.filter((i) => archived.has(i.project))
     const online: Claimant[] = this.store
       .listWorkers()
       .filter((w) => w.status === 'online')
-      .map((w) => workerClaimant(w, this.config.allowSelfVerify))
+      .map((w) => {
+        const c = workerClaimant(w, this.config.allowSelfVerify)
+        // a worker that follows the registry serves whatever is active now,
+        // even if its row still lists the set from its previous poll
+        return w.meta['followsActiveProjects'] === true ? { ...c, projects: served } : c
+      })
     const probeDue = this.blockedKind === 'crash' && this.breaker.probeDue(Date.now())
     const plan = decidePoolAction(
       {
-        items: demand.items,
+        items,
         online,
         busyAgents: demand.busyAgents,
         managedAlive: this.managed.size,
         maxWorkers: this.config.pool.maxWorkers,
-        spawn: this.spawnProfile(),
+        spawn: this.spawnProfile(served),
       },
       this.blockedReason,
       probeDue
     )
-    this.noteUnservable(plan.unservable)
+    this.noteUnservable(plan.unservable, parked)
     const decision = plan.action
     if (decision !== 'spawn' && decision !== 'probe') return
     if (!this.runnerPreflight()) return
@@ -346,7 +367,7 @@ export class WorkerPool {
    * catalog lacks), at the catalog's versions, serving this project. The id is
    * fresh, so it never delivered anything.
    */
-  private spawnProfile(): Claimant {
+  private spawnProfile(served: string[] = this.servedProjects()): Claimant {
     const roleVersions: Record<string, string> = {}
     for (const name of this.requestedRoles()) {
       const role = this.catalog.getRole(name)
@@ -356,15 +377,21 @@ export class WorkerPool {
       agentId: 'agent:pool-next',
       roles: Object.keys(roleVersions),
       roleVersions,
-      projects: [this.config.project],
+      projects: served,
       allowSelfVerify: this.config.allowSelfVerify,
     }
   }
 
   /** Say, on the status and once per task on the record, what would let a pool worker take each job. */
-  private noteUnservable(entries: PoolPlan['unservable']): void {
-    this.unservable = entries.map(({ item, why }) => {
-      const missing = this.explain(item, why)
+  private noteUnservable(entries: PoolPlan['unservable'], archived: readonly ClaimCandidate[] = []): void {
+    const all = [
+      ...entries.map(({ item, why }) => ({ item, missing: this.explain(item, why) })),
+      ...archived.map((item) => ({
+        item,
+        missing: `No worker takes the ${item.step} step: project ${item.project} is archived, so the pool does not serve it. Unarchive the project (maop projects unarchive ${item.project}) or cancel the task.`,
+      })),
+    ]
+    this.unservable = all.map(({ item, missing }) => {
       const key = `${item.taskId}:${missing}`
       if (!this.notedUnservable.has(key)) {
         this.notedUnservable.add(key)
@@ -410,7 +437,7 @@ export class WorkerPool {
         // a spawned worker reports the catalog's versions, so this means the catalog lacks the role
         return lead + `the catalog at ${this.config.catalogDir} has no version of role ${item.role} to report.`
       case 'project':
-        return lead + `pool workers serve project ${this.config.project}, not ${item.project}.`
+        return lead + `pool workers serve the active projects (${this.servedProjects().join(', ') || 'none'}), not ${item.project}. Register or unarchive it (maop projects), ${startOne}.`
       case 'self_verify':
         return lead + why.detail
     }
@@ -455,10 +482,10 @@ export class WorkerPool {
       join(this.repoRoot, 'packages', 'harness', 'src', 'main.ts'),
       '--id', workerId,
       '--roles', roles.join(','),
-      // explicit, so the child serves this pool's project even when the
-      // orchestrator's config was overridden in memory (demos) or the file
-      // changed after the orchestrator loaded it
-      '--project', this.config.project,
+      // every active project, re-read by the worker on each poll, so a project
+      // created or unarchived later is served without waiting for a respawn
+      // and an archived one is dropped
+      '--projects', '@active',
       '--runner', this.config.pool.runner,
       '--poll', String(this.config.pool.pollMs),
       '--idle-exit', String(this.config.pool.idleStopMs),

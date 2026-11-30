@@ -4,6 +4,7 @@
 //
 // Addresses (all deep-linkable, all survive a reload):
 //   #board  #prd  #prd/<id>  #decisions  #decisions/<id>  #workers  #roles  #metrics
+//   #board/history (finished work and archived projects too)  #workers/offline  #storage
 //   any of them + ?task=<id> (task detail) or ?result=<deliveryId> (a verified version)
 //   #task/<id> lands on that task inside its PRD
 
@@ -12,6 +13,7 @@ import { esc, hasData, jsonDetails, relTime, shortId, timeSpan } from './util.js
 import { askText, findByKey, identity, needsYouHtml, poolBannerHtml, preserveUi, stateTag, statusLine, statusTag, STATUS_CLS } from './ui.js'
 import { focusDecision, initDecisions, renderDecisions } from './decisions.js'
 import { initPrd, prdCardsHtml, renderPrdView } from './prd.js'
+import { renderStorage } from './cleanup.js'
 
 // ---------------------------------------------------------------------------
 // State groupings
@@ -43,7 +45,32 @@ const SUMMARY_GROUPS = [
 ]
 
 const TERMINAL = new Set(['done', 'failed', 'canceled', 'superseded'])
-const VIEWS = ['board', 'prd', 'decisions', 'workers', 'roles', 'metrics']
+const VIEWS = ['board', 'prd', 'decisions', 'workers', 'roles', 'metrics', 'storage']
+
+// Views are active by default; a remembered toggle (localStorage) adds the
+// rest, reflected in the address as an argument: #board/history, #workers/offline.
+const VIEW_TOGGLES = { board: { arg: 'history', key: 'maop.history' }, workers: { arg: 'offline', key: 'maop.showOffline' } }
+
+function storedFlag(key) {
+  try {
+    return localStorage.getItem(key) === '1'
+  } catch {
+    return false
+  }
+}
+
+function setStoredFlag(key, on) {
+  try {
+    if (on) localStorage.setItem(key, '1')
+    else localStorage.removeItem(key)
+  } catch {
+    /* no storage: the address still carries it */
+  }
+}
+
+function toggleHtml(view, on, label) {
+  return `<button class="view-toggle${on ? ' on' : ''}" data-view-toggle="${esc(view)}" aria-pressed="${on}">${esc(label)}</button>`
+}
 
 // ---------------------------------------------------------------------------
 // App state + routing
@@ -154,11 +181,17 @@ function taskCard(t) {
 }
 
 async function renderBoard(epoch) {
-  const b = await api('/api/board')
+  const showHistory = state.route.arg === 'history'
+  const b = await api(showHistory ? '/api/board?history=1' : '/api/board')
   if (epoch !== viewEpoch || state.view !== 'board') return
   const tasks = b.tasks ?? []
+  const hiddenN = Number(b.hidden?.finished ?? 0) + Number(b.hidden?.archived ?? 0)
+  const toolbar = `<div class="view-toolbar">${toggleHtml('board', showHistory, showHistory ? 'Hide history' : `Show history${hiddenN ? ` (${hiddenN})` : ''}`)}
+    <span class="muted">${showHistory ? 'All work, finished and archived projects included' : 'Current work and anything finished in the last day'}${b.hidden?.archived ? ` · ${Number(b.hidden.archived)} in archived projects hidden` : ''}</span></div>`
   if (tasks.length === 0) {
-    $view.innerHTML = `${needsYouHtml(b.needsYou, { taskHref })}${poolBannerHtml(b.pool, { taskHref })}<div class="empty">No tasks yet. Release a PRD with <code>npm run maop -- intake &lt;file&gt; --dispatch</code>, or create a task with <code>npm run maop -- task create</code>.</div>`
+    $view.innerHTML = `${needsYouHtml(b.needsYou, { taskHref })}${poolBannerHtml(b.pool, { taskHref })}${toolbar}<div class="empty">${hiddenN && !showHistory
+      ? `No current work. ${hiddenN} finished task${hiddenN === 1 ? ' is' : 's are'} in history.`
+      : 'No tasks yet. Release a PRD with <code>npm run maop -- intake &lt;file&gt; --dispatch</code>, or create a task with <code>npm run maop -- task create</code>.'}</div>`
     return
   }
   const byCol = new Map(COLUMNS.map((c) => [c, []]))
@@ -167,6 +200,7 @@ async function renderBoard(epoch) {
     $view.innerHTML = `
     ${needsYouHtml(b.needsYou, { taskHref })}
     ${poolBannerHtml(b.pool, { taskHref })}
+    ${toolbar}
     ${b.prds?.length ? `<section class="board-prds" aria-labelledby="prds-h"><h2 class="view-h" id="prds-h">PRDs</h2>${prdCardsHtml([...b.prds].reverse())}</section>` : ''}
     <div class="board">${COLUMNS.map((col) => {
       const items = byCol.get(col)
@@ -240,6 +274,13 @@ async function renderWorkers(epoch) {
     api('/api/pool', { silent: true }).catch(() => null),
   ])
   if (epoch !== viewEpoch || state.view !== 'workers') return
+  const showOffline = state.route.arg === 'offline'
+  const offlineN = workers.filter((w) => w.status !== 'online').length
+  const toolbar = offlineN || showOffline
+    ? `<div class="view-toolbar">${toggleHtml('workers', showOffline, showOffline ? 'Hide offline' : `Show offline (${offlineN})`)}
+        <a href="#storage" class="muted">Remove stale entries in Storage</a></div>`
+    : ''
+  const shown = showOffline ? workers : workers.filter((w) => w.status === 'online')
   if (!workers.length) {
     const empty = pool?.enabled
       ? `<div class="empty">No workers yet — the pool starts them as work becomes claimable.</div>`
@@ -247,11 +288,16 @@ async function renderWorkers(epoch) {
     $view.innerHTML = poolPanel(pool) + empty
     return
   }
+  if (!shown.length) {
+    $view.innerHTML = `${poolPanel(pool)}${toolbar}<div class="empty">No workers online.</div>`
+    return
+  }
   $view.innerHTML = `
   ${poolPanel(pool)}
+  ${toolbar}
   <div class="table-wrap"><table>
     <thead><tr><th>Status</th><th>Name</th><th>ID</th><th>Roles</th><th>Runner</th><th>Last heartbeat</th><th>Started</th></tr></thead>
-    <tbody>${workers.map((w) => `
+    <tbody>${shown.map((w) => `
       <tr>
         <td><span class="status-dot ${w.status === 'online' ? 'online' : ''}"></span>${esc(w.status)}</td>
         <td>${esc(w.name)}${isPoolWorker(w.id) ? ` <span class="pill skipped" title="started and managed by the worker pool">pool</span>` : ''}
@@ -818,6 +864,7 @@ const RENDERERS = {
   workers: renderWorkers,
   roles: renderRoles,
   metrics: renderMetrics,
+  storage: (epoch) => renderStorage($view, () => epoch === viewEpoch && state.view === 'storage'),
 }
 
 async function renderCurrentView() {
@@ -852,6 +899,13 @@ async function route() {
     }
     history.replaceState(null, '', target)
     return route()
+  }
+  // a remembered toggle with a bare address: put it in the address
+  const toggle = VIEW_TOGGLES[r.view]
+  if (toggle && !r.arg && storedFlag(toggle.key)) {
+    r.arg = toggle.arg
+    const q = r.task ? `?task=${encodeURIComponent(r.task)}` : r.result ? `?result=${encodeURIComponent(r.result)}` : ''
+    history.replaceState(null, '', `#${baseHash(r)}${q}`)
   }
   const prev = state.route
   state.route = r
@@ -950,6 +1004,15 @@ document.addEventListener('click', (e) => {
   }
   if (e.target.closest('[data-close-panel]') || e.target === $backdrop) {
     closePanel()
+    return
+  }
+  const viewToggle = e.target.closest('[data-view-toggle]')
+  if (viewToggle) {
+    const view = viewToggle.dataset.viewToggle
+    const t = VIEW_TOGGLES[view]
+    const on = state.route.arg !== t.arg
+    setStoredFlag(t.key, on)
+    location.hash = `#${view}${on ? `/${t.arg}` : ''}`
     return
   }
   const taskAction = e.target.closest('[data-task-action]')

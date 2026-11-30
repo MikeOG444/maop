@@ -2259,19 +2259,48 @@ export class Store {
       sql += ` ORDER BY created_at ASC LIMIT 1`
       const r = this.db.prepare(sql).get(...params) as Record<string, unknown> | undefined
       if (!r) return null
-      this.db.prepare(`UPDATE external_actions SET status = 'in_flight', updated_at = ? WHERE id = ?`).run(nowIso(), r.id)
-      return this.rowToAction({ ...r, status: 'in_flight' })
+      const now = nowIso()
+      // compare-and-set: only a still-pending action is claimed, so two processes never both run it
+      const moved = this.db.prepare(`UPDATE external_actions SET status = 'in_flight', updated_at = ? WHERE id = ? AND status = 'pending'`).run(now, r.id)
+      if (moved.changes === 0) return null
+      return this.rowToAction({ ...r, status: 'in_flight', updated_at: now })
     }).immediate()
   }
 
-  resolveExternalAction(id: string, status: 'succeeded' | 'failed' | 'unknown', result?: unknown): void {
-    this.db
-      .prepare(`UPDATE external_actions SET status = ?, result = ?, updated_at = ? WHERE id = ?`)
+  /**
+   * Take over an action for reconciliation (compare-and-set): an `unknown`
+   * one, or an `in_flight` one whose process is presumed dead, exactly as it
+   * was read (same status and updated_at). Refreshes it to in_flight under
+   * this process; null when another process got there first or it moved on.
+   */
+  reclaimExternalAction(action: Pick<ExternalAction, 'id' | 'status' | 'updatedAt'>): ExternalAction | null {
+    if (action.status !== 'in_flight' && action.status !== 'unknown') return null
+    const now = nowIso()
+    const moved = this.db
+      .prepare(`UPDATE external_actions SET status = 'in_flight', updated_at = ? WHERE id = ? AND status = ? AND updated_at = ?`)
+      .run(now, action.id, action.status, action.updatedAt)
+    if (moved.changes === 0) return null
+    const r = this.db.prepare(`SELECT * FROM external_actions WHERE id = ?`).get(action.id) as Record<string, unknown>
+    return this.rowToAction(r)
+  }
+
+  /**
+   * Record an action's outcome. Only an action still in flight (or in
+   * doubt, `unknown`) is resolved: a late or duplicate resolution never
+   * overwrites a recorded outcome (a `failed` can never replace a
+   * `succeeded`). Returns false, writing nothing, when the action was not
+   * open.
+   */
+  resolveExternalAction(id: string, status: 'succeeded' | 'failed' | 'unknown', result?: unknown): boolean {
+    const moved = this.db
+      .prepare(`UPDATE external_actions SET status = ?, result = ?, updated_at = ? WHERE id = ? AND status IN ('in_flight','unknown')`)
       .run(status, J.str(result ?? null), nowIso(), id)
+    if (moved.changes === 0) return false
     const r = this.db.prepare(`SELECT task_id, kind FROM external_actions WHERE id = ?`).get(id) as
       | { task_id: string | null; kind: string }
       | undefined
     this.event(r?.task_id ?? null, EVENT.ACTION_RESOLVED, 'system', { actionId: id, status, kind: r?.kind })
+    return true
   }
 
   /** Actions needing reconciliation after a crash: in_flight or unknown. */

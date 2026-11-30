@@ -101,7 +101,6 @@ function q(s: string): string {
 
 export class ProjectDelivery {
   private chain: Promise<unknown> = Promise.resolve()
-  private readonly startedAt = Date.now()
   private readonly noted = new Set<string>()
 
   constructor(private readonly opts: { store: Store; config: MaopConfig; log?: (msg: string) => void }) {}
@@ -182,12 +181,18 @@ export class ProjectDelivery {
   // -- the result-action dispatcher ------------------------------------------------
 
   private async drainActions(): Promise<void> {
-    // in doubt (a process died mid-action): reconcile against the repository, never blindly repeat
+    // In doubt (a process died mid-action): reconcile against the repository,
+    // never blindly repeat. An in_flight action may belong to another live
+    // process (the orchestrator while `maop result` runs, or the other way
+    // round), so only one older than STALE_IN_FLIGHT_MS is presumed abandoned
+    // — however recently this process started — and it is taken over with a
+    // compare-and-set so two processes never both reconcile it.
     const now = Date.now()
     for (const a of this.store.listUnreconciledActions()) {
       if (!RESULT_ACTION_KINDS.includes(a.kind)) continue
-      const updated = Date.parse(a.updatedAt)
-      if (a.status === 'unknown' || updated < this.startedAt || now - updated > STALE_IN_FLIGHT_MS) await this.execute(a, true)
+      if (a.status !== 'unknown' && now - Date.parse(a.updatedAt) <= STALE_IN_FLIGHT_MS) continue
+      const mine = this.store.reclaimExternalAction(a)
+      if (mine) await this.execute(mine, true)
     }
     for (;;) {
       const a = this.store.claimNextExternalAction([...RESULT_ACTION_KINDS])
@@ -208,6 +213,13 @@ export class ProjectDelivery {
    */
   private async execute(a: ExternalAction, reconciling: boolean): Promise<void> {
     const p = (a.payload ?? {}) as Record<string, string>
+    // the outcome is recorded only while the action is still open; a late
+    // duplicate (another process resolved it first) records and notes nothing
+    const resolve = (status: 'succeeded' | 'failed', result: unknown): boolean => {
+      const ok = this.store.resolveExternalAction(a.id, status, result)
+      if (!ok) this.log(`${a.kind} ${a.idempotencyKey}: already resolved elsewhere; outcome ${status} not recorded`)
+      return ok
+    }
     try {
       switch (a.kind) {
         case RESULT_ACTION.PUBLISH: {
@@ -215,18 +227,18 @@ export class ProjectDelivery {
           if (!project?.path) throw new Error(`project ${p.projectId} has no repository`)
           const hub = await ensureHub(this.opts.config, project)
           const out = await publishResult(project.path, hub, p.commit!, p.branch!)
-          this.store.resolveExternalAction(a.id, 'succeeded', { ...out, reconciled: reconciling || undefined })
-          this.store.git.noteResult(a.taskId, EVENT.RESULT_PUBLISHED, ACTOR, { repo: project.path, branch: out.branch, commit: out.commit, actionId: a.id })
+          if (resolve('succeeded', { ...out, reconciled: reconciling || undefined })) {
+            this.store.git.noteResult(a.taskId, EVENT.RESULT_PUBLISHED, ACTOR, { repo: project.path, branch: out.branch, commit: out.commit, actionId: a.id })
+          }
           return
         }
         case RESULT_ACTION.MERGE: {
           const out = await mergeResult(p.repo!, p.targetBranch!, p.sourceCommit!, `Merge ${p.sourceBranch} (MAOP verified result of ${p.taskId})`)
           if (!out.ok) {
-            this.store.resolveExternalAction(a.id, 'failed', { refused: out.refused })
-            this.store.appendNote(a.taskId, ACTOR, `Merge into ${p.targetBranch} refused: ${out.refused}`)
+            if (resolve('failed', { refused: out.refused })) this.store.appendNote(a.taskId, ACTOR, `Merge into ${p.targetBranch} refused: ${out.refused}`)
             return
           }
-          this.store.resolveExternalAction(a.id, 'succeeded', { ...out, reconciled: reconciling || undefined })
+          if (!resolve('succeeded', { ...out, reconciled: reconciling || undefined })) return
           this.store.appendNote(
             a.taskId,
             ACTOR,
@@ -238,25 +250,23 @@ export class ProjectDelivery {
         }
         case RESULT_ACTION.PUSH: {
           if (await remoteHas(p.repo!, p.remote!, p.branch!, p.commit!)) {
-            this.store.resolveExternalAction(a.id, 'succeeded', { remote: p.remote, branch: p.branch, commit: p.commit, alreadyPushed: true })
+            resolve('succeeded', { remote: p.remote, branch: p.branch, commit: p.commit, alreadyPushed: true })
             return
           }
           const out = await pushResult(p.repo!, p.remote!, p.branch!)
-          this.store.resolveExternalAction(a.id, 'succeeded', out)
-          this.store.appendNote(a.taskId, ACTOR, `Pushed ${p.branch} to ${p.remote} (${out.commit.slice(0, 12)}).`)
+          if (resolve('succeeded', out)) this.store.appendNote(a.taskId, ACTOR, `Pushed ${p.branch} to ${p.remote} (${out.commit.slice(0, 12)}).`)
           return
         }
         case RESULT_ACTION.REMOTE: {
           const out = await addRemote(p.repo!, p.name!, p.url!)
-          this.store.resolveExternalAction(a.id, 'succeeded', out)
-          this.store.appendNote(a.taskId, ACTOR, `Added remote ${p.name} (${p.url}) to ${p.repo}.`)
+          if (resolve('succeeded', out)) this.store.appendNote(a.taskId, ACTOR, `Added remote ${p.name} (${p.url}) to ${p.repo}.`)
           return
         }
       }
-      this.store.resolveExternalAction(a.id, 'failed', { error: `unknown result action kind ${a.kind}` })
+      resolve('failed', { error: `unknown result action kind ${a.kind}` })
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
-      this.store.resolveExternalAction(a.id, 'failed', { error: message.slice(0, 2000) })
+      resolve('failed', { error: message.slice(0, 2000) })
       this.log(`${a.kind} ${a.idempotencyKey} failed: ${message}`)
     }
   }

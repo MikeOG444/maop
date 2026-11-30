@@ -218,6 +218,38 @@ describe('one PRD, two related code changes, one verified integrated result', ()
     expect([after.id, after.status, (after.result as { reconciled?: boolean }).reconciled]).toEqual([action.id, 'succeeded', true])
     expect(git(project.path!, 'rev-parse', view.published!.branch)).toBe(view.commit)
   })
+
+  it('a second process (maop result) never re-runs an action another live process has in flight', async () => {
+    const project = await start('create', join(dir, 'two-procs'))
+    const root = store.createTask(
+      {
+        project: project.id,
+        title: 'Solo change',
+        outcome: 'one file',
+        owner: 'human:mike',
+        role: 'implementer',
+        acceptanceCriteria: ['the file exists'],
+        deliverable: 'A commit',
+        scope: { notes: 'root only', mock: { commit: { files: { 'solo.txt': 'solo\n' } } } },
+      },
+      'human:mike'
+    )
+    await drive(() => state(root.id) === 'done' && store.git.publication(root.id, store.git.rootResult(root.id)?.commit ?? '')?.status === 'succeeded')
+    const commit = store.git.rootResult(root.id)!.commit
+    const action = store.git.publication(root.id, commit)!
+    const branch = (action.result as { branch: string }).branch
+    // the orchestrator is (still) publishing: in flight, updated a moment ago
+    git(project.path!, 'branch', '-D', branch)
+    store.db.prepare(`UPDATE external_actions SET status = 'in_flight', result = NULL, updated_at = ? WHERE id = ?`).run(new Date().toISOString(), action.id)
+    const { ProjectDelivery } = await import('./delivery.ts')
+    await new ProjectDelivery({ store, config, log: () => {} }).tick() // a fresh process, e.g. the CLI
+    expect(store.git.publication(root.id, commit)!.status).toBe('in_flight')
+    expect(git(project.path!, 'branch', '--list', branch)).toBe('') // not re-run
+    // the live process finishes: its outcome stands, and a late failure from anyone cannot replace it
+    expect(store.resolveExternalAction(action.id, 'succeeded', { branch, commit })).toBe(true)
+    expect(store.resolveExternalAction(action.id, 'failed', { error: 'late' })).toBe(false)
+    expect(store.git.publication(root.id, commit)!.status).toBe('succeeded')
+  })
 })
 
 describe('a sub-parent that depends on a sibling code task', () => {

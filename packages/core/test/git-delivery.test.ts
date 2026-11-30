@@ -98,6 +98,7 @@ describe('fenced integration records', () => {
     expect(store.git.dispatchRefusal(store.getExternalActionByKey('merge:k')!)).toMatch(/no longer matches/)
     // pending → the same action; failed → a new attempt under a new key
     expect(store.git.requestOwnerAction({ rootId: t.id, kind: 'merge', keyBase: 'merge:k', payload: { a: 1 }, title: 't', description: 'd', by: 'human:mike' }).reused).toBe(true)
+    expect(store.claimNextExternalAction()!.id).toBe(rec.action.id)
     store.resolveExternalAction(rec.action.id, 'failed', {})
     const retry = store.git.requestOwnerAction({ rootId: t.id, kind: 'merge', keyBase: 'merge:k', payload: { a: 1 }, title: 't', description: 'd', by: 'human:mike' })
     expect([retry.reused, retry.action.idempotencyKey]).toEqual([false, 'merge:k#2'])

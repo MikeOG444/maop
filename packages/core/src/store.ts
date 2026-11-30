@@ -4,7 +4,7 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { claimEligibility, type ClaimCandidate } from './eligibility.ts'
 import { newId, nowIso } from './ids.ts'
-import { ADDED_COLUMNS, SCHEMA_SQL, SCHEMA_VERSION } from './schema.ts'
+import { ADDED_COLUMNS, ADDED_INDEXES_SQL, SCHEMA_SQL, SCHEMA_VERSION } from './schema.ts'
 import {
   assessHandoff,
   checkDeliveryVersion,
@@ -32,12 +32,14 @@ import {
   orderPlanChildren,
   type ParsedWorkerOutcome,
   PLANNER_ROLE,
+  type PlanRecord,
   type PurgeResult,
   type RoleStats,
   type RunRecord,
   type Step,
   type Task,
   type TaskCost,
+  type TaskLineage,
   type TaskSpecInput,
   TaskSpecInputSchema,
   type TaskState,
@@ -104,6 +106,9 @@ function rowToTask(r: Record<string, unknown>): Task {
     verifyRole: r.verify_role as string,
     acceptanceCriteria: criteriaFromRow(J.parse(r.acceptance_criteria as string, [])),
     deliverable: (r.deliverable as string | null) ?? '',
+    lineage: J.parse(r.lineage as string | null, null),
+    planKey: (r.plan_key as string | null) ?? null,
+    closing: (r.closing as 'assemble' | 'combine' | null) ?? null,
     scope: J.parse(r.scope as string, {}),
     deps: J.parse(r.deps as string, []),
     context: J.parse(r.context as string, []),
@@ -259,6 +264,7 @@ export class Store {
       const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]
       if (!cols.some((c) => c.name === column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`)
     }
+    this.db.exec(ADDED_INDEXES_SQL)
     // v1 -> v2 adds only the runs table (IF NOT EXISTS above); v2 -> v3 only ADDED_COLUMNS.
     if (stored != null && Number(stored) < SCHEMA_VERSION) {
       this.db.prepare(`UPDATE meta SET value = ? WHERE key = 'schema_version'`).run(String(SCHEMA_VERSION))
@@ -335,7 +341,11 @@ export class Store {
     }
   }
 
-  createTask(input: TaskSpecInput, actor = 'system', opts: { hold?: boolean } = {}): Task {
+  createTask(
+    input: TaskSpecInput,
+    actor = 'system',
+    opts: { hold?: boolean; planKey?: string; planSpecHash?: string; requirements?: string[] } = {}
+  ): Task {
     const parsed = TaskSpecInputSchema.parse(input)
     const { criteria, unresolved } = normalizeCriteria(parsed.acceptanceCriteria, [], this.sourceCriteria(parsed.parentId))
     if (unresolved.length) throw new Error(`unknown source criterion reference: ${unresolved.join(', ')}`)
@@ -343,6 +353,15 @@ export class Store {
     const id = newId('t')
     const now = nowIso()
     const gaps = assessHandoff({ ...spec, id }, spec.role ? 'execute' : 'plan', { depExists: (d) => this.getTask(d) !== undefined })
+    const parent = spec.parentId ? this.getTask(spec.parentId) : undefined
+    const lineage: TaskLineage | null = parent
+      ? {
+          rootId: parent.lineage?.rootId ?? this.rootOf(parent.id).id,
+          rootRevision: parent.lineage?.rootRevision ?? this.rootOf(parent.id).revision,
+          depth: this.depthOf(parent) + 1,
+          requirements: opts.requirements ?? [],
+        }
+      : null
     // opts.hold parks the task in 'intake' regardless of completeness: intake parking for the CLI's no-dispatch path.
     const state: TaskState = opts.hold || gaps.length > 0 ? 'intake' : 'tasked'
     this.db.transaction(() => {
@@ -350,8 +369,8 @@ export class Store {
         .prepare(
           `INSERT INTO tasks(id, project, parent_id, title, outcome, owner, role, verify_role,
              acceptance_criteria, scope, deps, context, priority, max_attempts, requires_ack,
-             state, created_at, updated_at, deliverable)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+             state, created_at, updated_at, deliverable, lineage, plan_key, plan_spec_hash)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
         )
         .run(
           id,
@@ -372,7 +391,10 @@ export class Store {
           state,
           now,
           now,
-          spec.deliverable
+          spec.deliverable,
+          lineage ? J.str(lineage) : null,
+          opts.planKey ?? null,
+          opts.planSpecHash ?? null
         )
       this.db
         .prepare(`INSERT INTO task_revisions(task_id, revision, spec, reason, kind, created_at) VALUES(?,?,?,?,'spec',?)`)
@@ -386,6 +408,70 @@ export class Store {
       })
     }).immediate()
     return this.getTask(id)!
+  }
+
+  /** The root of `taskId`'s work tree (itself when it has no parent). */
+  rootOf(taskId: string): Task {
+    let t = this.getTask(taskId)
+    if (!t) throw new Error(`no task ${taskId}`)
+    const seen = new Set<string>()
+    while (t.parentId && !seen.has(t.id)) {
+      seen.add(t.id)
+      const up = this.getTask(t.parentId)
+      if (!up) break
+      t = up
+    }
+    return t
+  }
+
+  /** 0 for a root; lineage.depth when recorded, else counted through parent_id (pre-v4 rows). */
+  depthOf(task: Task): number {
+    if (task.lineage) return task.lineage.depth
+    let depth = 0
+    let t: Task | undefined = task
+    const seen = new Set<string>()
+    while (t?.parentId && !seen.has(t.id)) {
+      seen.add(t.id)
+      depth += 1
+      t = this.getTask(t.parentId)
+    }
+    return depth
+  }
+
+  /** Every task under `rootId`, breadth-first, excluding the root. */
+  descendants(rootId: string): Task[] {
+    const out: Task[] = []
+    const queue = [rootId]
+    const seen = new Set(queue)
+    while (queue.length) {
+      for (const child of this.listTasks({ parentId: queue.shift()!, limit: 2000 })) {
+        if (seen.has(child.id)) continue
+        seen.add(child.id)
+        out.push(child)
+        queue.push(child.id)
+      }
+    }
+    // listTasks orders by priority; keep plan order (creation) within the tree
+    return out
+  }
+
+  listPlans(taskId: string): PlanRecord[] {
+    return (
+      this.db.prepare(`SELECT * FROM plans WHERE task_id = ? ORDER BY created_at ASC, rowid ASC`).all(taskId) as Record<string, unknown>[]
+    ).map((r) => ({
+      id: r.id as string,
+      taskId: r.task_id as string,
+      revision: r.revision as number,
+      attempt: r.attempt as number,
+      size: r.size as PlanRecord['size'],
+      rationale: r.rationale as string,
+      status: r.status as PlanRecord['status'],
+      planHash: r.plan_hash as string,
+      children: J.parse(r.children as string, []),
+      stopReason: (r.stop_reason as string | null) ?? null,
+      createdBy: r.created_by as string,
+      createdAt: r.created_at as string,
+    }))
   }
 
   getTask(id: string): Task | undefined {
@@ -1153,11 +1239,12 @@ export class Store {
           const created: string[] = []
           const idByKey = new Map<string, string>()
           for (const i of orderPlanChildren(specs)) {
-            const { key, dependsOn, ...childSpec } = specs[i]!
+            const { key, dependsOn, requirements, ...childSpec } = specs[i]!
             const deps = [...new Set([...childSpec.deps, ...dependsOn.map((k) => idByKey.get(k)!)])]
             const child = this.createTask(
               { ...childSpec, deps, parentId: task.id, project: childSpec.project ?? task.project },
-              who
+              who,
+              { requirements, planKey: key }
             )
             created[i] = child.id
             if (key !== undefined) idByKey.set(key, child.id)

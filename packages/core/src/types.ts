@@ -82,8 +82,42 @@ export const TaskSpecInputSchema = z.object({
 export type TaskSpecInput = z.input<typeof TaskSpecInputSchema>
 export type TaskSpec = z.output<typeof TaskSpecInputSchema>
 
+/** Where a planned task sits in its work tree (null for roots and pre-v4 rows). */
+export interface TaskLineage {
+  /** The intake task the tree grew from. */
+  rootId: string
+  /** The root's revision (the source PRD revision) when this task was planned. */
+  rootRevision: number
+  /** 0 for the root, 1 for its children, … */
+  depth: number
+  /** The source requirements this task serves, as the planner named them. */
+  requirements: string[]
+}
+
+/** One planning decision, durable (Store.listPlans). */
+export interface PlanRecord {
+  id: string
+  taskId: string
+  revision: number
+  attempt: number
+  size: 'single' | 'flat' | 'oversized' | 'unstated'
+  rationale: string
+  /** applied: the tree changed; replayed: identical to an applied plan, nothing changed; stopped: a limit or rule stopped it. */
+  status: 'applied' | 'replayed' | 'stopped'
+  planHash: string
+  children: { key: string; taskId: string; reused: boolean }[]
+  stopReason: string | null
+  createdBy: string
+  createdAt: string
+}
+
 export interface Task extends Omit<TaskSpec, 'acceptanceCriteria'> {
   acceptanceCriteria: Criterion[]
+  lineage: TaskLineage | null
+  /** The plan-local key this task was created under (unique per parent). */
+  planKey: string | null
+  /** How a planned parent closes: assembled by MAOP or combined by a role. */
+  closing: 'assemble' | 'combine' | null
   id: string
   revision: number
   state: TaskState
@@ -196,6 +230,8 @@ export const PlanChildSchema = TaskSpecInputSchema.extend({
   key: z.string().min(1).optional(),
   /** Keys of siblings that must be verified before this child may execute. */
   dependsOn: z.array(z.string()).default([]),
+  /** The source requirements this child serves (PRD section names or criterion ids). */
+  requirements: z.array(z.string()).default([]),
 })
 export type PlanChild = z.output<typeof PlanChildSchema>
 

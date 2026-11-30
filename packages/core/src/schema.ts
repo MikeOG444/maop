@@ -2,7 +2,7 @@
  * SQLite schema for the shared task record.
  * Everything agents coordinate through lives here (guiding principle 3).
  */
-export const SCHEMA_VERSION = 3
+export const SCHEMA_VERSION = 4
 
 export const SCHEMA_SQL = /* sql */ `
 CREATE TABLE IF NOT EXISTS meta (
@@ -38,6 +38,22 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state, priority DESC, created_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id);
+
+CREATE TABLE IF NOT EXISTS plans (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  attempt INTEGER NOT NULL,
+  size TEXT NOT NULL,
+  rationale TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL,
+  plan_hash TEXT NOT NULL,
+  children TEXT NOT NULL DEFAULT '[]',
+  stop_reason TEXT,
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_plans_task ON plans(task_id, created_at);
 
 CREATE TABLE IF NOT EXISTS task_revisions (
   task_id TEXT NOT NULL,
@@ -198,4 +214,14 @@ export const ADDED_COLUMNS: { table: string; column: string; ddl: string }[] = [
   { table: 'tasks', column: 'deliverable', ddl: `deliverable TEXT NOT NULL DEFAULT ''` },
   { table: 'task_revisions', column: 'kind', ddl: `kind TEXT NOT NULL DEFAULT 'spec'` },
   { table: 'verifications', column: 'subject', ddl: `subject TEXT` },
+  // v4: the durable work tree
+  { table: 'tasks', column: 'lineage', ddl: `lineage TEXT` },
+  { table: 'tasks', column: 'plan_key', ddl: `plan_key TEXT` },
+  { table: 'tasks', column: 'plan_spec_hash', ddl: `plan_spec_hash TEXT` },
+  { table: 'tasks', column: 'closing', ddl: `closing TEXT` },
 ]
+
+/** Indexes over ADDED_COLUMNS, created once the columns exist. */
+export const ADDED_INDEXES_SQL = /* sql */ `
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_plan_key ON tasks(parent_id, plan_key) WHERE plan_key IS NOT NULL;
+`

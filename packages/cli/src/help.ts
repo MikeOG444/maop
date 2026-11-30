@@ -35,6 +35,7 @@ ${bold('Catalog')}
 ${bold('Observability')}
   events [--task id] [--follow]        Append-only audit log (--follow polls every 1s)
   report [--since 7d]                  Telemetry: totals, per-role stats, top costs, signals
+  metrics [--project p] [--prd id] [--range 7d]   Totals + breakdown: All projects → Project → PRD
   purge [--older-than 30d] [--yes]     Delete old terminal tasks (dry run unless --yes)
   demo [--pool | --tree | --live]      End-to-end proof: mock runner (--pool: zero workers; --tree: oversized PRD) or live agents
 

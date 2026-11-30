@@ -21,6 +21,7 @@ import {
 import type { Catalog } from '@maop/catalog'
 import type { WorkerPool } from './pool.ts'
 import { listPrds, prdProgress, ProgressContext } from './progress.ts'
+import { mountMetricsRoutes } from './api.metrics.ts'
 
 export interface ApiOptions {
   config: MaopConfig
@@ -417,6 +418,7 @@ export function createApp(opts: ApiOptions): Hono {
       recentRuns: store.listRuns({ limit: 50 }),
     })
   })
+  mountMetricsRoutes(app, store)
 
   // -- SSE event stream ------------------------------------------------------------
 

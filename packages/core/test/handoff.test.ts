@@ -101,15 +101,16 @@ describe('planned work', () => {
   }
 
   it('rejects a plan whose child handoff is incomplete, creating nothing', () => {
-    const { root, res } = planWith([fullSpec({ title: 'Good' }), fullSpec({ title: 'No criteria', acceptanceCriteria: [] })])
+    // the plan schema catches missing criteria; a missing scope is the store's handoff check
+    const { root, res } = planWith([fullSpec({ title: 'Good' }), fullSpec({ title: 'No scope', scope: {} })])
     expect(expectOk(res).transition).toBe('plan_rejected')
     expect(store.listTasks({ parentId: root.id })).toHaveLength(0)
     expect(store.getTask(root.id)!.state).toBe('planning')
     const run = store.listRuns({ taskId: root.id })[0]!
     expect(run.transition).toBe('plan_rejected')
     const note = store.listEvents({ taskId: root.id, limit: 50 }).find((e) => e.type === 'note')!
-    expect(String(note.data['text'])).toContain("'No criteria'")
-    expect(String(note.data['text'])).toContain('acceptanceCriteria')
+    expect(String(note.data['text'])).toContain("'No scope'")
+    expect(String(note.data['text'])).toContain('scope')
   })
 
   it("resolves a child's reference to a PRD criterion and persists the text on its revision", () => {

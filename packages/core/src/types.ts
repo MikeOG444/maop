@@ -220,6 +220,8 @@ export type ApprovalRequest = z.infer<typeof ApprovalRequestSchema>
  * plan, so siblings refer to each other by plan-local keys.
  */
 export const PlanChildSchema = TaskSpecInputSchema.extend({
+  /** task: executable now, names its role. brief: needs its own planning pass. Default: task when a role is set. */
+  kind: z.enum(['task', 'brief']).optional(),
   /**
    * No default here: a child that names no project inherits its parent's when
    * the store applies the plan. TaskSpecInputSchema's 'default' would
@@ -235,26 +237,44 @@ export const PlanChildSchema = TaskSpecInputSchema.extend({
 })
 export type PlanChild = z.output<typeof PlanChildSchema>
 
+/** A child's identity within its parent's plan: its key, or (legacy plans) its title. */
+export function planChildKey(child: { key?: string; title: string }): string {
+  return child.key ?? child.title
+}
+
+/** A child is a brief (planned again) unless it is an executable task with a role. */
+export function childKind(child: { kind?: 'task' | 'brief'; role?: string }): 'task' | 'brief' {
+  return child.kind ?? (child.role ? 'task' : 'brief')
+}
+
 /**
  * Child indices in an order where every child follows the siblings it depends
- * on. Throws on duplicate keys, unknown keys, and cycles.
+ * on. `dependsOn` may also name `existingKeys`: siblings created by an
+ * earlier plan of the same parent. Throws on duplicate keys, unknown keys and
+ * cycles.
  */
-export function orderPlanChildren(children: readonly { key?: string; dependsOn: readonly string[] }[]): number[] {
+export function orderPlanChildren(
+  children: readonly { key?: string; title: string; dependsOn: readonly string[] }[],
+  existingKeys: ReadonlySet<string> = new Set()
+): number[] {
   const byKey = new Map<string, number>()
   children.forEach((c, i) => {
-    if (c.key === undefined) return
-    if (byKey.has(c.key)) throw new Error(`plan has duplicate key "${c.key}"`)
-    byKey.set(c.key, i)
+    const k = planChildKey(c)
+    if (byKey.has(k)) throw new Error(`plan has duplicate key "${k}"`)
+    byKey.set(k, i)
   })
   const order: number[] = []
   const state = new Map<number, 'visiting' | 'done'>()
   const visit = (i: number): void => {
     if (state.get(i) === 'done') return
-    if (state.get(i) === 'visiting') throw new Error(`plan dependsOn has a cycle through "${children[i]!.key}"`)
+    if (state.get(i) === 'visiting') throw new Error(`plan dependsOn has a cycle through "${planChildKey(children[i]!)}"`)
     state.set(i, 'visiting')
     for (const key of children[i]!.dependsOn) {
       const dep = byKey.get(key)
-      if (dep === undefined) throw new Error(`plan dependsOn names unknown key "${key}"`)
+      if (dep === undefined) {
+        if (existingKeys.has(key)) continue
+        throw new Error(`plan dependsOn names unknown key "${key}"`)
+      }
       visit(dep)
     }
     state.set(i, 'done')
@@ -264,24 +284,70 @@ export function orderPlanChildren(children: readonly { key?: string; dependsOn: 
   return order
 }
 
-/** Planner output: decomposition applied by the store when a planning task delivers. */
-export const PlanOutputSchema = z.object({
-  /** Child tasks to create; the parent becomes dependent on all of them. */
-  children: z
-    .array(PlanChildSchema)
-    .default([])
-    .superRefine((children, ctx) => {
-      try {
-        orderPlanChildren(children)
-      } catch (err) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, message: (err as Error).message })
-      }
-    }),
-  /** Role to assign to the parent task itself (resolves a missing/invalid role). */
-  role: z.string().optional(),
-  notes: z.string().optional(),
+/** The planner's size decision, recorded with its reason (oversized-PRD PRD, "How MAOP determines size"). */
+export const PlanAssessmentSchema = z.object({
+  size: z.enum(['single', 'flat', 'oversized']),
+  rationale: z.string().min(1),
 })
+export type PlanAssessment = z.infer<typeof PlanAssessmentSchema>
+
+/** How a planned parent closes once its children are verified. */
+export const ParentClosingSchema = z.discriminatedUnion('mode', [
+  z.object({ mode: z.literal('assemble') }),
+  z.object({ mode: z.literal('combine'), role: z.string().min(1) }),
+])
+export type ParentClosing = z.infer<typeof ParentClosingSchema>
+
+/** Planner output: decomposition applied by the store when a planning task delivers. */
+export const PlanOutputSchema = z
+  .object({
+    /** Why the planner chose a single task, a flat plan, or child briefs. Required by the current planner contract. */
+    assessment: PlanAssessmentSchema.optional(),
+    /** Child tasks and briefs to create; the parent becomes dependent on all of them. */
+    children: z.array(PlanChildSchema).default([]),
+    /** single: the role that executes this task directly. Legacy plans: the role that closes the parent (combine). */
+    role: z.string().optional(),
+    /** How the parent closes after its children are verified. */
+    parent: ParentClosingSchema.optional(),
+    notes: z.string().optional(),
+  })
+  .superRefine((plan, ctx) => {
+    const issue = (message: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, message })
+    try {
+      orderPlanChildren(plan.children)
+    } catch (err) {
+      issue((err as Error).message)
+    }
+    const size = plan.assessment?.size
+    if (size === 'single') {
+      if (!plan.role) issue('single: set role to the catalog role that executes this task as-is')
+      if (plan.children.length) issue('single: no children; a single task is routed straight to its role')
+    }
+    if (plan.children.length) {
+      if (!plan.parent && !plan.role) issue('parent: say how the parent closes ({ "mode": "assemble" } or { "mode": "combine", "role": "<role>" })')
+      if (size === 'flat') {
+        for (const c of plan.children) if (childKind(c) === 'brief') issue(`flat: "${planChildKey(c)}" is a brief; a flat plan specifies executable tasks only`)
+      }
+      if (size === 'oversized' && !plan.children.some((c) => childKind(c) === 'brief')) {
+        issue('oversized: no child is a brief; an oversized plan sends at least one outcome to its own planning pass')
+      }
+    }
+    for (const c of plan.children) {
+      const k = planChildKey(c)
+      if (plan.assessment && !c.key) issue(`"${c.title}" needs an explicit key: new plans identify every child by a stable key`)
+      if (childKind(c) === 'task' && !c.role) issue(`"${k}": a task needs a role`)
+      if (!c.outcome.trim()) issue(`"${k}": needs an outcome`)
+      if (c.acceptanceCriteria.length === 0) issue(`"${k}": needs at least one acceptance criterion`)
+    }
+  })
 export type PlanOutput = z.infer<typeof PlanOutputSchema>
+
+/** How the parent of `plan` closes: parent.mode, else (legacy) combine with `role`; null for a single task. */
+export function resolvedClosing(plan: PlanOutput): ParentClosing | null {
+  if (plan.children.length === 0) return null
+  if (plan.parent) return plan.parent
+  return plan.role ? { mode: 'combine', role: plan.role } : null
+}
 
 export const UsageSchema = z.object({
   inputTokens: z.number().optional(),

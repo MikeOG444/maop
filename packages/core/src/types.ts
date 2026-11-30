@@ -166,6 +166,8 @@ export const ArtifactRefSchema = z.object({
   content: z.string().optional(),
   /** Parent tasks only: the verified versions of the planned children this delivery rolls up. */
   links: z.array(ArtifactLinkSchema).optional(),
+  /** Code in a registered project: the base the work started from (filled by the harness / integrator). */
+  base: z.object({ branch: z.string().nullable().optional(), commit: z.string() }).optional(),
 })
 export type ArtifactRef = z.infer<typeof ArtifactRefSchema>
 
@@ -709,6 +711,11 @@ export const EVENT = {
   PROJECT_UNARCHIVED: 'project.unarchived',
   PROJECT_FORGOTTEN: 'project.forgotten',
   SETTING_CHANGED: 'setting.changed',
+  // Project code delivery (git-delivery.ts).
+  BASE_PINNED: 'delivery.base_pinned',
+  INTEGRATION_RECORDED: 'integration.recorded',
+  INTEGRATION_CONFLICT: 'integration.conflict',
+  RESULT_PUBLISHED: 'result.published',
   NOTE: 'note',
 } as const
 export type EventType = (typeof EVENT)[keyof typeof EVENT]

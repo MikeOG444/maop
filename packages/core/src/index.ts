@@ -8,3 +8,18 @@ export { SCHEMA_SQL, SCHEMA_VERSION } from './schema.ts'
 export { loadConfig, MaopConfigSchema, type MaopConfig, type PlanningLimits } from './config.ts'
 export { ProjectRegistry, SETTING, slugify, type Project, type ProjectSource, type ProjectStatus } from './registry.ts'
 export * from './projects.ts'
+export {
+  GitDeliveries,
+  INTEGRATOR,
+  INTEGRATION_CONFLICT,
+  PREREQUISITE_CONFLICT,
+  RESULT_ACTION,
+  RESULT_ACTION_KINDS,
+  type BaseRef,
+  type IntegrationPart,
+  type IntegrationPlan,
+  type OwnerResultAction,
+  type PublishCandidate,
+  type VerifiedCommit,
+  type VerifiedDelivery,
+} from './git-delivery.ts'

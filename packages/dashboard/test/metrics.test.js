@@ -22,7 +22,7 @@ const ALL = {
       { kind: 'project', id: 'old', label: 'Old', archived: true, drill: { project: 'old' }, totals: totals(2, 5, 4, 0, 1) },
     ],
   },
-  retention: { limited: true, purgedBefore: '2026-11-01T00:00:00.000Z', projects: [], message: 'Detail before Nov 1, 2026 was cleaned up; totals for this range may be incomplete.' },
+  retention: { limited: true, purgedBefore: '2026-11-01T12:00:00.000Z', projects: [], partial: true, message: 'Detail before Nov 1, 2026 was cleaned up in some projects; totals for this range may be incomplete.' },
 }
 
 const PRD = {
@@ -72,7 +72,8 @@ it('All projects: tiles, coverage, retention notice, escaped drill rows that kee
   const { view } = await render('range=30d')
   const scoped = calls.find((u) => u.startsWith('/api/metrics/scoped'))
   expect(new URL(scoped, 'http://x').searchParams.get('from')).toBeTruthy()
-  expect(view.querySelector('.retention-note').textContent).toContain('Detail before Nov 1, 2026 was cleaned up')
+  const day = new Date('2026-11-01T12:00:00.000Z').toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
+  expect(view.querySelector('.retention-note').textContent).toBe(`Detail before ${day} was cleaned up in some projects; totals for this range may be incomplete.`)
   expect(view.textContent).toContain('Cost and tokens recorded for 12 of 15 runs')
   expect(view.querySelector('.crumbs [aria-current="page"]').textContent).toBe('All projects')
   const links = [...view.querySelectorAll('table.breakdown tbody a')].map((a) => a.getAttribute('href'))

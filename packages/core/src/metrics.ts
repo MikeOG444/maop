@@ -99,7 +99,14 @@ export interface RetentionNotice {
   purgedBefore: string | null
   /** Every project in scope with a known cutoff, limiting or not. */
   projects: { projectId: string; purgedBefore: string; source: 'watermark' | 'purge-event'; limited: boolean }[]
-  /** The sentence the CLI and the dashboard show; null when not limited. */
+  /** True when only some of the projects in scope are limited (All projects: "in some projects"). */
+  partial: boolean
+  /**
+   * The sentence for API clients, its date in UTC; null when not limited. The
+   * CLI and the dashboard build the same sentence with retentionText from
+   * `purgedBefore` and `partial`, dated in the viewer's time zone (the zone
+   * they show the range in).
+   */
   message: string | null
 }
 
@@ -299,23 +306,40 @@ function taskInfo(store: Store, ids: string[]): Map<string, { title: string; sta
 
 /** The retention notice for the projects in scope over `range`. */
 export function retentionNotice(store: Store, projectIds: string[], range: { from: string | null }): RetentionNotice {
-  // a global `purge` event (maop purge) may have removed records of any project
+  // Purge events cover what the watermarks may not (purges recorded before
+  // the watermarks existed). A project-scoped purge (`project`) is covered by
+  // that project's watermark, and one that deleted nothing removed nothing:
+  // both are ignored. One that lists the projects it deleted from applies to
+  // those only; a legacy event without that list may have touched any project.
   let globalCutoff: string | null = null
+  const perProject = new Map<string, string>()
   const purgeRows = store.db.prepare(`SELECT data FROM events WHERE type = 'purge' AND task_id IS NULL`).all() as { data: string }[]
   for (const r of purgeRows) {
-    let cutoff: unknown
+    let data: { cutoff?: unknown; project?: unknown; tasks?: unknown; projects?: unknown }
     try {
-      cutoff = (JSON.parse(r.data) as { cutoff?: unknown }).cutoff
+      data = JSON.parse(r.data) as typeof data
     } catch {
       continue
     }
+    const cutoff = data.cutoff
     if (typeof cutoff !== 'string' || Number.isNaN(Date.parse(cutoff))) continue
+    if (data.project !== undefined && data.project !== null) continue
+    if (data.tasks === 0) continue
     const iso = new Date(cutoff).toISOString()
+    if (Array.isArray(data.projects)) {
+      for (const p of data.projects) {
+        if (typeof p !== 'string') continue
+        const cur = perProject.get(p)
+        if (!cur || iso > cur) perProject.set(p, iso)
+      }
+      continue
+    }
     if (!globalCutoff || iso > globalCutoff) globalCutoff = iso
   }
   const projects: RetentionNotice['projects'] = []
   for (const id of projectIds) {
-    let best: { iso: string; source: 'watermark' | 'purge-event' } | null = globalCutoff ? { iso: globalCutoff, source: 'purge-event' } : null
+    const evIso = [globalCutoff, perProject.get(id) ?? null].filter((x): x is string => !!x).sort().at(-1)
+    let best: { iso: string; source: 'watermark' | 'purge-event' } | null = evIso ? { iso: evIso, source: 'purge-event' } : null
     const raw = store.projects.getSetting(purgedBeforeKey(id))
     if (raw && !Number.isNaN(Date.parse(raw))) {
       const iso = new Date(raw).toISOString()
@@ -328,7 +352,14 @@ export function retentionNotice(store: Store, projectIds: string[], range: { fro
   }
   const limiting = projects.filter((p) => p.limited)
   const purgedBefore = limiting.length ? limiting.map((p) => p.purgedBefore).sort().at(-1)! : null
-  return { limited: purgedBefore != null, purgedBefore, projects, message: purgedBefore ? retentionText(purgedBefore) : null }
+  const partial = purgedBefore != null && limiting.length < projectIds.length
+  return {
+    limited: purgedBefore != null,
+    purgedBefore,
+    projects,
+    partial,
+    message: purgedBefore ? retentionText(purgedBefore, { partial, timeZone: 'UTC' }) : null,
+  }
 }
 
 /**
@@ -436,8 +467,12 @@ export function coverageText(runs: MetricsTotals['runs']): string {
     : `${part(runs.costRecorded, 'cost')}; ${part(runs.tokensRecorded, 'tokens')}`
 }
 
-/** "Detail before Nov 1, 2026 was cleaned up; …" */
-function retentionText(purgedBefore: string): string {
-  const day = new Date(purgedBefore).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
-  return `Detail before ${day} was cleaned up; totals for this range may be incomplete.`
+/**
+ * "Detail before Nov 1, 2026 was cleaned up; …" — "… cleaned up in some
+ * projects; …" when only some projects in scope are limited. Dated in
+ * `timeZone` (default: this process's local zone).
+ */
+export function retentionText(purgedBefore: string, opts: { partial?: boolean; timeZone?: string } = {}): string {
+  const day = new Date(purgedBefore).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', ...(opts.timeZone ? { timeZone: opts.timeZone } : {}) })
+  return `Detail before ${day} was cleaned up${opts.partial ? ' in some projects' : ''}; totals for this range may be incomplete.`
 }

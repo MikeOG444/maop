@@ -2045,12 +2045,15 @@ export class Store {
         }
         counts[t.name] = n
       }
-      if (!dryRun) {
+      // a purge that deleted nothing leaves no event: nothing was cleaned up
+      if (!dryRun && taskIds.length > 0) {
         this.event(null, EVENT.PURGE, actor, {
           tasks: taskIds.length,
           cutoff: opts.before,
           states: [...states],
           counts,
+          // the projects it deleted from (their watermarks advance below)
+          projects: projectsHit,
           ...(opts.project !== undefined ? { project: opts.project } : {}),
         })
         for (const p of projectsHit) {

@@ -83,11 +83,16 @@ describe('maop metrics', () => {
     expect(out).not.toContain('cleaned up')
 
     const store = new Store(loadConfig(dir).dbPath)
-    store.projects.setSetting(purgedBeforeKey('alpha'), '2026-11-05T00:00:00.000Z', 'test')
+    store.projects.setSetting(purgedBeforeKey('alpha'), '2026-11-05T12:00:00.000Z', 'test')
     store.close()
-    expect((await cli(['--project', 'alpha', '--from', RANGE.from])).out).toContain(
-      'Detail before Nov 5, 2026 was cleaned up; totals for this range may be incomplete.'
-    )
+    // dated in the local time zone, like the range line
+    const day = new Date('2026-11-05T12:00:00.000Z').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+    const scoped = (await cli(['--project', 'alpha', '--from', RANGE.from])).out
+    expect(scoped).toContain(`Detail before ${day} was cleaned up; totals for this range may be incomplete.`)
+    expect(scoped).toContain(new Date(RANGE.from).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' }))
+    // All projects: only alpha was cleaned up
+    expect((await cli(['--from', RANGE.from])).out).toContain(`Detail before ${day} was cleaned up in some projects;`)
+    expect((await cli(['--project', 'beta', '--from', RANGE.from])).out).not.toContain('cleaned up')
     expect((await cli(['--project', 'alpha', '--from', '2026-11-06T00:00:00Z'])).out).not.toContain('cleaned up')
   })
 

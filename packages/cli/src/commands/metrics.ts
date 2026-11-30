@@ -1,4 +1,14 @@
-import { coverageText, MetricsInputError, presetRange, RANGE_PRESETS, scopedMetrics, TASK_STATES, type MetricsTotals, type ScopedMetrics } from '@maop/core'
+import {
+  coverageText,
+  MetricsInputError,
+  presetRange,
+  RANGE_PRESETS,
+  retentionText,
+  scopedMetrics,
+  TASK_STATES,
+  type MetricsTotals,
+  type ScopedMetrics,
+} from '@maop/core'
 import { CliError, parseArgs } from '../args.ts'
 import { openContext } from '../context.ts'
 import { bold, dim, table, truncate } from '../output.ts'
@@ -58,10 +68,15 @@ export function formatMetrics(m: ScopedMetrics): string {
       : m.scope.level === 'project'
         ? `Project ${m.scope.project!.name} (${m.scope.project!.id})${m.scope.project!.archived ? ' [archived]' : ''}`
         : `PRD ${m.scope.prd!.id} "${truncate(m.scope.prd!.title, 50)}" in ${m.scope.project!.id}`
-  const range = m.range.from || m.range.to ? `${m.range.from ?? 'beginning'} → ${m.range.to ?? 'now'}` : 'all time'
+  // the range and the retention date are both shown in the local time zone
+  const local = (iso: string) => new Date(iso).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' })
+  const range =
+    m.range.from || m.range.to
+      ? `${m.range.from ? local(m.range.from) : 'beginning'} → ${m.range.to ? local(m.range.to) : 'now'}  [${m.range.from ?? '…'}, ${m.range.to ?? '…'})`
+      : 'all time'
   out.push(bold(`MAOP metrics — ${where}`))
-  out.push(dim(`range [${range})`))
-  if (m.retention.message) out.push(`\n! ${m.retention.message}`)
+  out.push(dim(`range ${range}`))
+  if (m.retention.purgedBefore) out.push(`\n! ${retentionText(m.retention.purgedBefore, { partial: m.retention.partial })}`)
 
   const t = m.totals
   out.push(`\n${bold('TOTALS')}`)

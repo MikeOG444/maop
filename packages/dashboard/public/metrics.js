@@ -235,6 +235,13 @@ function rangeLabel(m) {
   return `${m.range.from ? fmt(m.range.from) : 'the beginning'} → ${m.range.to ? fmt(m.range.to) : 'now'}`
 }
 
+/** The retention notice, dated in the viewer's time zone like the range label (core retentionText). */
+export function retentionMessage(r) {
+  if (!r?.purgedBefore) return null
+  const day = new Date(r.purgedBefore).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
+  return `Detail before ${day} was cleaned up${r.partial ? ' in some projects' : ''}; totals for this range may be incomplete.`
+}
+
 function tile(val, label, sub = '') {
   return `<div class="stat-card"><div class="stat-val">${val}</div><div class="stat-label">${esc(label)}</div>${sub ? `<div class="stat-sub muted">${sub}</div>` : ''}</div>`
 }
@@ -327,7 +334,7 @@ export async function renderMetricsView($view, query, isCurrent) {
       ${rangeHtml(s)}
       <div class="muted range-label">Range: ${esc(rangeLabel(m))} <span class="mono">[${esc(m.range.from ?? '…')}, ${esc(m.range.to ?? '…')})</span></div>
     </div>
-    ${m.retention?.message ? `<div class="retention-note" role="note">${esc(m.retention.message)}</div>` : ''}
+    ${retentionMessage(m.retention) ? `<div class="retention-note" role="note">${esc(retentionMessage(m.retention))}</div>` : ''}
     ${tilesHtml(m.totals)}
     <p class="muted coverage">${esc(capitalize(coverageText(m.totals.runs)))}. Tasks count when created in the range; runs and verifications count by their own time.</p>
     ${breakdownHtml(m, s)}

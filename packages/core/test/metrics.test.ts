@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { addTotals, emptyTotals, MetricsInputError, normalizeRange, presetRange, purgedBeforeKey, scopedMetrics, type ScopedMetrics, Store } from '../src/index.ts'
+import { addTotals, emptyTotals, MetricsInputError, normalizeRange, presetRange, purgedBeforeKey, retentionText, scopedMetrics, type ScopedMetrics, Store } from '../src/index.ts'
 import { RANGE, seedMetrics, stable } from './metrics.fixture.ts'
 
 let store: Store
@@ -131,7 +131,7 @@ describe('range', () => {
 
 describe('retention notice', () => {
   it('is off without any cutoff', () => {
-    expect(scopedMetrics(store, RANGE).retention).toEqual({ limited: false, purgedBefore: null, projects: [], message: null })
+    expect(scopedMetrics(store, RANGE).retention).toEqual({ limited: false, purgedBefore: null, projects: [], partial: false, message: null })
   })
 
   it('a project watermark inside the range (or an unbounded range) limits it; before the range it does not', () => {
@@ -151,6 +151,43 @@ describe('retention notice', () => {
     const before = scopedMetrics(store, { ...RANGE, prdId: 'A1' }).retention
     expect(before.limited).toBe(false)
     expect(before.projects[0]).toMatchObject({ projectId: 'alpha', limited: false })
+  })
+
+  it('a project-scoped purge, or one that deleted nothing, flags no other project', () => {
+    // hourly retention of alpha that found nothing to delete: no event, no watermark, no notice anywhere
+    expect(store.purge({ before: '2026-11-10T00:00:00.000Z', project: 'alpha' }).taskIds).toEqual([])
+    expect(store.listEvents({ limit: 5000 }).filter((e) => e.type === 'purge')).toHaveLength(0)
+    expect(scopedMetrics(store, { project: 'beta' }).retention.limited).toBe(false)
+    expect(scopedMetrics(store, {}).retention.limited).toBe(false)
+    // older events of the same shapes (written before this rule) are ignored as well
+    const ev = store.db.prepare(`INSERT INTO events(id, task_id, type, actor, data, created_at) VALUES(?, NULL, 'purge', 'system', ?, ?)`)
+    ev.run('ev_a', JSON.stringify({ cutoff: '2026-11-10T00:00:00.000Z', tasks: 2, project: 'alpha' }), '2026-11-10T00:00:00.000Z')
+    ev.run('ev_b', JSON.stringify({ cutoff: '2026-11-11T00:00:00.000Z', tasks: 0 }), '2026-11-11T00:00:00.000Z')
+    expect(scopedMetrics(store, { project: 'beta' }).retention.limited).toBe(false)
+    // a purge event naming the projects it deleted from applies to those only
+    ev.run('ev_c', JSON.stringify({ cutoff: '2026-11-12T00:00:00.000Z', tasks: 1, projects: ['gamma'] }), '2026-11-12T00:00:00.000Z')
+    expect(scopedMetrics(store, { project: 'beta' }).retention.limited).toBe(false)
+    expect(scopedMetrics(store, { project: 'gamma' }).retention).toMatchObject({ limited: true, partial: false, purgedBefore: '2026-11-12T00:00:00.000Z' })
+    // All projects: limited, but only in some projects
+    const all = scopedMetrics(store, {}).retention
+    expect(all).toMatchObject({ limited: true, partial: true })
+    expect(all.message).toBe('Detail before Nov 12, 2026 was cleaned up in some projects; totals for this range may be incomplete.')
+  })
+
+  it('a real purge records the projects it deleted from and limits only those', () => {
+    const before = new Date(Date.now() + 60_000).toISOString()
+    expect(store.purge({ before, project: 'alpha' }).taskIds.length).toBeGreaterThan(0)
+    const ev = store.listEvents({ limit: 5000 }).find((e) => e.type === 'purge')!
+    expect(ev.data['projects']).toEqual(['alpha'])
+    expect(scopedMetrics(store, { project: 'alpha' }).retention.limited).toBe(true)
+    expect(scopedMetrics(store, { project: 'beta' }).retention.limited).toBe(false)
+    expect(scopedMetrics(store, {}).retention).toMatchObject({ limited: true, partial: true })
+  })
+
+  it('the API message is dated in UTC; retentionText dates in the zone it is given', () => {
+    expect(retentionText('2026-11-05T00:30:00.000Z', { timeZone: 'UTC' })).toBe('Detail before Nov 5, 2026 was cleaned up; totals for this range may be incomplete.')
+    expect(retentionText('2026-11-05T00:30:00.000Z', { timeZone: 'America/New_York' })).toContain('Nov 4, 2026')
+    expect(retentionText('2026-11-05T00:30:00.000Z', { partial: true, timeZone: 'UTC' })).toContain('cleaned up in some projects;')
   })
 
   it('a global purge event applies to every project', () => {

@@ -137,6 +137,8 @@ Deliveries and verifications are **not** deleted: they remain evidence about ear
 
 A plan with no `parent` and a `role` (legacy) closes by combine with that role.
 
+**[Implemented — v0.4]** In a project with a repository, an assemble parent whose verified children include code is *integrated* instead of text-assembled: its delivery is a `git` commit on `maop/integrate/<parentId>` that merges every code child's exact verified commit in plan order onto the pinned base, with the same `links` (execution.md §5.5). A combined parent's workspace starts with its children's verified commits merged in (harness.md §2.1). An integration conflict keeps the parent open (`blocked`, reason `Integration conflict: …`, a decision in Needs you).
+
 **[Implemented — v0.2]** Children are full tasks: they carry their own acceptance criteria, deliver their own evidence, and gate the parent through ordinary dep satisfaction. The parent's verifier checks the parent's own criteria using the children's results (guiding principle 6).
 
 ### 6.3 Decisions and external actions

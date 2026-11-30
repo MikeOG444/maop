@@ -11,6 +11,7 @@ import { loadCatalog, scaffoldDefaultCatalog, type Catalog } from '@maop/catalog
 import { Orchestrator } from './orchestrator.ts'
 import { WorkerPool } from './pool.ts'
 import { inProcessSpawn } from './pool.harness.ts'
+import { READY_HANDOFF } from '../../core/test/helpers.ts'
 
 const REPO_ROOT = fileURLToPath(new URL('../../..', import.meta.url))
 
@@ -48,21 +49,25 @@ it("a named project's pool finishes planner children that inherit the parent's p
     owner: 'human:demo',
     role: 'implementer',
     acceptanceCriteria: ['it is done'],
+    deliverable: 'Inline text',
+    scope: { notes: 'test scope' },
     ...extra,
   })
   const parent = store.createTask(
-    {
+    { ...READY_HANDOFF,
       project: 'acme',
       title: 'PRD',
       outcome: 'O',
       owner: 'human:demo',
-      scope: {
+      scope: { notes: 'test scope',
         mock: {
           plan: {
             status: 'delivered',
             plan: {
+              assessment: { size: 'flat', rationale: 'three specifiable jobs' },
+              parent: { mode: 'combine', role: 'implementer' },
               role: 'implementer',
-              children: [child('one', { key: 'a' }), child('two', { key: 'b' }), child('three', { dependsOn: ['a', 'b'] })],
+              children: [child('one', { key: 'a' }), child('two', { key: 'b' }), child('three', { key: 'c', dependsOn: ['a', 'b'] })],
             },
           },
         },

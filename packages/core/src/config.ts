@@ -29,6 +29,21 @@ export const MaopConfigSchema = z.object({
    * workers and brings them online as demand requires, within these limits.
    * Always present after parse (defaults fill a missing or partial object).
    */
+  /**
+   * Planning limits per intake (oversized-PRD planning). A task at depth d
+   * (root d = 0) plans at level d + 1 and may create briefs only while
+   * d + 1 < maxDepth. Replays of an applied plan consume no budget.
+   */
+  planning: z
+    .object({
+      /** Planning levels, the root at level 1. */
+      maxDepth: z.number().int().min(1).default(3),
+      /** Generated briefs and tasks per intake, excluding the root. */
+      maxTasksPerIntake: z.number().int().min(1).default(40),
+      /** Distinct planning rounds per task revision. */
+      maxPlanningRounds: z.number().int().min(1).default(3),
+    })
+    .default({}),
   pool: z
     .object({
       /** Pool off by default: workers are started by hand unless enabled. */
@@ -47,6 +62,7 @@ export const MaopConfigSchema = z.object({
     .default({}),
 })
 export type MaopConfig = z.output<typeof MaopConfigSchema> & { root: string }
+export type PlanningLimits = MaopConfig['planning']
 
 /** Load maop.config.json from `root` (defaults applied for missing fields). */
 export function loadConfig(root: string = process.cwd()): MaopConfig {

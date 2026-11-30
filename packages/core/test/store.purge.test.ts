@@ -1,6 +1,6 @@
 import { beforeEach, afterEach, describe, expect, it } from 'vitest'
 import { chunk, EVENT, Store, type Task, type TaskSpecInput, type TaskState } from '../src/index.ts'
-import { claimVerify, driveToDelivered, expectOk, fullSpec, PAST_ISO } from './helpers.ts'
+import { claimVerify, driveToDelivered, expectOk, fullSpec, PAST_ISO, FAIL_VERIFICATION } from './helpers.ts'
 
 let store: Store
 
@@ -39,7 +39,7 @@ describe('purge', () => {
     expectOk(
       store.completeStep(verify.claim.token, {
         status: 'delivered',
-        verification: { verdict: 'fail', criteria: [] },
+        verification: FAIL_VERIFICATION,
       })
     )
     const dec = store.createDecision({ taskId: task.id, title: 'ship it', requestedBy: 'human:mike' })

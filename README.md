@@ -77,6 +77,7 @@ Or watch a full lifecycle first, with no setup:
 ```bash
 npm run maop demo             # in-process: three tasks through the lifecycle
 npm run maop -- demo --pool   # zero workers: one released PRD; the pool starts, reuses and stops real workers
+npm run maop -- demo --tree   # oversized PRD: a brief planned at a second level, parallel work, a dependency wait
 ```
 To watch the same flow with real agents (makes model calls, takes several minutes, needs the `claude` runner), run the live demo from an empty directory outside this checkout:
 
@@ -87,6 +88,15 @@ mkdir -p /tmp/maop-live && cd /tmp/maop-live
 ```
 
 It releases `examples/live-demo-prd.md` through `maop intake --dispatch`. It runs in a named project (`tidy-docs`). It passes only if every planned job stays in that project, the planner's own plan carries the dependencies, two jobs execute in parallel on different workers, every delivery is independently verified, the PRD task's delivery links the verified quickstart, command reference and FAQ and each link resolves to that version through the API, and every worker exits by itself.
+
+Oversized PRDs are planned as deeply as they need (docs/prd/oversized-prd-planning.md). The planner sizes each PRD and brief from the work, not its length: a single task, a flat plan, or an oversized plan whose child briefs get their own planning passes. Limits are configured in `maop.config.json` under `planning`: 3 levels, 40 generated briefs and tasks per intake, and 3 distinct rounds per task revision. Two more live runs use the same empty-directory setup:
+
+```bash
+"$MAOP/node_modules/.bin/tsx" "$MAOP/packages/cli/src/main.ts" demo --live --sizing   # three fixtures: single, flat, oversized
+"$MAOP/node_modules/.bin/tsx" "$MAOP/packages/cli/src/main.ts" demo --live --tree     # examples/oversized-prd.md, named project, zero workers
+```
+
+The dashboard's **Map** tab shows each released PRD's work tree: briefs and tasks, their states, what each waits for, blockers, pending decisions and verified results. `maop task replan <id>` sends a planned task back to planning with its tree intact, after a planning stop or to add missing work.
 
 
 Keep the record useful over time:

@@ -13,6 +13,8 @@ interface MockScope {
    * plan again.
    */
   plan?: WorkerOutcome
+  /** Replayed for execute once the task carries an approved decision (resuming after awaiting_approval). */
+  afterApproval?: WorkerOutcome
   /** Simulated work duration in ms (default 50, capped at 60s). Lets the demo show real execution overlap. */
   delayMs?: number
 }
@@ -48,8 +50,11 @@ export class MockRunner implements Runner {
         : DEFAULT_DELAY_MS
     await sleep(delay, ctx.signal) // simulate a little work; honors abort
 
+    const approved = ctx.assignment.approvals.length > 0
     const canned =
-      claim.step === 'verify'
+      claim.step === 'execute' && claim.role !== PLANNER_ROLE && approved && mock?.afterApproval
+        ? mock.afterApproval
+        : claim.step === 'verify'
         ? mock?.verify
         : claim.role === PLANNER_ROLE
           ? mock?.plan ?? mock?.execute
@@ -63,7 +68,8 @@ export class MockRunner implements Runner {
           verification: {
             verdict: 'pass',
             criteria: task.acceptanceCriteria.map((c) => ({
-              criterion: c,
+              id: c.id,
+              criterion: c.text,
               status: 'pass' as const,
               evidence: 'mock',
             })),

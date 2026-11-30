@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { EVENT, MaopConfigSchema, Store, type MaopConfig, type Task } from '@maop/core'
 import { loadCatalog, scaffoldDefaultCatalog, type Catalog } from '@maop/catalog'
 import { Orchestrator } from './orchestrator.ts'
+import { ANY_VERSION, READY_HANDOFF } from '../../core/test/helpers.ts'
 
 let store: Store
 let catalog: Catalog
@@ -36,7 +37,7 @@ afterEach(() => {
 
 function createDispatchableTask(role = 'implementer'): Task {
   return store.createTask(
-    {
+    { ...READY_HANDOFF,
       title: 'Implement widget',
       outcome: 'Widget implemented and committed on the task branch',
       owner: 'human:mike',
@@ -107,7 +108,7 @@ describe('tasked → ready routing and the role-pin gate', () => {
   it('still routes role-less tasks to planning, pin or no pin', () => {
     store.pinRole('implementer', 'c'.repeat(64), 'human:mike')
     const task = store.createTask(
-      {
+      { ...READY_HANDOFF,
         title: 'Figure out the widget',
         outcome: 'A plan for the widget exists',
         owner: 'human:mike',
@@ -125,13 +126,14 @@ describe('delivered-stall note (authority.md §4.3)', () => {
     const task = createDispatchableTask()
     orchestrator.tick()
     expect(store.getTask(task.id)!.state).toBe('ready')
-    const asg = store.claimNext({ agentId, roles: ['implementer'] })
+    const asg = store.claimNext({ roleVersions: ANY_VERSION, agentId, roles: ['implementer'] })
     if (!asg) throw new Error('expected an execute claim, got null')
     const res = store.completeStep(
       asg.claim.token,
       {
         status: 'delivered',
         artifact: { kind: 'git', branch: 'task/widget', commit: 'abc1234', summary: 'widget implemented' },
+        checks: [{ name: 'tsc', status: 'pass' }],
       },
       agentId
     )

@@ -6,6 +6,8 @@ Slack thread, a one-line idea — all of these are legitimate inputs. Intake
 never demands that a document be finished before it can enter the system; it
 demands only that nothing underspecified ever reaches the planner.
 
+Intake records the full handoff (see task-records.md §2). Acceptance criteria come from the document's own "Acceptance criteria" or "Acceptance checks" section (recorded as `PRD-1`, `PRD-2`… with their source lines) plus any `--criterion` flags. Scope comes from its "Scope" section or `--scope`, and the deliverable from its "Deliverables" or "What to produce" section or `--deliverable`. The verifier checks exactly these criteria and never derives its own. `--dispatch` refuses a handoff with gaps and names each one.
+
 Two things are always true after `maop intake <file>`:
 
 - The document is copied into the state directory (`.maop/docs/` by default)
@@ -107,6 +109,23 @@ Watch any of it with `maop task show <id>`, the events log, or the dashboard —
 which shows the result, a named blocker (a `pool.blocked` row says what will
 clear it), or a decision waiting in the inbox. Run `maop demo --pool` to watch
 the whole flow against an empty pool with the mock runner.
+
+## Oversized PRDs
+
+A PRD whose outcomes need their own planning is planned in levels. The planner records its size decision and rationale on every plan:
+- **single:** one role delivers it; routed straight to that role.
+- **flat:** every task can be specified now.
+- **oversized:** at least one outcome needs its own planning pass first, so it becomes a child brief, planned in turn.
+
+Every brief and task inherits the project and the pinned source PRD, carries a complete handoff, and links to its parent. A parent closes once its children are verified. MAOP either assembles the verified outputs itself, or the owning role combines them. Either way an independent verifier checks the result against the parent's own criteria, and a failed criterion keeps it open until the missing work is added with `maop task replan`.
+
+Branches stop locally:
+- **Limits:** depth, total work, or planning rounds.
+- **No progress:** a replan that adds nothing.
+- **Owner decisions:** routed to the inbox.
+- **Missing source material:** a blocker on the affected branch.
+
+In every case independent work keeps moving. Each stop names what remains unresolved and what unblocks it. The dashboard's Map tab shows the tree.
 
 ## Worked examples
 

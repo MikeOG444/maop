@@ -10,8 +10,7 @@ import {
   fullSpec,
   GIT_ARTIFACT,
   readyTask,
-  revisionRows,
-} from './helpers.ts'
+  revisionRows, ANY_VERSION, FAIL_VERIFICATION } from './helpers.ts'
 
 let store: Store
 
@@ -189,10 +188,7 @@ describe('verification failure (rework)', () => {
     const res = expectOk(
       store.completeStep(verify.claim.token, {
         status: 'delivered',
-        verification: {
-          verdict: 'fail',
-          criteria: [{ criterion: 'tests pass', status: 'fail', evidence: '2 failing' }],
-        },
+        verification: FAIL_VERIFICATION,
       })
     )
     expect(res.transition).toBe('rework')
@@ -209,7 +205,7 @@ describe('verification failure (rework)', () => {
     const res = expectOk(
       store.completeStep(verify.claim.token, {
         status: 'delivered',
-        verification: { verdict: 'fail', criteria: [] },
+        verification: FAIL_VERIFICATION,
       })
     )
     expect(res.transition).toBe('failed')
@@ -294,7 +290,7 @@ describe('planner flow', () => {
     const parent = store.createTask(fullSpec({ title: 'Big feature', role: undefined }), 'orchestrator')
     expect(store.transition(parent.id, ['tasked'], 'planning', 'orchestrator')?.state).toBe('planning')
 
-    const asg = store.claimNext({ agentId: 'agent:planner-1', roles: ['planner'] })
+    const asg = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:planner-1', roles: ['planner'] })
     expect(asg).not.toBeNull()
     expect(asg!.claim.step).toBe('execute')
     expect(asg!.claim.role).toBe('planner')
@@ -332,7 +328,7 @@ describe('planner flow', () => {
   it('the replanned parent is not claimable until its children are satisfied', () => {
     const parent = store.createTask(fullSpec({ title: 'Big feature', role: undefined }), 'orchestrator')
     store.transition(parent.id, ['tasked'], 'planning', 'orchestrator')
-    const asg = store.claimNext({ agentId: 'agent:planner-1', roles: ['planner'] })!
+    const asg = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:planner-1', roles: ['planner'] })!
     expectOk(
       store.completeStep(asg.claim.token, {
         status: 'delivered',
@@ -341,7 +337,7 @@ describe('planner flow', () => {
     )
     store.transition(parent.id, ['tasked'], 'ready', 'orchestrator')
     // the child is only `tasked`, so the parent's deps are unsatisfied; the child itself is not ready either
-    expect(store.claimNext({ agentId: 'agent:w1', roles: ['implementer'], taskId: parent.id })).toBeNull()
+    expect(store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w1', roles: ['implementer'], taskId: parent.id })).toBeNull()
   })
 })
 

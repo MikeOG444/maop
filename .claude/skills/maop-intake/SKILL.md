@@ -31,9 +31,19 @@ then hand it to the planner. See docs/intake.md for the philosophy.
      --title "Short title" \
      --outcome "What done means, in prose" \
      --owner human:name \
+     --criterion "First observable check" \
+     --criterion "Second observable check" \
+     --scope "What is in and out of bounds" \
+     --deliverable "The expected artifact" \
      --dispatch
    ```
 
+   Pass every distilled acceptance criterion as its own `--criterion`: they
+   are recorded with stable ids and are the ONLY criteria the verifier checks.
+   Criteria the document already lists under "Acceptance criteria" or
+   "Acceptance checks" are recorded automatically as PRD-1, PRD-2…, and its
+   "Scope" and "Deliverables" sections fill `--scope` and `--deliverable`.
+   `--dispatch` refuses a handoff with no criteria or no scope.
    Quote every value properly (shell double quotes; escape embedded quotes).
    The original document is copied into `.maop/docs/` and rides along in the
    task's context, so the planner reads the full doc, not just these fields.

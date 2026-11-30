@@ -12,6 +12,7 @@ import { MaopConfigSchema, Store, type MaopConfig } from '@maop/core'
 import { loadCatalog, scaffoldDefaultCatalog, type Catalog } from '@maop/catalog'
 import type { Hono } from 'hono'
 import { createApp } from './api.ts'
+import { ANY_VERSION, READY_HANDOFF } from '../../core/test/helpers.ts'
 
 let store: Store
 let catalog: Catalog
@@ -103,12 +104,12 @@ describe('GET /api/deliveries/:id', () => {
     const { Store: S, MaopConfigSchema: C } = await import('@maop/core')
     const { createApp: make } = await import('./api.ts')
     const s = new S(':memory:')
-    const t = s.createTask({ title: 'T', outcome: 'O', owner: 'human:m', role: 'implementer' }, 'human:m')
+    const t = s.createTask({ ...READY_HANDOFF, title: 'T', outcome: 'O', owner: 'human:m', role: 'implementer' }, 'human:m')
     s.transition(t.id, ['tasked'], 'ready', 'test')
-    const exec = s.claimNext({ agentId: 'agent:w', roles: ['implementer'] })!
+    const exec = s.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w', roles: ['implementer'] })!
     s.completeStep(exec.claim.token, { status: 'delivered', artifact: { kind: 'text', summary: 'S', content: 'C' } })
-    const ver = s.claimNext({ agentId: 'agent:v', roles: ['verifier'] })!
-    s.completeStep(ver.claim.token, { status: 'delivered', verification: { verdict: 'pass', criteria: [] } })
+    const ver = s.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:v', roles: ['verifier'] })!
+    s.completeStep(ver.claim.token, { status: 'delivered', verification: { verdict: 'pass', criteria: [{ criterion: 'it is done', status: 'pass', evidence: 'read C' }] } })
     const app = make({ config: { ...C.parse({}), root: '/' }, store: s, catalog: { listRoles: () => [] } as never })
     const d = s.latestDelivery(t.id)!
     const res = await app.request(`/api/deliveries/${d.id}`)

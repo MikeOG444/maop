@@ -43,3 +43,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/maop-pool-demo"
           cd "$RUNNER_TEMP/maop-pool-demo"
           "$GITHUB_WORKSPACE/node_modules/.bin/tsx" "$GITHUB_WORKSPACE/packages/cli/src/main.ts" demo --pool
+
+      # Oversized-PRD proof: one release planned at two levels, in a fresh
+      # directory like the pool demo.
+      - name: End-to-end demo (oversized PRD work tree)
+        run: |
+          mkdir -p "$RUNNER_TEMP/maop-tree-demo"
+          cd "$RUNNER_TEMP/maop-tree-demo"
+          "$GITHUB_WORKSPACE/node_modules/.bin/tsx" "$GITHUB_WORKSPACE/packages/cli/src/main.ts" demo --tree

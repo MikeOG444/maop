@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Worker } from '../src/worker.ts'
+import { READY_HANDOFF } from '../../core/test/helpers.ts'
 
 /**
  * Run-loop lifecycle tests (idle-exit and the stopping flag), driven with fake
@@ -175,7 +176,7 @@ describe('busy-worker liveness', () => {
     const store = new RealStore(':memory:')
     try {
       const task = store.createTask(
-        { title: 'Long job', outcome: 'O', owner: 'human:mike', role: 'dev', scope: { mock: { delayMs: 60_000 } } },
+        { ...READY_HANDOFF, title: 'Long job', outcome: 'O', owner: 'human:mike', role: 'dev', scope: { notes: 'test scope', mock: { delayMs: 60_000 } } },
         'human:mike'
       )
       store.transition(task.id, ['tasked'], 'ready', 'test')

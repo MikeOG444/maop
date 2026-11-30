@@ -28,7 +28,16 @@ yourself about to edit code, stop: that work belongs in a child task.
 1. Read the task's outcome, owner, scope, context references, and acceptance
    criteria. Read the referenced sources — plans built on unread context fail
    verification.
-2. Decide the smallest honest shape:
+2. Decide the size from the work, never from document length, and record it
+   in `plan.assessment` with your rationale: `single` (one role can deliver it
+   as-is: set `plan.role`, no children), `flat` (you can specify every task
+   now), or `oversized` (some outcome needs its own planning pass first: make
+   it a child brief, `"kind": "brief"`, no role). Say how the parent closes in
+   `plan.parent`: `assemble` when it only collects verified outputs, or
+   `combine` with the role that does the combining work. Give every child a
+   stable `key`, and keep it if you plan again. The handoff the harness
+   describes is required for every child. Then decide the smallest honest
+   shape:
    - One existing role can execute the task as-is → return `plan.role` set to that
      role, no children.
    - Otherwise → decompose. Prefer few, independent children over many entangled

@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import type { ClaimCandidate } from './eligibility.ts'
+import { CriterionInputSchema, type Criterion } from './handoff.ts'
 
 // ---------------------------------------------------------------------------
 // Task lifecycle
@@ -64,7 +65,10 @@ export const TaskSpecInputSchema = z.object({
   role: z.string().optional(),
   /** Role that verifies this task's deliveries. */
   verifyRole: z.string().default('verifier'),
-  acceptanceCriteria: z.array(z.string()).default([]),
+  /** Observable acceptance criteria; the store gives each a stable id (handoff.ts). */
+  acceptanceCriteria: z.array(CriterionInputSchema).default([]),
+  /** The expected deliverable, in prose: required before execution (handoff.ts). */
+  deliverable: z.string().default(''),
   scope: TaskScopeSchema.default({}),
   /** Task ids this task depends on. */
   deps: z.array(z.string()).default([]),
@@ -78,7 +82,42 @@ export const TaskSpecInputSchema = z.object({
 export type TaskSpecInput = z.input<typeof TaskSpecInputSchema>
 export type TaskSpec = z.output<typeof TaskSpecInputSchema>
 
-export interface Task extends TaskSpec {
+/** Where a planned task sits in its work tree (null for roots and pre-v4 rows). */
+export interface TaskLineage {
+  /** The intake task the tree grew from. */
+  rootId: string
+  /** The root's revision (the source PRD revision) when this task was planned. */
+  rootRevision: number
+  /** 0 for the root, 1 for its children, … */
+  depth: number
+  /** The source requirements this task serves, as the planner named them. */
+  requirements: string[]
+}
+
+/** One planning decision, durable (Store.listPlans). */
+export interface PlanRecord {
+  id: string
+  taskId: string
+  revision: number
+  attempt: number
+  size: 'single' | 'flat' | 'oversized' | 'unstated'
+  rationale: string
+  /** applied: the tree changed; replayed: identical to an applied plan, nothing changed; stopped: a limit or rule stopped it. */
+  status: 'applied' | 'replayed' | 'stopped'
+  planHash: string
+  children: { key: string; taskId: string; reused: boolean }[]
+  stopReason: string | null
+  createdBy: string
+  createdAt: string
+}
+
+export interface Task extends Omit<TaskSpec, 'acceptanceCriteria'> {
+  acceptanceCriteria: Criterion[]
+  lineage: TaskLineage | null
+  /** The plan-local key this task was created under (unique per parent). */
+  planKey: string | null
+  /** How a planned parent closes: assembled by MAOP or combined by a role. */
+  closing: 'assemble' | 'combine' | null
   id: string
   revision: number
   state: TaskState
@@ -138,7 +177,9 @@ export const CheckResultSchema = z.object({
 export type CheckResult = z.infer<typeof CheckResultSchema>
 
 export const CriterionResultSchema = z.object({
-  criterion: z.string(),
+  /** The recorded criterion's id (handoff.ts). Results without one are matched by exact text. */
+  id: z.string().optional(),
+  criterion: z.string().default(''),
   status: z.enum(['pass', 'fail', 'unchecked']),
   evidence: z.string().optional(),
 })
@@ -179,6 +220,8 @@ export type ApprovalRequest = z.infer<typeof ApprovalRequestSchema>
  * plan, so siblings refer to each other by plan-local keys.
  */
 export const PlanChildSchema = TaskSpecInputSchema.extend({
+  /** task: executable now, names its role. brief: needs its own planning pass. Default: task when a role is set. */
+  kind: z.enum(['task', 'brief']).optional(),
   /**
    * No default here: a child that names no project inherits its parent's when
    * the store applies the plan. TaskSpecInputSchema's 'default' would
@@ -189,29 +232,49 @@ export const PlanChildSchema = TaskSpecInputSchema.extend({
   key: z.string().min(1).optional(),
   /** Keys of siblings that must be verified before this child may execute. */
   dependsOn: z.array(z.string()).default([]),
+  /** The source requirements this child serves (PRD section names or criterion ids). */
+  requirements: z.array(z.string()).default([]),
 })
 export type PlanChild = z.output<typeof PlanChildSchema>
 
+/** A child's identity within its parent's plan: its key, or (legacy plans) its title. */
+export function planChildKey(child: { key?: string; title: string }): string {
+  return child.key ?? child.title
+}
+
+/** A child is a brief (planned again) unless it is an executable task with a role. */
+export function childKind(child: { kind?: 'task' | 'brief'; role?: string }): 'task' | 'brief' {
+  return child.kind ?? (child.role ? 'task' : 'brief')
+}
+
 /**
  * Child indices in an order where every child follows the siblings it depends
- * on. Throws on duplicate keys, unknown keys, and cycles.
+ * on. `dependsOn` may also name `existingKeys`: siblings created by an
+ * earlier plan of the same parent. Throws on duplicate keys, unknown keys and
+ * cycles.
  */
-export function orderPlanChildren(children: readonly { key?: string; dependsOn: readonly string[] }[]): number[] {
+export function orderPlanChildren(
+  children: readonly { key?: string; title: string; dependsOn: readonly string[] }[],
+  existingKeys: ReadonlySet<string> = new Set()
+): number[] {
   const byKey = new Map<string, number>()
   children.forEach((c, i) => {
-    if (c.key === undefined) return
-    if (byKey.has(c.key)) throw new Error(`plan has duplicate key "${c.key}"`)
-    byKey.set(c.key, i)
+    const k = planChildKey(c)
+    if (byKey.has(k)) throw new Error(`plan has duplicate key "${k}"`)
+    byKey.set(k, i)
   })
   const order: number[] = []
   const state = new Map<number, 'visiting' | 'done'>()
   const visit = (i: number): void => {
     if (state.get(i) === 'done') return
-    if (state.get(i) === 'visiting') throw new Error(`plan dependsOn has a cycle through "${children[i]!.key}"`)
+    if (state.get(i) === 'visiting') throw new Error(`plan dependsOn has a cycle through "${planChildKey(children[i]!)}"`)
     state.set(i, 'visiting')
     for (const key of children[i]!.dependsOn) {
       const dep = byKey.get(key)
-      if (dep === undefined) throw new Error(`plan dependsOn names unknown key "${key}"`)
+      if (dep === undefined) {
+        if (existingKeys.has(key)) continue
+        throw new Error(`plan dependsOn names unknown key "${key}"`)
+      }
       visit(dep)
     }
     state.set(i, 'done')
@@ -221,24 +284,76 @@ export function orderPlanChildren(children: readonly { key?: string; dependsOn: 
   return order
 }
 
-/** Planner output: decomposition applied by the store when a planning task delivers. */
-export const PlanOutputSchema = z.object({
-  /** Child tasks to create; the parent becomes dependent on all of them. */
-  children: z
-    .array(PlanChildSchema)
-    .default([])
-    .superRefine((children, ctx) => {
-      try {
-        orderPlanChildren(children)
-      } catch (err) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, message: (err as Error).message })
-      }
-    }),
-  /** Role to assign to the parent task itself (resolves a missing/invalid role). */
-  role: z.string().optional(),
-  notes: z.string().optional(),
+/** The planner's size decision, recorded with its reason (oversized-PRD PRD, "How MAOP determines size"). */
+export const PlanAssessmentSchema = z.object({
+  size: z.enum(['single', 'flat', 'oversized']),
+  rationale: z.string().min(1),
 })
+export type PlanAssessment = z.infer<typeof PlanAssessmentSchema>
+
+/** How a planned parent closes once its children are verified. */
+export const ParentClosingSchema = z.discriminatedUnion('mode', [
+  z.object({ mode: z.literal('assemble') }),
+  z.object({ mode: z.literal('combine'), role: z.string().min(1) }),
+])
+export type ParentClosing = z.infer<typeof ParentClosingSchema>
+
+/** Planner output: decomposition applied by the store when a planning task delivers. */
+export const PlanOutputSchema = z
+  .object({
+    /** Why the planner chose a single task, a flat plan, or child briefs. Required by the current planner contract. */
+    assessment: PlanAssessmentSchema.optional(),
+    /** Child tasks and briefs to create; the parent becomes dependent on all of them. */
+    children: z.array(PlanChildSchema).default([]),
+    /** single: the role that executes this task directly. Legacy plans: the role that closes the parent (combine). */
+    role: z.string().optional(),
+    /** How the parent closes after its children are verified. */
+    parent: ParentClosingSchema.optional(),
+    /** single or combine: the expected deliverable of THIS task, when it has none yet. */
+    deliverable: z.string().optional(),
+    notes: z.string().optional(),
+  })
+  .superRefine((plan, ctx) => {
+    const issue = (message: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, message })
+    try {
+      orderPlanChildren(plan.children)
+    } catch (err) {
+      issue((err as Error).message)
+    }
+    const size = plan.assessment?.size
+    if (size === 'single') {
+      if (!plan.role) issue('single: set role to the catalog role that executes this task as-is')
+      if (plan.children.length) issue('single: no children; a single task is routed straight to its role')
+    }
+    if (plan.children.length) {
+      if (!plan.parent && !plan.role) issue('parent: say how the parent closes ({ "mode": "assemble" } or { "mode": "combine", "role": "<role>" })')
+      if (size === 'flat') {
+        for (const c of plan.children) if (childKind(c) === 'brief') issue(`flat: "${planChildKey(c)}" is a brief; a flat plan specifies executable tasks only`)
+      }
+      if (size === 'oversized' && !plan.children.some((c) => childKind(c) === 'brief')) {
+        issue('oversized: no child is a brief; an oversized plan sends at least one outcome to its own planning pass')
+      }
+    }
+    for (const c of plan.children) {
+      const k = planChildKey(c)
+      if (plan.assessment && !c.key) issue(`"${c.title}" needs an explicit key: new plans identify every child by a stable key`)
+      if (childKind(c) === 'task' && !c.role) issue(`"${k}": a task needs a role`)
+      if (c.kind === 'brief' && c.role) issue(`"${k}": a brief has no role; it gets its own planning pass (use "kind": "task" to execute it directly)`)
+      if (!c.outcome.trim()) issue(`"${k}": needs an outcome`)
+      if (c.acceptanceCriteria.length === 0) issue(`"${k}": needs at least one acceptance criterion`)
+      if (c.acceptanceCriteria.some((a) => (typeof a === 'string' ? a : 'text' in a ? a.text : 'x').trim() === '')) {
+        issue(`"${k}": an acceptance criterion is blank; every criterion must be observable`)
+      }
+    }
+  })
 export type PlanOutput = z.infer<typeof PlanOutputSchema>
+
+/** How the parent of `plan` closes: parent.mode, else (legacy) combine with `role`; null for a single task. */
+export function resolvedClosing(plan: PlanOutput): ParentClosing | null {
+  if (plan.children.length === 0) return null
+  if (plan.parent) return plan.parent
+  return plan.role ? { mode: 'combine', role: plan.role } : null
+}
 
 export const UsageSchema = z.object({
   inputTokens: z.number().optional(),
@@ -410,12 +525,27 @@ export interface Delivery {
   createdAt: string
 }
 
+/** The exact version a verification checked. */
+export interface VerificationSubject {
+  deliveryId: string
+  revision: number
+  attempt: number
+  kind: string
+  /** sha256 of the stored inline content (text deliveries). */
+  contentSha256: string | null
+  /** The commit SHA (code deliveries). */
+  commit: string | null
+  /** The checks recorded with the delivery. */
+  checks: CheckResult[]
+}
+
 export interface VerificationRecord {
   id: string
   taskId: string
   deliveryId: string | null
   verdict: 'pass' | 'fail'
   criteria: CriterionResult[]
+  subject: VerificationSubject | null
   evidence: string | null
   createdBy: string
   createdAt: string

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { Store, WorkerOutcomeSchema, type PlanOutput, type Task } from '../src/index.ts'
-import { expectOk, fullSpec } from './helpers.ts'
+import { expectOk, fullSpec, ANY_VERSION } from './helpers.ts'
 
 let store: Store
 
@@ -22,7 +22,7 @@ const planOutcome = (children: unknown[]) => ({
 function applyPlan(children: unknown[]): { parent: Task; byTitle: Map<string, Task> } {
   const parent = store.createTask(fullSpec({ title: 'Parent', role: undefined }), 'human:mike')
   store.transition(parent.id, ['tasked'], 'planning', 'test')
-  const asg = store.claimNext({ agentId: 'agent:planner', roles: ['planner'] })!
+  const asg = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:planner', roles: ['planner'] })!
   expectOk(store.completeStep(asg.claim.token, planOutcome(children)))
   const kids = store.listTasks({ parentId: parent.id })
   return { parent: store.getTask(parent.id)!, byTitle: new Map(kids.map((k) => [k.title, k])) }

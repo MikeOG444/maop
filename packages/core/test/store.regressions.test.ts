@@ -15,8 +15,7 @@ import {
   forceExpireClaim,
   fullSpec,
   GIT_ARTIFACT,
-  readyTask,
-} from './helpers.ts'
+  readyTask, ANY_VERSION, FAIL_VERIFICATION, PASS_VERIFICATION, GIT_CHECKS } from './helpers.ts'
 
 let store: Store
 
@@ -33,7 +32,7 @@ afterEach(() => {
 function planningClaim(store: Store, overrides: Parameters<typeof fullSpec>[0] = {}): { task: Task; asg: Assignment } {
   const task = store.createTask(fullSpec({ role: undefined, ...overrides }), 'orchestrator')
   store.transition(task.id, ['tasked'], 'planning', 'orchestrator')
-  const asg = store.claimNext({ agentId: 'agent:planner-1', roles: ['planner'] })
+  const asg = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:planner-1', roles: ['planner'] })
   if (!asg) throw new Error('expected a planner claim')
   expect(asg.task.id).toBe(task.id)
   return { task, asg }
@@ -49,7 +48,7 @@ describe('planner requeue paths return role-less tasks to planning, never to unc
     expect(after.attempts).toBe(0)
 
     // and the planner can pick the task up again
-    const again = store.claimNext({ agentId: 'agent:planner-2', roles: ['planner'] })
+    const again = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:planner-2', roles: ['planner'] })
     expect(again?.task.id).toBe(task.id)
   })
 
@@ -63,7 +62,7 @@ describe('planner requeue paths return role-less tasks to planning, never to unc
     expect(after.runAfter).not.toBeNull()
 
     clearRunAfter(store, task.id)
-    const again = store.claimNext({ agentId: 'agent:planner-2', roles: ['planner'] })
+    const again = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:planner-2', roles: ['planner'] })
     expect(again?.task.id).toBe(task.id)
   })
 
@@ -77,7 +76,7 @@ describe('planner requeue paths return role-less tasks to planning, never to unc
     expect(after.runAfter).not.toBeNull()
 
     clearRunAfter(store, task.id)
-    const again = store.claimNext({ agentId: 'agent:planner-2', roles: ['planner'] })
+    const again = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:planner-2', roles: ['planner'] })
     expect(again?.task.id).toBe(task.id)
     expect(again!.claim.attempt).toBe(2)
   })
@@ -98,7 +97,7 @@ describe('planner requeue paths return role-less tasks to planning, never to unc
     const after = store.getTask(task.id)!
     expect(after.state).toBe('planning')
 
-    const again = store.claimNext({ agentId: 'agent:planner-2', roles: ['planner'] })
+    const again = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:planner-2', roles: ['planner'] })
     expect(again?.task.id).toBe(task.id)
   })
 
@@ -125,12 +124,12 @@ describe('reviseTask invalidates active claims (no wedged dispatch)', () => {
 
     // the stale worker's token is dead
     expect(store.heartbeatClaim(asg.claim.token)).toBe(false)
-    const late = expectErr(store.completeStep(asg.claim.token, { status: 'delivered', artifact: GIT_ARTIFACT }))
+    const late = expectErr(store.completeStep(asg.claim.token, { status: 'delivered', artifact: GIT_ARTIFACT, checks: GIT_CHECKS }))
     expect(late.reason).toBe('stale_token')
 
     // and claiming the revised task works — the active-claim index is clear
     store.transition(task.id, ['tasked'], 'ready', 'orchestrator')
-    const next = store.claimNext({ agentId: 'agent:w2', roles: ['implementer'] })
+    const next = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w2', roles: ['implementer'] })
     expect(next?.task.id).toBe(task.id)
     expect(next!.claim.attempt).toBe(1)
     expect(next!.task.revision).toBe(2)
@@ -151,7 +150,7 @@ describe('reviseTask invalidates active claims (no wedged dispatch)', () => {
     // (cancelTask would retire it itself)
     store.transition(task.id, ['executing'], 'blocked', 'human:mike', { blockedReason: 'overtaken' })
 
-    const res = expectErr(store.completeStep(asg.claim.token, { status: 'delivered', artifact: GIT_ARTIFACT }))
+    const res = expectErr(store.completeStep(asg.claim.token, { status: 'delivered', artifact: GIT_ARTIFACT, checks: GIT_CHECKS }))
     expect(res.reason).toBe('bad_state')
     expect(claimRow(store, asg.claim.id).status).toBe('released') // not 'active': cannot block future claims
   })
@@ -188,7 +187,7 @@ describe('claim retirement records a run (telemetry survives revise/cancel/super
 
     // the stale worker's token is dead
     expect(store.heartbeatClaim(asg.claim.token)).toBe(false)
-    expect(expectErr(store.completeStep(asg.claim.token, { status: 'delivered', artifact: GIT_ARTIFACT })).reason).toBe(
+    expect(expectErr(store.completeStep(asg.claim.token, { status: 'delivered', artifact: GIT_ARTIFACT, checks: GIT_CHECKS })).reason).toBe(
       'stale_token'
     )
   })
@@ -271,7 +270,7 @@ describe('write transactions are immediate (no SQLITE_BUSY_SNAPSHOT under a conc
       return true
     })
 
-    const asg = fileStore.claimNext({ agentId: 'agent:w1', roles: ['implementer'] })
+    const asg = fileStore.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w1', roles: ['implementer'] })
     expect(asg?.task.id).toBe(task.id)
     expect(fileStore.getTask(task.id)!.state).toBe('executing')
     // the competing writer was made to wait (and timed out) rather than sneaking in
@@ -281,7 +280,7 @@ describe('write transactions are immediate (no SQLITE_BUSY_SNAPSHOT under a conc
 
   it('completeStep holds the write lock across its read phase: the delivery is recorded despite a racing writer', () => {
     const task = readyTask(fileStore)
-    const asg = fileStore.claimNext({ agentId: 'agent:w1', roles: ['implementer'] })!
+    const asg = fileStore.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w1', roles: ['implementer'] })!
     const original = Store.prototype.getTask.bind(fileStore)
     let probeError: Error | null | undefined
     vi.spyOn(fileStore, 'getTask').mockImplementation((id: string) => {
@@ -290,7 +289,7 @@ describe('write transactions are immediate (no SQLITE_BUSY_SNAPSHOT under a conc
       return original(id)
     })
 
-    const res = expectOk(fileStore.completeStep(asg.claim.token, { status: 'delivered', artifact: GIT_ARTIFACT }))
+    const res = expectOk(fileStore.completeStep(asg.claim.token, { status: 'delivered', artifact: GIT_ARTIFACT, checks: GIT_CHECKS }))
     expect(res.transition).toBe('delivered')
     vi.restoreAllMocks()
     expect(fileStore.getTask(task.id)!.state).toBe('delivered')
@@ -312,7 +311,7 @@ describe('verify attempts are counted, backed off, and capped', () => {
     expect(after.state).toBe('delivered')
     expect(after.verifyAttempts).toBe(1)
     expect(after.runAfter).not.toBeNull() // no more immediate hot re-claim
-    expect(store.claimNext({ agentId: 'agent:v1', roles: ['verifier'] })).toBeNull()
+    expect(store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:v1', roles: ['verifier'] })).toBeNull()
   })
 
   it('after maxAttempts inconclusive verifications the task is blocked for a human', () => {
@@ -328,7 +327,7 @@ describe('verify attempts are counted, backed off, and capped', () => {
     const after = store.getTask(task.id)!
     expect(after.state).toBe('blocked')
     expect(after.blockedReason).toBe('verification could not complete after 2 attempts')
-    expect(store.claimNext({ agentId: 'agent:v1', roles: ['verifier'] })).toBeNull()
+    expect(store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:v1', roles: ['verifier'] })).toBeNull()
   })
 
   it('verify lease expiry backs off below the cap and blocks at the cap', () => {
@@ -363,7 +362,7 @@ describe('verify attempts are counted, backed off, and capped', () => {
     expectOk(
       store.completeStep(v2.claim.token, {
         status: 'delivered',
-        verification: { verdict: 'fail', criteria: [{ criterion: 'tests pass', status: 'fail' }] },
+        verification: FAIL_VERIFICATION,
       })
     )
     expect(store.getTask(task.id)!.state).toBe('ready')
@@ -371,7 +370,7 @@ describe('verify attempts are counted, backed off, and capped', () => {
     // redelivery starts verification fresh
     clearRunAfter(store, task.id)
     const redo = claimExecute(store)
-    expectOk(store.completeStep(redo.claim.token, { status: 'delivered', artifact: GIT_ARTIFACT }))
+    expectOk(store.completeStep(redo.claim.token, { status: 'delivered', artifact: GIT_ARTIFACT, checks: GIT_CHECKS }))
     expect(store.getTask(task.id)!.verifyAttempts).toBe(0)
     expect(claimVerify(store).claim.attempt).toBe(1)
   })
@@ -409,7 +408,7 @@ describe('planning rounds do not consume execute attempts', () => {
     expect(planned.attempts).toBe(0) // the planning round is free
 
     store.transition(task.id, ['tasked'], 'ready', 'orchestrator')
-    const exec = store.claimNext({ agentId: 'agent:w1', roles: ['implementer'] })
+    const exec = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w1', roles: ['implementer'] })
     expect(exec?.task.id).toBe(task.id)
     expect(exec!.claim.attempt).toBe(1) // the first REAL execution is attempt 1
   })
@@ -429,7 +428,7 @@ describe('the planner can plan while deps run', () => {
     const task = store.createTask(fullSpec({ title: 'dependent', role: undefined, deps: [dep.id] }), 'orchestrator')
     store.transition(task.id, ['tasked'], 'planning', 'orchestrator')
 
-    const asg = store.claimNext({ agentId: 'agent:planner-1', roles: ['planner'] })
+    const asg = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:planner-1', roles: ['planner'] })
     expect(asg?.task.id).toBe(task.id)
     expect(asg!.claim.role).toBe('planner')
   })
@@ -438,7 +437,7 @@ describe('the planner can plan while deps run', () => {
     const dep = store.createTask(fullSpec({ title: 'dependency' }), 'orchestrator')
     const task = store.createTask(fullSpec({ title: 'dependent', deps: [dep.id] }), 'orchestrator')
     store.transition(task.id, ['tasked'], 'ready', 'orchestrator')
-    expect(store.claimNext({ agentId: 'agent:w1', roles: ['implementer'] })).toBeNull()
+    expect(store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w1', roles: ['implementer'] })).toBeNull()
   })
 })
 
@@ -467,7 +466,7 @@ describe('checkpoints are invalidated when obsolete', () => {
     const task = readyTask(store)
     const asg = claimExecute(store)
     expect(store.saveCheckpoint(asg.claim.token, { phase: 'halfway' })).toBe(true)
-    expectOk(store.completeStep(asg.claim.token, { status: 'delivered', artifact: GIT_ARTIFACT }))
+    expectOk(store.completeStep(asg.claim.token, { status: 'delivered', artifact: GIT_ARTIFACT, checks: GIT_CHECKS }))
     expect(store.getCheckpoint(task.id, 'execute')).toBeNull()
   })
 
@@ -485,7 +484,7 @@ describe('checkpoints are invalidated when obsolete', () => {
     expectOk(
       store.completeStep(verify.claim.token, {
         status: 'delivered',
-        verification: { verdict: 'pass', criteria: [] },
+        verification: PASS_VERIFICATION,
       })
     )
     expect(store.getCheckpoint(task.id, 'verify')).toBeNull()
@@ -508,7 +507,7 @@ describe('checkpoints are invalidated when obsolete', () => {
     expect(store.getCheckpoint(task.id, 'execute')).toBeNull()
 
     store.transition(task.id, ['tasked'], 'ready', 'orchestrator')
-    const next = store.claimNext({ agentId: 'agent:w2', roles: ['implementer'] })
+    const next = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w2', roles: ['implementer'] })
     expect(next?.task.id).toBe(task.id)
     expect(next!.checkpoint).toBeNull() // nothing from the dead revision leaks into the prompt
   })

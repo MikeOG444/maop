@@ -9,7 +9,7 @@ import {
   fullSpec,
   FUTURE_ISO,
   GIT_ARTIFACT,
-  readyTask,
+  readyTask, FAIL_VERIFICATION, GIT_CHECKS
 } from './helpers.ts'
 
 let store: Store
@@ -31,6 +31,13 @@ function planningTask(store: Store, overrides: Parameters<typeof fullSpec>[0] = 
 }
 
 describe('demandSummary', () => {
+  it('does not count work whose handoff is incomplete: claimNext would never hand it out', () => {
+    const t = store.createTask(fullSpec({ acceptanceCriteria: [] }), 'human:mike')
+    store.db.prepare(`UPDATE tasks SET state = 'ready' WHERE id = ?`).run(t.id) // legacy: queued anyway
+    expect(store.demandSummary().executeClaimable).toBe(0)
+    expect(store.demandSummary().items).toEqual([])
+  })
+
   it('names the agents holding an active claim, once each, whatever the project filter', () => {
     readyTask(store, { project: 'elsewhere' })
     const asg = claimExecute(store, ['implementer'], 'agent:busy')
@@ -148,12 +155,12 @@ describe('demandSummary', () => {
     expectOk(
       store.completeStep(verify.claim.token, {
         status: 'delivered',
-        verification: { verdict: 'fail', criteria: [] },
+        verification: FAIL_VERIFICATION,
       })
     )
     clearRunAfter(store, task.id)
     const asg = claimExecute(store, ['implementer'], 'agent:w2')
-    expectOk(store.completeStep(asg.claim.token, { status: 'delivered', artifact: GIT_ARTIFACT }))
+    expectOk(store.completeStep(asg.claim.token, { status: 'delivered', artifact: GIT_ARTIFACT, checks: GIT_CHECKS }))
 
     expect(store.demandSummary().verifyDeliverers[task.id]).toBe('agent:w2')
   })

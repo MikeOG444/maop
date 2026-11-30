@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
 import { beforeEach, afterEach, describe, expect, it } from 'vitest'
-import { EVENT, Store } from '../src/index.ts'
+import { EVENT, SCHEMA_VERSION, Store } from '../src/index.ts'
 import {
   claimExecute,
   claimVerify,
@@ -13,8 +13,7 @@ import {
   fullSpec,
   GIT_ARTIFACT,
   PAST_ISO,
-  readyTask,
-} from './helpers.ts'
+  readyTask, ANY_VERSION, FAIL_VERIFICATION, GIT_CHECKS } from './helpers.ts'
 
 let store: Store
 
@@ -33,7 +32,7 @@ describe('run recording', () => {
     expectOk(
       store.completeStep(exec.claim.token, {
         status: 'delivered',
-        artifact: GIT_ARTIFACT,
+        artifact: GIT_ARTIFACT, checks: GIT_CHECKS,
         usage: {
           inputTokens: 1200,
           outputTokens: 240,
@@ -79,7 +78,7 @@ describe('run recording', () => {
     forceExpireClaim(store, exec.claim.id)
     const res = store.completeStep(exec.claim.token, {
       status: 'delivered',
-      artifact: GIT_ARTIFACT,
+      artifact: GIT_ARTIFACT, checks: GIT_CHECKS,
       usage: { costUsd: 0.1, sessionId: 'sess-stale' },
     })
     expect(expectErr(res).reason).toBe('lease_expired')
@@ -111,7 +110,7 @@ describe('run recording', () => {
     for (let i = 0; i < 2; i++) {
       readyTask(store)
       const exec = claimExecute(store)
-      expectOk(store.completeStep(exec.claim.token, { status: 'delivered', artifact: GIT_ARTIFACT }))
+      expectOk(store.completeStep(exec.claim.token, { status: 'delivered', artifact: GIT_ARTIFACT, checks: GIT_CHECKS }))
     }
     expect(store.listRuns()).toHaveLength(2)
     expect(store.listRuns({ limit: -1 })).toHaveLength(1) // clamped to 1, not unlimited
@@ -141,7 +140,7 @@ describe('roleStats', () => {
       expectOk(
         store.completeStep(exec.claim.token, {
           status: 'delivered',
-          artifact: GIT_ARTIFACT,
+          artifact: GIT_ARTIFACT, checks: GIT_CHECKS,
           usage: { costUsd: cost, inputTokens: inp, outputTokens: outp },
         })
       )
@@ -150,7 +149,7 @@ describe('roleStats', () => {
     expectOk(
       store.completeStep(verify.claim.token, {
         status: 'delivered',
-        verification: { verdict: 'fail', criteria: [] },
+        verification: FAIL_VERIFICATION,
         usage: { costUsd: 0.05 },
       })
     )
@@ -193,7 +192,7 @@ describe('roleStats', () => {
     for (const role of ['zebra', 'alpha']) {
       readyTask(store, { role })
       const exec = claimExecute(store, [role])
-      expectOk(store.completeStep(exec.claim.token, { status: 'delivered', artifact: GIT_ARTIFACT }))
+      expectOk(store.completeStep(exec.claim.token, { status: 'delivered', artifact: GIT_ARTIFACT, checks: GIT_CHECKS }))
     }
     const stats = store.roleStats()
     expect(stats.map((s) => s.role)).toEqual(['alpha', 'zebra'])
@@ -202,7 +201,7 @@ describe('roleStats', () => {
   it('since filters out older runs', () => {
     readyTask(store)
     const exec = claimExecute(store)
-    expectOk(store.completeStep(exec.claim.token, { status: 'delivered', artifact: GIT_ARTIFACT }))
+    expectOk(store.completeStep(exec.claim.token, { status: 'delivered', artifact: GIT_ARTIFACT, checks: GIT_CHECKS }))
     store.db.prepare(`UPDATE runs SET created_at = ?`).run(PAST_ISO) // 60s ago
     const since = new Date(Date.now() - 30_000).toISOString()
     expect(store.roleStats({ since })).toHaveLength(0)
@@ -214,7 +213,7 @@ describe('taskCost', () => {
   it('rolls up the subtree over planner-created children', () => {
     const parent = store.createTask(fullSpec({ title: 'Big feature', role: undefined }), 'orchestrator')
     store.transition(parent.id, ['tasked'], 'planning', 'orchestrator')
-    const plan = store.claimNext({ agentId: 'agent:planner-1', roles: ['planner'] })!
+    const plan = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:planner-1', roles: ['planner'] })!
     expectOk(
       store.completeStep(plan.claim.token, {
         status: 'delivered',
@@ -230,11 +229,11 @@ describe('taskCost', () => {
     )
     const childA = store.listTasks({ parentId: parent.id })[0]!
     store.transition(childA.id, ['tasked'], 'ready', 'orchestrator')
-    const exec = store.claimNext({ agentId: 'agent:w1', roles: ['implementer'], taskId: childA.id })!
+    const exec = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w1', roles: ['implementer'], taskId: childA.id })!
     expectOk(
       store.completeStep(exec.claim.token, {
         status: 'delivered',
-        artifact: GIT_ARTIFACT,
+        artifact: GIT_ARTIFACT, checks: GIT_CHECKS,
         usage: { costUsd: 0.25, inputTokens: 30, outputTokens: 3 },
       })
     )
@@ -259,7 +258,7 @@ describe('taskCost', () => {
   it('since filters self and subtree run aggregates but not the subtree task count', () => {
     const parent = store.createTask(fullSpec({ title: 'Big feature', role: undefined }), 'orchestrator')
     store.transition(parent.id, ['tasked'], 'planning', 'orchestrator')
-    const plan = store.claimNext({ agentId: 'agent:planner-1', roles: ['planner'] })!
+    const plan = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:planner-1', roles: ['planner'] })!
     expectOk(
       store.completeStep(plan.claim.token, {
         status: 'delivered',
@@ -269,11 +268,11 @@ describe('taskCost', () => {
     )
     const child = store.listTasks({ parentId: parent.id })[0]!
     store.transition(child.id, ['tasked'], 'ready', 'orchestrator')
-    const exec = store.claimNext({ agentId: 'agent:w1', roles: ['implementer'], taskId: child.id })!
+    const exec = store.claimNext({ roleVersions: ANY_VERSION, agentId: 'agent:w1', roles: ['implementer'], taskId: child.id })!
     expectOk(
       store.completeStep(exec.claim.token, {
         status: 'delivered',
-        artifact: GIT_ARTIFACT,
+        artifact: GIT_ARTIFACT, checks: GIT_CHECKS,
         usage: { costUsd: 0.25, inputTokens: 30, outputTokens: 3 },
       })
     )
@@ -309,7 +308,7 @@ describe('schema migration', () => {
     rmSync(dir, { recursive: true, force: true })
   })
 
-  it('upgrades a v1 database to v2 and creates the runs table', () => {
+  it('upgrades a v1 database to the current version and creates the runs table', () => {
     const dbPath = join(dir, 'maop.db')
     const s1 = new Store(dbPath)
     s1.db.prepare(`UPDATE meta SET value = '1' WHERE key = 'schema_version'`).run()
@@ -318,7 +317,7 @@ describe('schema migration', () => {
 
     const s2 = new Store(dbPath)
     const version = s2.db.prepare(`SELECT value FROM meta WHERE key = 'schema_version'`).get() as { value: string }
-    expect(version.value).toBe('2')
+    expect(version.value).toBe(String(SCHEMA_VERSION))
     const table = s2.db
       .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'runs'`)
       .get() as { name: string } | undefined
@@ -334,7 +333,7 @@ describe('schema migration', () => {
     s1.db.exec(`DROP TABLE runs`)
     s1.close()
 
-    expect(() => new Store(dbPath)).toThrow(/99.*2|2.*99/)
+    expect(() => new Store(dbPath)).toThrow(new RegExp(`99.*${SCHEMA_VERSION}|${SCHEMA_VERSION}.*99`))
 
     const raw = new Database(dbPath)
     const table = raw

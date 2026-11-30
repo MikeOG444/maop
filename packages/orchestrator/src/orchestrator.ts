@@ -25,7 +25,7 @@
 import { fileURLToPath } from 'node:url'
 import { serve } from '@hono/node-server'
 import type { Catalog } from '@maop/catalog'
-import { explainWaiting, workerClaimant, type MaopConfig, type Store, type Task } from '@maop/core'
+import { describeGaps, explainWaiting, workerClaimant, type MaopConfig, type Store, type Task } from '@maop/core'
 import { createApp } from './api.ts'
 import { WorkerPool } from './pool.ts'
 
@@ -68,23 +68,50 @@ export class Orchestrator {
     // a. expire stale claims; tasks requeue with their checkpoints preserved
     store.reapExpiredClaims(ACTOR)
 
+    // a2. the handoff contract (core/handoff.ts): hold queued work whose
+    // handoff is incomplete before any worker can claim it, and block
+    // delivered work with no recorded criteria until its owner confirms them
+    store.holdIncompleteHandoffs(ACTOR)
+
     // b. intake: tasks only leave via revise; record once what is missing
     for (const task of store.listTasks({ state: 'intake' })) {
       if (this.notedIntake.has(task.id)) continue
       this.notedIntake.add(task.id)
-      const missing: string[] = []
-      if (task.title.trim() === '') missing.push('title')
-      if (task.outcome.trim() === '') missing.push('outcome')
-      if (task.owner.trim() === '') missing.push('owner')
+      const gaps = store.handoffGaps(task)
       store.appendNote(
         task.id,
         ACTOR,
-        `In intake: missing ${missing.join(', ') || 'required fields'}. Revise the task to make it dispatchable.`
+        gaps.length
+          ? `In intake: ${describeGaps(gaps)}. ${gaps[0]!.resolver} can resolve it. Next: ${gaps[0]!.nextAction}`
+          : `In intake: the handoff is complete; release it with 'maop task revise ${task.id}'.`
       )
     }
 
     // c. route 'tasked' work per the routing table
     for (const task of store.listTasks({ state: 'tasked' })) {
+      // A planned parent whose child can no longer finish would wait forever:
+      // say so, whichever way it closes.
+      if (task.closing) {
+        const dead = task.deps
+          .map((d) => store.getTask(d))
+          .find((d) => d && (d.state === 'failed' || d.state === 'canceled' || d.state === 'superseded'))
+        if (dead) {
+          store.transition(task.id, ['tasked'], 'blocked', ACTOR, {
+            blockedReason:
+              dead.parentId === task.id
+                ? `Child '${dead.title}' is ${dead.state} and can no longer finish: replace it under a new key, or omit it, with maop task replan ${task.id}`
+                : `Dependency '${dead.title}' is ${dead.state} and can no longer finish: revise this task's deps (maop task revise ${task.id})`,
+            data: { reason: 'child_cannot_finish', childId: dead.id },
+          })
+          continue
+        }
+      }
+      // An assemble parent has no role by design: MAOP closes it once every
+      // child is verified, and it is never sent back to planning by routing.
+      if (task.closing === 'assemble') {
+        if (store.depsSatisfied(task)) store.assembleParent(task.id, ACTOR)
+        continue
+      }
       const role = task.role ? this.catalog.getRole(task.role) : undefined
       // Deps gate only the tasked→ready path: a task without a valid role goes
       // to planning immediately — the planner can plan while deps run.

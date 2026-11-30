@@ -1,10 +1,11 @@
 import { randomBytes } from 'node:crypto'
 import { installSkillsIntoWorkspace, type Catalog } from '@maop/catalog'
-import { PLANNER_ROLE, type MaopConfig, type Store, type WorkerOutcome } from '@maop/core'
+import { PLANNER_ROLE, type Delivery, type MaopConfig, type Store, type Task, type WorkerOutcome } from '@maop/core'
 import { buildPrompt, buildSystemPromptAppend, type PromptExtras } from './prompt.ts'
 import { createRunner, type Runner, type RunnerKind } from './runners/index.ts'
 import type { RunContext, RunResult } from './runners/types.ts'
-import { prepareWorkspace } from './workspace.ts'
+import { checkOutcome } from './plan-check.ts'
+import { prepareVerifyWorkspace, prepareWorkspace } from './workspace.ts'
 
 /**
  * Headroom past the role's timeoutMs plus the runner's declared overheadMs
@@ -19,15 +20,59 @@ export const BACKSTOP_GRACE_MS = 30_000
  */
 export const WORKER_HEARTBEAT_MS = 10_000
 
+/** Cap on ALL dependency content in one handoff prompt. */
+const DEP_TOTAL_MAX_CHARS = 60_000
+
 /** Cap on each dependency's inline artifact content in a handoff prompt. */
 const DEP_CONTENT_MAX_CHARS = 12_000
 
 /** A dependency's inline deliverable: dependents run in other workspaces and cannot read it any other way. */
-function inlineContent(content: string | undefined): string {
+function inlineContent(content: string | undefined, indent = '  '): string {
   if (!content) return ''
   const body =
     content.length > DEP_CONTENT_MAX_CHARS ? `${content.slice(0, DEP_CONTENT_MAX_CHARS)}\n[truncated]` : content
-  return '\n  Delivered content:\n' + body.split('\n').map((l) => '    ' + l).join('\n')
+  return `\n${indent}Delivered content:\n` + body.split('\n').map((l) => `${indent}  ` + l).join('\n')
+}
+
+/**
+ * One entry per dependency: its title, state, the summary of its latest
+ * delivery, and that delivery's inline content, since a dependent runs in
+ * its own workspace and cannot read the content any other way. An ASSEMBLED
+ * dependency (a planned parent closed by MAOP) carries links instead of
+ * content, so each linked part's exact verified version is shown too, down
+ * nested assemblies.
+ */
+export function dependencySummaries(store: Store, task: Task): string[] {
+  const parts = (delivery: Delivery | undefined, indent: string, seen: Set<string>): string => {
+    if (!delivery) return ''
+    let out = inlineContent(delivery.artifact.content, indent)
+    for (const l of delivery.artifact.links ?? []) {
+      if (seen.has(l.deliveryId)) continue
+      seen.add(l.deliveryId)
+      out += `\n${indent}Verified part "${l.title}" (${l.taskId}, delivery ${l.deliveryId}): ${l.summary}`
+      // an assembled delivery already carries its parts' content; older ones only link it
+      if (!delivery.artifact.content) out += parts(store.getDelivery(l.deliveryId), indent + '  ', seen)
+    }
+    return out
+  }
+  const summarize = (depId: string): string => {
+    const dep = store.getTask(depId)
+    if (!dep) return `- ${depId}: (task record missing)`
+    const delivery = store.latestDelivery(depId)
+    const line = `- ${dep.id} "${dep.title}" [${dep.state}] — ${delivery ? delivery.artifact.summary : 'no delivery recorded'}`
+    return line + parts(delivery, '  ', new Set())
+  }
+  let budget = DEP_TOTAL_MAX_CHARS
+  return task.deps.map((depId) => {
+    const entry = summarize(depId)
+    if (entry.length <= budget) {
+      budget -= entry.length
+      return entry
+    }
+    const kept = entry.slice(0, Math.max(0, budget))
+    budget = 0
+    return `${kept}\n  [dependency content truncated: the ${DEP_TOTAL_MAX_CHARS}-character budget for dependencies in one prompt is used up]`
+  })
 }
 
 /** Largest delay Node's setTimeout honors; anything above is clamped to 1 ms. */
@@ -237,7 +282,14 @@ export class Worker {
       let releaseReason: string | null = null
       let sessionId: string | undefined
       try {
-        const workspaceDir = await prepareWorkspace(task, this.config)
+        // A code delivery is verified in a clean checkout at its recorded commit,
+        // never the branch tip; setup fails (and the attempt retries) when that
+        // commit is unavailable. Inline text is verified from the stored content.
+        const verifying = claim.step === 'verify' ? this.store.latestDelivery(task.id) : undefined
+        const workspaceDir =
+          verifying?.artifact.kind === 'git'
+            ? await prepareVerifyWorkspace(task, verifying, this.config)
+            : await prepareWorkspace(task, this.config)
 
         try {
           await installSkillsIntoWorkspace(role.config, this.config.catalogDir, workspaceDir)
@@ -247,25 +299,33 @@ export class Worker {
         }
 
           const extras: PromptExtras = {}
-        const depSummaries: string[] = []
-        for (const depId of task.deps) {
-          const dep = this.store.getTask(depId)
-          if (!dep) {
-            depSummaries.push(`- ${depId}: (task record missing)`)
-            continue
-          }
-          const delivery = this.store.latestDelivery(depId)
-          const line = `- ${dep.id} "${dep.title}" [${dep.state}] — ${delivery ? delivery.artifact.summary : 'no delivery recorded'}`
-          depSummaries.push(line + inlineContent(delivery?.artifact.content))
-        }
+        const depSummaries = dependencySummaries(this.store, task)
         if (depSummaries.length) extras.depSummaries = depSummaries
         if (claim.step === 'execute' && claim.role === PLANNER_ROLE) {
+          const planning = this.config.planning ?? { maxDepth: 3, maxTasksPerIntake: 40, maxPlanningRounds: 3 }
+          extras.planningBudget = {
+            depth: this.store.depthOf(task),
+            maxDepth: planning.maxDepth,
+            tasksUsed: this.store.descendants(this.store.rootOf(task.id).id).length,
+            maxTasksPerIntake: planning.maxTasksPerIntake,
+          }
+          extras.planFeedback = this.store
+            .listEvents({ taskId: task.id, limit: 500 })
+            .filter((e) => e.type === 'note' && /^plan rejected|^outcome rejected/.test(String(e.data['text'])))
+            .map((e) => String(e.data['text']))
+            .slice(-3)
+          const stopped = this.store.listPlans(task.id).filter((p) => p.status === 'stopped' && p.revision === task.revision).at(-1)
+          if (stopped?.stopReason) extras.planFeedback.push(stopped.stopReason)
+          extras.existingChildren = this.store
+            .listTasks({ parentId: task.id, limit: 2000 })
+            .map((c) => ({ key: c.planKey ?? c.title, title: c.title, state: c.state }))
           extras.availableRoles = this.catalog
             .listRoles()
             .filter((r) => r.config.name !== PLANNER_ROLE)
             .map((r) => ({ name: r.config.name, description: r.config.description }))
         }
         if (claim.step === 'verify') {
+          extras.isParent = this.store.listTasks({ parentId: task.id, limit: 1 }).length > 0
           extras.deliveryToVerify = this.store.latestDelivery(task.id)
         }
         if (claim.attempt > 1) {
@@ -325,6 +385,13 @@ export class Worker {
         return true
       }
 
+      // An outcome the store would refuse becomes a failed outcome naming why
+      // (retried now, not after the lease runs out); plans name catalog roles.
+      outcome = checkOutcome(outcome, this.catalog, claim.role === PLANNER_ROLE && claim.step === 'execute')
+      if (outcome.status === 'failed' && outcome.notes?.startsWith('outcome rejected:')) {
+        this.store.appendNote(task.id, this.agentId, outcome.notes)
+      }
+
       // Provenance fallback: even if the runner forgot to tag usage, the run
       // row still says which runner produced it (runner-set fields win).
       outcome.usage = { runner: this.runnerKind, ...outcome.usage }
@@ -356,7 +423,7 @@ export class Worker {
     const attempts = 3
     for (let i = 1; ; i += 1) {
       try {
-        return this.store.completeStep(token, outcome, this.agentId)
+        return this.store.completeStep(token, outcome, this.agentId, { planning: this.config.planning })
       } catch (err) {
         if (i >= attempts) throw err
         this.log(`completeStep attempt ${i}/${attempts} threw (${String(err)}) — retrying`)

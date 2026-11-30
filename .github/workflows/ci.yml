@@ -34,6 +34,7 @@ jobs:
           node --check packages/dashboard/public/ui.js
           node --check packages/dashboard/public/decisions.js
           node --check packages/dashboard/public/prd.js
+          node --check packages/dashboard/public/result.js
 
       - name: End-to-end demo
         run: npm run maop --silent -- demo

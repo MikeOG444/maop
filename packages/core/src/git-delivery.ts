@@ -46,6 +46,8 @@ export const RESULT_ACTION = {
   REMOTE: 'maop.remote',
 } as const
 export const RESULT_ACTION_KINDS: readonly string[] = Object.values(RESULT_ACTION)
+/** Automatic re-publication after a failed attempt: 1 min, doubling, capped at 1 h, at most 10 attempts. */
+export const PUBLISH_RETRY = { firstDelayMs: 60_000, maxDelayMs: 60 * 60_000, maxAttempts: 10 } as const
 export type OwnerResultAction = 'merge' | 'push' | 'remote'
 
 /** The commit (and branch, when known) a tree's code work starts from. */
@@ -440,17 +442,69 @@ export class GitDeliveries {
     return verified && commit ? { root, project, verified, commit } : null
   }
 
-  /** Verified root results not yet handed to publication (the outbox dedupes by key). */
-  publishCandidates(): PublishCandidate[] {
+  /**
+   * Verified root results due for (another) publication attempt: never
+   * attempted, or whose latest attempt failed and whose backoff has elapsed
+   * (the outbox dedupes by key).
+   */
+  publishCandidates(now = Date.now()): PublishCandidate[] {
     const out: PublishCandidate[] = []
     for (const root of this.store.listTasks({ rootsOnly: true, state: ['verified', 'presented', 'done'], newestFirst: true, limit: 2000 })) {
       const r = this.rootResult(root.id)
       if (!r) continue
-      const key = `publish:${root.id}:${r.commit}`
-      if (this.store.getExternalActionByKey(key)) continue
-      out.push({ ...r, key })
+      const key = this.publishKey(root.id, r.commit, { now })
+      if (key) out.push({ ...r, key })
     }
     return out
+  }
+
+  /** Every publication attempt of a root's result commit, first attempt first (`publish:<root>:<commit>`, then `#2`, `#3`, …). */
+  publishAttempts(rootId: string, commit: string): ExternalAction[] {
+    const base = `publish:${rootId}:${commit}`
+    const n = (k: string) => (k === base ? 1 : Number(k.slice(base.length + 1)))
+    return (
+      this.store.db
+        .prepare(`SELECT idempotency_key FROM external_actions WHERE task_id = ? AND kind = ?`)
+        .all(rootId, RESULT_ACTION.PUBLISH) as { idempotency_key: string }[]
+    )
+      .map((r) => r.idempotency_key)
+      .filter((k) => k === base || (k.startsWith(`${base}#`) && Number.isInteger(n(k))))
+      .sort((a, b) => n(a) - n(b))
+      .map((k) => this.store.getExternalActionByKey(k)!)
+      .filter(Boolean)
+  }
+
+  /**
+   * When the next automatic publication attempt is due after `attempts`
+   * (the latest one failed): 1 minute after the first failure, doubling, at
+   * most an hour apart; null once PUBLISH_RETRY.maxAttempts have failed (the
+   * owner can still retry).
+   */
+  nextPublishAt(attempts: ExternalAction[]): string | null {
+    const latest = attempts.at(-1)
+    if (!latest || latest.status !== 'failed' || attempts.length >= PUBLISH_RETRY.maxAttempts) return null
+    const delay = Math.min(PUBLISH_RETRY.firstDelayMs * 2 ** (attempts.length - 1), PUBLISH_RETRY.maxDelayMs)
+    return new Date(Date.parse(latest.updatedAt) + delay).toISOString()
+  }
+
+  /**
+   * The key to enqueue a publication attempt under now, or null when none is
+   * due: the base key when never attempted; `<base>#<n+1>` when the latest of
+   * n attempts failed and its backoff elapsed (`force`, the owner's retry:
+   * right away, past the automatic limit). Null while an attempt is pending,
+   * running or succeeded.
+   */
+  publishKey(rootId: string, commit: string, opts: { now?: number; force?: boolean } = {}): string | null {
+    const base = `publish:${rootId}:${commit}`
+    const attempts = this.publishAttempts(rootId, commit)
+    const latest = attempts.at(-1)
+    if (!latest) return base
+    if (latest.status !== 'failed' || attempts.some((a) => a.status === 'succeeded')) return null
+    if (!opts.force) {
+      const due = this.nextPublishAt(attempts)
+      if (!due || Date.parse(due) > (opts.now ?? Date.now())) return null
+    }
+    return `${base}#${attempts.length + 1}`
   }
 
   /** Result actions recorded for a root, oldest first. */
@@ -464,10 +518,10 @@ export class GitDeliveries {
     return ids.map((k) => this.store.getExternalActionByKey(k)!).filter(Boolean)
   }
 
-  /** The succeeded publication of a root's current result, if any. */
+  /** The publication of a root's result commit: the succeeded attempt if any, else the latest attempt, else null. */
   publication(rootId: string, commit: string): ExternalAction | null {
-    const a = this.store.getExternalActionByKey(`publish:${rootId}:${commit}`)
-    return a ?? null
+    const attempts = this.publishAttempts(rootId, commit)
+    return attempts.find((a) => a.status === 'succeeded') ?? attempts.at(-1) ?? null
   }
 
   /**

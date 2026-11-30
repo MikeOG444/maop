@@ -30,6 +30,7 @@ import {
   type ExternalAction,
   type IntegrationPlan,
   type MaopConfig,
+  type PublishCandidate,
   type Store,
   type Task,
 } from '@maop/core'
@@ -76,6 +77,8 @@ export interface ResultView {
   /** The branch the result lives on in MAOP's hub (task/… or maop/integrate/…). */
   hubBranch: string | null
   published: { branch: string; commit: string; at: string } | null
+  /** The publication of the verified result: latest attempt, how many, why the last failed, when MAOP tries again (null: it does not). */
+  publication: { status: string; attempts: number; error: string | null; nextRetryAt: string | null } | null
   delivery: { id: string; summary: string; attempt: number; links: { taskId: string; title: string; deliveryId: string; summary: string }[] } | null
   verification: {
     id: string
@@ -91,7 +94,7 @@ export interface ResultView {
   remotes: { name: string; url: string }[]
   conflict: { decisionId: string | null; children: { taskId: string; title: string }[]; files: string[]; reason: string } | null
   actions: { id: string; kind: string; status: string; key: string; result: unknown; createdAt: string; updatedAt: string }[]
-  commands: { switch: string | null; diff: string | null; log: string | null; open: string | null; merge: string | null; push: string | null }
+  commands: { switch: string | null; diff: string | null; log: string | null; open: string | null; merge: string | null; push: string | null; publish: string | null }
 }
 
 /** Single-quote a shell argument when it needs it. */
@@ -136,24 +139,47 @@ export class ProjectDelivery {
           this.noteOnce(plan.parent.id, `integrate:${plan.key}`, `Integration could not run: ${String(err).slice(0, 600)}. It is retried on the next pass.`)
         }
       }
-      for (const c of this.store.git.publishCandidates()) {
-        this.store.enqueueExternalAction({
-          kind: RESULT_ACTION.PUBLISH,
-          idempotencyKey: c.key,
-          taskId: c.root.id,
-          payload: {
-            action: 'publish',
-            projectId: c.project.id,
-            repo: c.project.path,
-            commit: c.commit,
-            branch: resultBranchName(c.root),
-            rootId: c.root.id,
-            deliveryId: c.verified.delivery.id,
-            verificationId: c.verified.verification.id,
-          },
-        })
-      }
+      for (const c of this.store.git.publishCandidates()) this.enqueuePublish(c, c.key)
       await this.drainActions()
+    })
+  }
+
+  private enqueuePublish(c: Omit<PublishCandidate, 'key'>, key: string): ExternalAction | null {
+    return this.store.enqueueExternalAction({
+      kind: RESULT_ACTION.PUBLISH,
+      idempotencyKey: key,
+      taskId: c.root.id,
+      payload: {
+        action: 'publish',
+        projectId: c.project.id,
+        repo: c.project.path,
+        commit: c.commit,
+        branch: resultBranchName(c.root),
+        rootId: c.root.id,
+        deliveryId: c.verified.delivery.id,
+        verificationId: c.verified.verification.id,
+      },
+    })
+  }
+
+  /**
+   * The owner asks to publish a verified result again after a failed
+   * attempt: enqueued right away (past the automatic backoff and attempt
+   * limit) and dispatched. A publication that is pending, running or done is
+   * returned as is (`reused`).
+   */
+  retryPublish(prdId: string, by: string): Promise<{ action: ExternalAction; reused: boolean }> {
+    return this.serial(async () => {
+      const root = this.root(prdId)
+      if (!this.store.git.repoProject(root)?.path) throw new ResultActionError(`${root.title} belongs to a project without a repository; its results are inline text`)
+      const result = this.store.git.rootResult(root.id)
+      if (!result) throw new ResultActionError(`${root.title} has no verified code result yet`)
+      const key = this.store.git.publishKey(root.id, result.commit, { force: true })
+      if (!key) return { action: this.store.git.publication(root.id, result.commit)!, reused: true }
+      this.store.appendNote(root.id, by, `Asked to publish the verified result again (${key.split('#')[1] ? `attempt ${key.split('#')[1]}` : 'first attempt'}).`)
+      this.enqueuePublish(result, key)
+      await this.drainActions()
+      return { action: this.store.getExternalActionByKey(key)!, reused: false }
     })
   }
 
@@ -307,6 +333,10 @@ export class ProjectDelivery {
         if (!result) throw new ResultActionError(`${root.title} has no verified code result yet`)
         const pub = this.store.git.publication(root.id, result.commit)
         const published = pub?.status === 'succeeded' ? (pub.result as { branch: string }) : null
+        if (!published && pub?.status === 'failed') {
+          const why = (pub.result as { error?: string; refused?: string } | null)?.error ?? (pub.result as { refused?: string } | null)?.refused ?? 'see maop events'
+          throw new ResultActionError(`publishing the verified result of ${root.title} to ${repo} failed (${why}); retry it first: maop result ${root.id} publish`)
+        }
         if (!published) throw new ResultActionError(`the verified result of ${root.title} is not published to ${repo} yet; it is published automatically within a few seconds of verification`)
         if (kind === 'merge') {
           const base = result.verified.delivery.artifact.base ?? this.store.git.base(root.id) ?? null
@@ -374,6 +404,7 @@ export class ProjectDelivery {
       commit: null,
       hubBranch: null,
       published: null,
+      publication: null,
       delivery: null,
       verification: null,
       checks: [],
@@ -382,7 +413,7 @@ export class ProjectDelivery {
       remotes: [],
       conflict: null,
       actions: [],
-      commands: { switch: null, diff: null, log: null, open: null, merge: null, push: null },
+      commands: { switch: null, diff: null, log: null, open: null, merge: null, push: null, publish: null },
     }
     if (!repoProject?.path) {
       view.status = 'inline'
@@ -409,7 +440,17 @@ export class ProjectDelivery {
     if (verified) {
       const v = verified.verified.verification
       view.verification = { id: v.id, verdict: v.verdict, by: v.createdBy, at: v.createdAt, evidence: v.evidence, criteria: v.criteria }
+      const attempts = this.store.git.publishAttempts(root.id, verified.commit)
       const pub = this.store.git.publication(root.id, verified.commit)
+      if (pub) {
+        const r = (pub.result ?? null) as { error?: string; refused?: string } | null
+        view.publication = {
+          status: pub.status,
+          attempts: attempts.length,
+          error: pub.status === 'failed' ? (r?.error ?? r?.refused ?? 'unknown error') : null,
+          nextRetryAt: pub.status === 'failed' ? this.store.git.nextPublishAt(attempts) : null,
+        }
+      }
       if (pub?.status === 'succeeded') {
         const r = pub.result as { branch: string; commit: string }
         view.published = { branch: r.branch, commit: r.commit, at: pub.updatedAt }
@@ -417,10 +458,15 @@ export class ProjectDelivery {
         view.message = `Verified and published to ${repo} as ${r.branch}. Your working tree and current branch were not touched.`
       } else {
         view.status = 'verified'
-        view.message =
-          pub?.status === 'failed'
-            ? `Verified, but publishing to ${repo} failed: ${(pub.result as { error?: string; refused?: string } | null)?.error ?? 'see the actions below'}`
-            : `Verified; publishing to ${repo} as ${resultBranchName(root)}.`
+        if (pub?.status === 'failed') {
+          const next = view.publication!.nextRetryAt
+          view.message =
+            `Verified, but publishing to ${repo} failed (attempt ${attempts.length}): ${view.publication!.error}. ` +
+            `${next ? `MAOP retries automatically at ${next}; ` : 'MAOP stopped retrying automatically; '}retry now with maop result ${root.id} publish.`
+          view.commands.publish = `maop result ${root.id} publish`
+        } else {
+          view.message = `Verified; publishing to ${repo} as ${resultBranchName(root)}.`
+        }
       }
     } else if (root.state === 'blocked' && root.blockedReason?.startsWith(INTEGRATION_CONFLICT)) {
       view.status = 'conflict'

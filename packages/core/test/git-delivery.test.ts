@@ -103,4 +103,41 @@ describe('fenced integration records', () => {
     const retry = store.git.requestOwnerAction({ rootId: t.id, kind: 'merge', keyBase: 'merge:k', payload: { a: 1 }, title: 't', description: 'd', by: 'human:mike' })
     expect([retry.reused, retry.action.idempotencyKey]).toEqual([false, 'merge:k#2'])
   })
+
+  it('a failed publication is attempted again with backoff (1 min, doubling, capped at 1 h, 10 attempts); the owner can force it', () => {
+    const t = store.createTask(fullSpec(), 'human:mike')
+    const commit = 'c'.repeat(40)
+    const base = `publish:${t.id}:${commit}`
+    const fail = (key: string, at: string) => {
+      store.enqueueExternalAction({ kind: 'maop.publish', payload: {}, idempotencyKey: key, taskId: t.id })
+      store.claimNextExternalAction(['maop.publish'])
+      store.resolveExternalAction(store.getExternalActionByKey(key)!.id, 'failed', { error: 'disk full' })
+      store.db.prepare(`UPDATE external_actions SET updated_at = ? WHERE idempotency_key = ?`).run(at, key)
+    }
+    const T0 = Date.parse('2026-11-29T00:00:00.000Z')
+    expect(store.git.publishKey(t.id, commit)).toBe(base) // never attempted
+    fail(base, new Date(T0).toISOString())
+    expect(store.git.publishKey(t.id, commit, { now: T0 + 59_000 })).toBeNull() // backing off
+    expect(store.git.publishKey(t.id, commit, { now: T0 + 60_000 })).toBe(`${base}#2`)
+    expect(store.git.publishKey(t.id, commit, { now: T0, force: true })).toBe(`${base}#2`) // the owner's retry: now
+    fail(`${base}#2`, new Date(T0).toISOString())
+    expect(store.git.nextPublishAt(store.git.publishAttempts(t.id, commit))).toBe(new Date(T0 + 120_000).toISOString())
+    for (let n = 3; n <= 10; n++) fail(`${base}#${n}`, new Date(T0).toISOString())
+    const attempts = store.git.publishAttempts(t.id, commit)
+    expect(attempts.map((a) => a.idempotencyKey).slice(0, 3)).toEqual([base, `${base}#2`, `${base}#3`]) // numeric order, not lexical
+    expect(attempts.at(-1)!.idempotencyKey).toBe(`${base}#10`)
+    expect(store.git.nextPublishAt(attempts)).toBeNull() // 10 attempts: automatic retries stop
+    expect(store.git.publishKey(t.id, commit, { now: T0 + 86_400_000 })).toBeNull()
+    expect(store.git.publishKey(t.id, commit, { force: true })).toBe(`${base}#11`) // the owner can still retry
+    expect(store.git.publication(t.id, commit)!.idempotencyKey).toBe(`${base}#10`) // the latest attempt
+  })
+
+  it('the backoff is capped at an hour', () => {
+    const t = store.createTask(fullSpec(), 'human:mike')
+    const at = '2026-11-29T00:00:00.000Z'
+    const fake = (n: number) => ({ status: 'failed', updatedAt: at, idempotencyKey: `k#${n}` }) as never
+    const attempts = Array.from({ length: 9 }, (_, i) => fake(i + 1)) // 8 doublings would be 128 min
+    expect(store.git.nextPublishAt(attempts)).toBe(new Date(Date.parse(at) + 3_600_000).toISOString())
+    expect(t.id).toBeTruthy()
+  })
 })

@@ -365,6 +365,65 @@ describe('a merge conflict keeps the parent open and asks the owner', () => {
   })
 })
 
+describe('a failed publication', () => {
+  it('is retried with backoff, shows why in the result view, and the owner can retry it now', async () => {
+    const project = await start('create', join(dir, 'pub-fail'))
+    const root = store.createTask(
+      {
+        project: project.id,
+        title: 'Solo change',
+        outcome: 'one file',
+        owner: 'human:mike',
+        role: 'implementer',
+        acceptanceCriteria: ['the file exists'],
+        deliverable: 'A commit',
+        scope: { notes: 'root only', mock: { commit: { files: { 'solo.txt': 'solo\n' } } } },
+      },
+      'human:mike'
+    )
+    await drive(() => state(root.id) === 'done' && store.git.publication(root.id, store.git.rootResult(root.id)?.commit ?? '')?.status === 'succeeded')
+    const commit = store.git.rootResult(root.id)!.commit
+    const first = store.git.publication(root.id, commit)!
+    const branch = (first.result as { branch: string }).branch
+    // pretend the first attempt failed just now (and its branch never appeared)
+    git(project.path!, 'branch', '-D', branch)
+    store.db.prepare(`UPDATE external_actions SET status = 'failed', result = ?, updated_at = ? WHERE id = ?`).run(JSON.stringify({ error: 'disk full' }), new Date().toISOString(), first.id)
+
+    let view = await orch.delivery.result(root.id)
+    expect(view.status).toBe('verified')
+    expect(view.message).toMatch(/publishing to .* failed \(attempt 1\): disk full\. MAOP retries automatically at .*; retry now with maop result t_\w+ publish\./)
+    expect(view.publication).toMatchObject({ status: 'failed', attempts: 1, error: 'disk full' })
+    expect(view.commands.publish).toBe(`maop result ${root.id} publish`)
+
+    // not yet due: nothing is enqueued, merge/push explain the failure
+    await orch.delivery.tick()
+    expect(store.git.publishAttempts(root.id, commit)).toHaveLength(1)
+    await expect(orch.delivery.request(root.id, 'merge', 'human:mike')).rejects.toThrow(/failed \(disk full\); retry it first: maop result .* publish/)
+
+    // the backoff elapsed: the next pass publishes under #2
+    store.db.prepare(`UPDATE external_actions SET updated_at = ? WHERE id = ?`).run(new Date(Date.now() - 61_000).toISOString(), first.id)
+    await orch.delivery.tick()
+    const second = store.git.publication(root.id, commit)!
+    expect([second.idempotencyKey, second.status]).toEqual([`publish:${root.id}:${commit}#2`, 'succeeded'])
+    expect(git(project.path!, 'rev-parse', branch)).toBe(commit)
+    expect((await orch.delivery.result(root.id)).status).toBe('published')
+
+    // the owner's retry after another failure: right away, through the API
+    git(project.path!, 'branch', '-D', branch)
+    store.db.prepare(`UPDATE external_actions SET status = 'failed', result = ?, updated_at = ? WHERE id = ?`).run(JSON.stringify({ error: 'again' }), new Date().toISOString(), second.id)
+    const app = createApp({ config, store, catalog, delivery: orch.delivery })
+    const res = await app.request(`/api/prds/${root.id}/result/publish`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ by: 'human:mike' }) })
+    const body = (await res.json()) as Record<string, any>
+    expect(res.status).toBe(200)
+    expect([body.action.idempotencyKey, body.action.status, body.reused]).toEqual([`publish:${root.id}:${commit}#3`, 'succeeded', false])
+    expect(body.result.status).toBe('published')
+    // asking again once published is the same publication
+    view = await orch.delivery.result(root.id)
+    const again = await orch.delivery.retryPublish(root.id, 'human:mike')
+    expect([again.reused, again.action.id]).toEqual([true, body.action.id])
+  })
+})
+
 describe('explicit result actions', () => {
   it('merge refuses a dirty checkout, then fast-forwards a clean one; push explains a missing remote, then pushes', async () => {
     const repo = ownersRepo()

@@ -1,8 +1,8 @@
 // The PRD's code result on the PRD page: repository, published branch, base,
 // integrated commit, diff stat + diff, verification evidence, workspace and
 // ready-to-copy commands, plus the owner's explicit actions (merge, push, add
-// remote). Fed by GET /api/prds/:id/result; actions POST to
-// /api/prds/:id/result/<merge|push|remote>. prd.js paints the slot from the
+// remote, retry a failed publication). Fed by GET /api/prds/:id/result;
+// actions POST to /api/prds/:id/result/<merge|push|remote|publish>. prd.js paints the slot from the
 // cache on every refresh, then this module refreshes it in place.
 
 import { api, toast } from './api.js'
@@ -99,6 +99,14 @@ function viewHtml({ view: v, diff, open }) {
     copyRow('open', v.commands.open),
   ].join('')
   const canAct = v.status === 'published'
+  const pubFailed = v.publication?.status === 'failed'
+  const retry = pubFailed
+    ? `<div class="res-actions">
+        <button type="button" data-result-action="publish">Retry publish</button>
+        <span class="muted">Attempt ${esc(String(v.publication.attempts))} failed: ${esc(v.publication.error ?? 'unknown error')}.
+          ${v.publication.nextRetryAt ? `MAOP retries automatically at ${esc(new Date(v.publication.nextRetryAt).toLocaleString())}.` : 'MAOP stopped retrying automatically.'}</span>
+      </div>`
+    : ''
   const actions = canAct
     ? `<div class="res-actions">
         <button type="button" data-result-action="merge">Merge into ${esc(v.base?.branch ?? 'base')}</button>
@@ -117,7 +125,7 @@ function viewHtml({ view: v, diff, open }) {
     : ''
   return `${head}
     <div class="res-combined ${v.status === 'published' || v.status === 'verified' ? 'ok' : v.status === 'conflict' ? 'bad' : 'pending'}">${pill} ${esc(v.message)}</div>
-    ${conflict}${facts}${parts}${stat}${ver}${cmds}${actions}${log}`
+    ${conflict}${facts}${parts}${stat}${ver}${cmds}${retry}${actions}${log}`
 }
 
 function ver_(v) {

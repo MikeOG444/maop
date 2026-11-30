@@ -278,18 +278,22 @@ export function createApp(opts: ApiOptions): Hono {
     const id = c.req.param('id')
     const action = c.req.param('action')
     if (!store.getTask(id)) return c.json({ error: 'not found' }, 404)
-    if (action !== 'merge' && action !== 'push' && action !== 'remote') return c.json({ error: `unknown result action: ${action}` }, 404)
+    if (action !== 'merge' && action !== 'push' && action !== 'remote' && action !== 'publish') return c.json({ error: `unknown result action: ${action}` }, 404)
     const body = await readJsonObject(c)
     const strOpt = (v: unknown) => v === undefined || typeof v === 'string'
     if (!body || typeof body.by !== 'string' || body.by === '' || !strOpt(body.remote) || !strOpt(body.name) || !strOpt(body.url)) {
       return c.json({ error: 'body must be { by: string, remote?: string, name?: string, url?: string }' }, 400)
     }
     try {
-      const out = await delivery.request(id, action, body.by, {
-        remote: body.remote as string | undefined,
-        name: body.name as string | undefined,
-        url: body.url as string | undefined,
-      })
+      // publish: the owner retries a failed publication right away
+      const out =
+        action === 'publish'
+          ? await delivery.retryPublish(id, body.by)
+          : await delivery.request(id, action, body.by, {
+              remote: body.remote as string | undefined,
+              name: body.name as string | undefined,
+              url: body.url as string | undefined,
+            })
       return c.json({ ...out, result: await delivery.result(id) })
     } catch (err) {
       if (err instanceof ResultActionError) return c.json({ error: err.message }, err.status)

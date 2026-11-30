@@ -21,6 +21,8 @@ import {
 import type { Catalog } from '@maop/catalog'
 import type { WorkerPool } from './pool.ts'
 import { listPrds, prdProgress, ProgressContext } from './progress.ts'
+import { mountCleanupApi } from './api.cleanup.ts'
+import { archivedProjects, inView, RECENT_MS, scopeNeedsYou, scopeTasks, viewScope } from './history.ts'
 
 export interface ApiOptions {
   config: MaopConfig
@@ -205,11 +207,27 @@ export function createApp(opts: ApiOptions): Hono {
 
   // The Board in one read: every task with why it stands where it does, the
   // PRDs it belongs to, what needs the owner, and any pool problem.
+  // Active by default (history.ts): current work plus what finished in the
+  // last day, archived projects left out; ?history=1 shows everything.
   app.get('/api/board', (c) => {
     const ctx = progress()
+    const scope = viewScope((k) => c.req.query(k))
+    const archived = archivedProjects(store)
     // newest first under the cap, so recent work is never the part that drops off
-    const tasks = store.listTasks({ newestFirst: true, limit: 2000 }).map((t) => ({ ...t, status: ctx.explain(t), prd: ctx.prdOf(t) }))
-    return c.json({ tasks, prds: listPrds(ctx), needsYou: ctx.needsYou(), pool: ctx.poolProblem() })
+    const scoped = scopeTasks(store.listTasks({ newestFirst: true, limit: 2000 }), scope, archived)
+    const tasks = scoped.tasks.map((t) => ({ ...t, status: ctx.explain(t), prd: ctx.prdOf(t) }))
+    const prds = listPrds(ctx).filter((p) => {
+      const t = store.getTask(p.id)
+      return !t || inView(t, scope, archived)
+    })
+    return c.json({
+      tasks,
+      prds,
+      needsYou: scopeNeedsYou(store, ctx.needsYou(), scope, archived),
+      pool: ctx.poolProblem(),
+      scope: { history: scope.history, includeArchived: scope.includeArchived, recentMs: RECENT_MS },
+      hidden: scoped.hidden,
+    })
   })
 
   app.get('/api/prds', (c) => c.json(listPrds(progress())))
@@ -223,7 +241,7 @@ export function createApp(opts: ApiOptions): Hono {
     return c.json(prdProgress(progress(), store.rootOf(id).id))
   })
 
-  app.get('/api/attention', (c) => c.json(progress().needsYou()))
+  app.get('/api/attention', (c) => c.json(scopeNeedsYou(store, progress().needsYou(), viewScope((k) => c.req.query(k)))))
 
   app.get('/api/tasks/:id/cost', (c) => {
     const cost = store.taskCost(c.req.param('id'))
@@ -448,6 +466,10 @@ export function createApp(opts: ApiOptions): Hono {
       }
     })
   )
+
+  // -- cleanup, retention, storage (api.cleanup.ts) -----------------------------------
+
+  mountCleanupApi(app, { config: opts.config, store })
 
   // -- static dashboard (must stay last: catch-all) ----------------------------------
 

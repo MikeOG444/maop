@@ -327,7 +327,12 @@ export class WorkerPool {
     const online: Claimant[] = this.store
       .listWorkers()
       .filter((w) => w.status === 'online')
-      .map((w) => workerClaimant(w, this.config.allowSelfVerify))
+      .map((w) => {
+        const c = workerClaimant(w, this.config.allowSelfVerify)
+        // a worker that follows the registry serves whatever is active now,
+        // even if its row still lists the set from its previous poll
+        return w.meta['followsActiveProjects'] === true ? { ...c, projects: served } : c
+      })
     const probeDue = this.blockedKind === 'crash' && this.breaker.probeDue(Date.now())
     const plan = decidePoolAction(
       {
@@ -473,15 +478,14 @@ export class WorkerPool {
     // suffix preserves.
     const workerId = `pool-${this.counter}-${randomBytes(2).toString('hex')}`
     const roles = this.requestedRoles()
-    const served = this.servedProjects()
     const args = [
       join(this.repoRoot, 'packages', 'harness', 'src', 'main.ts'),
       '--id', workerId,
       '--roles', roles.join(','),
-      // explicit, so the child serves this pool's projects even when the
-      // orchestrator's config was overridden in memory (demos) or the file
-      // changed after the orchestrator loaded it: every active project
-      '--projects', (served.length ? served : [this.config.project]).join(','),
+      // every active project, re-read by the worker on each poll, so a project
+      // created or unarchived later is served without waiting for a respawn
+      // and an archived one is dropped
+      '--projects', '@active',
       '--runner', this.config.pool.runner,
       '--poll', String(this.config.pool.pollMs),
       '--idle-exit', String(this.config.pool.idleStopMs),

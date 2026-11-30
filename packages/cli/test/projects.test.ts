@@ -118,7 +118,7 @@ describe('maop projects', () => {
     withStore((s) => s.createTask({ title: 'open work', project: 'default' }))
     const refused = await run('projects', 'archive', 'default')
     expect(refused.code).toBe(1)
-    expect(refused.out).toMatch(/pool stops serving it/)
+    expect(refused.out).not.toMatch(/pool stops serving it/) // the refusal is the answer; no will-do preview first
     expect(refused.err).toMatch(/1 unfinished task/)
     withStore((s) => s.cancelTask(s.listTasks()[0]!.id, 'human:t', 'done with it'))
     expect((await run('projects', 'default', 'default')).code).toBe(0)

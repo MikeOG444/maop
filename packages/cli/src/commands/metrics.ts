@@ -10,7 +10,7 @@ Usage: maop metrics [--project id] [--prd id] [--range 24h|7d|30d|all] [--from I
 Options:
   --project id   Scope to one project (breakdown: its PRDs + tasks outside any PRD)
   --prd id       Scope to one PRD root task (breakdown: the PRD's own task + each direct child subtree)
-  --range R      24h, 7d, 30d or all, ending now (default 7d)
+  --range R      24h, 7d, 30d, all, or any <N>d/<N>h/<N>m, ending now (default 7d)
   --from ISO     Range start, inclusive (instead of --range)
   --to ISO       Range end, exclusive (default: now / unbounded)
   --json         Print the same object GET /api/metrics/scoped returns
@@ -41,11 +41,17 @@ function states(t: MetricsTotals): string {
 export function resolveRange(opts: { range?: string; from?: string; to?: string }, now = Date.now()): { from?: string; to?: string } {
   if (opts.range && (opts.from || opts.to)) throw new CliError('use either --range or --from/--to, not both')
   if (opts.from || opts.to) return { from: opts.from, to: opts.to }
+  // any <N>d / <N>h / <N>m ending now, the same form cleanup's --older-than takes
+  const m = opts.range ? /^(\d+)([dhm])$/.exec(opts.range) : null
+  if (m && !(opts.range! in RANGE_PRESETS)) {
+    const unit = m[2] === 'd' ? 86_400_000 : m[2] === 'h' ? 3_600_000 : 60_000
+    return { from: new Date(now - Number(m[1]) * unit).toISOString() }
+  }
   try {
     const r = presetRange(opts.range ?? '7d', now)
     return { from: r.from ?? undefined, to: r.to ?? undefined }
   } catch (err) {
-    if (err instanceof MetricsInputError) throw new CliError(`--range expects ${Object.keys(RANGE_PRESETS).join('|')}, got '${opts.range}'`)
+    if (err instanceof MetricsInputError) throw new CliError(`--range expects ${Object.keys(RANGE_PRESETS).join('|')} or <N>d / <N>h / <N>m, got '${opts.range}'`)
     throw err
   }
 }

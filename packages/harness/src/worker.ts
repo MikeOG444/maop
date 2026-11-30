@@ -157,6 +157,13 @@ export interface WorkerOptions {
    * bounded by the set). Default: [config.project].
    */
   projects?: string[]
+  /**
+   * Serve every active (non-archived) registered project, re-read from the
+   * registry on each poll, instead of a fixed list: a project created or
+   * unarchived after the worker started is served at once, and an archived
+   * one is dropped. Pool workers run this way (`--projects @active`).
+   */
+  followActiveProjects?: boolean
 }
 
 /**
@@ -177,7 +184,9 @@ export class Worker {
   private readonly requestedRoles: string[]
   private readonly leaseMs: number
   private readonly idleExitMs: number | undefined
-  private readonly projects: string[]
+  private projects: string[]
+  private readonly followActiveProjects: boolean
+  private registeredProjects = ''
   private readonly runner: Runner
   private readonly warnedMissingRoles = new Set<string>()
 
@@ -199,6 +208,44 @@ export class Worker {
     this.idleExitMs = opts.idleExitMs
     const projects = [...new Set((opts.projects ?? []).map((p) => p.trim()).filter(Boolean))]
     this.projects = projects.length ? projects : [opts.config.project]
+    this.followActiveProjects = opts.followActiveProjects ?? false
+    if (this.followActiveProjects) this.projects = this.activeProjects()
+  }
+
+  private activeProjects(): string[] {
+    return this.store.projects.list().map((p) => p.id)
+  }
+
+  /** Register (or refresh) this worker's row with its current project set. */
+  private register(): void {
+    const roleVersions: Record<string, string> = {}
+    for (const role of this.eligibleRoles()) {
+      const pinned = this.catalog.getRole(role)
+      if (pinned) roleVersions[role] = pinned.version
+    }
+    this.store.upsertWorker({
+      id: this.agentId,
+      name: this.name,
+      roles: this.requestedRoles,
+      runner: this.runnerKind,
+      // followsActiveProjects tells the pool this worker re-reads the registry each poll
+      meta: { roleVersions, ...(this.followActiveProjects ? { followsActiveProjects: true } : {}) },
+      // project-membership guard (authority.md §3.3): registering the served
+      // project(s) bounds every later claim by this agentId to that set
+      projects: this.projects,
+    })
+    this.registeredProjects = this.projects.join(',')
+  }
+
+  /** In follow mode, pick up registry changes and re-register when the set moved. */
+  private refreshProjects(): void {
+    if (!this.followActiveProjects) return
+    this.projects = this.activeProjects()
+    const key = this.projects.join(',')
+    if (key !== this.registeredProjects) {
+      this.log(`now serving projects: ${key || '(none)'}`)
+      this.register()
+    }
   }
 
   /** Roles we can actually serve right now: requested ∩ catalog (planner always eligible). */
@@ -222,6 +269,9 @@ export class Worker {
   async tick(): Promise<boolean> {
     const roles = this.eligibleRoles()
     if (roles.length === 0) return false
+    this.refreshProjects()
+    // no active project to serve: an empty registered set would otherwise mean "unrestricted"
+    if (this.projects.length === 0) return false
 
     const roleVersions: Record<string, string> = {}
     for (const role of roles) {
@@ -488,21 +538,7 @@ export class Worker {
   async run(): Promise<void> {
     // Registered so the pool can judge this worker with the same claim-time
     // rules claimNext applies (packages/core/src/eligibility.ts).
-    const roleVersions: Record<string, string> = {}
-    for (const role of this.eligibleRoles()) {
-      const pinned = this.catalog.getRole(role)
-      if (pinned) roleVersions[role] = pinned.version
-    }
-    this.store.upsertWorker({
-      id: this.agentId,
-      name: this.name,
-      roles: this.requestedRoles,
-      runner: this.runnerKind,
-      meta: { roleVersions },
-      // project-membership guard (authority.md §3.3): registering the served
-      // project(s) bounds every later claim by this agentId to that set
-      projects: this.projects,
-    })
+    this.register()
 
     // Graceful shutdown: the first SIGTERM/SIGINT only sets the stopping flag
     // — no new claims; a run in progress finishes and completes its fenced

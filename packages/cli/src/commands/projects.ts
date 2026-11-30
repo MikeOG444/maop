@@ -104,7 +104,7 @@ function printPreview(p: { path: string | null; actions: string[]; warnings: str
 
 async function list(argv: string[]): Promise<number> {
   const args = parseArgs(argv, FLAGS, 'projects list')
-  return withContext(async ({ store }) => {
+  return withContext(async ({ store, config }) => {
     const views = await describeProjects(store.projects, { includeArchived: args.bool('all') })
     const folder = projectsFolder(store.projects)
     const defaultId = store.projects.getSetting(SETTING.DEFAULT_PROJECT)
@@ -129,7 +129,7 @@ async function list(argv: string[]): Promise<number> {
     )
     console.log('')
     console.log(field('Folder', folder ? displayPath(folder) : `not set — ${FOLDER_HINT}`))
-    console.log(field('Default', defaultId ? `${defaultId} ${dim('(marked *)')}` : dim('none set — intake uses the configured project')))
+    console.log(field('Default', defaultId ? `${defaultId} ${dim('(marked *)')}` : dim(`none set — intake uses the configured project "${config.project}"`)))
     for (const v of views) if (v.healthMessage && (v.health === 'missing' || v.health === 'not-a-repo')) console.log(`  warning: ${v.id}: ${v.healthMessage}`)
     if (!views.some((v) => v.path)) {
       console.log('')
@@ -332,15 +332,16 @@ async function archive(argv: string[], on: boolean): Promise<number> {
     const cur = store.projects.get(id)
     if (!cur) throw unknownProject(store.projects.list({ includeArchived: true }).map((x) => x.id), id)
     const unfinished = store.projects.activeTaskCount(id)
+    // a refusal is the preview's answer, as in setup previews: no "will do" lines first
+    if (on && unfinished > 0) {
+      throw new CliError(`cannot archive "${id}": it has ${unfinished} unfinished task(s) — finish or cancel them first (maop task list --project ${id})`)
+    }
     if (!args.bool('json')) {
       console.log(bold('Preview'))
       if (on) {
         console.log(`    - Archive "${cur.name}": it leaves the active view and the pool stops serving it.`)
         console.log(`      Every record stays; unarchive brings it back.`)
       } else console.log(`    - Unarchive "${cur.name}": it returns to the active view and the pool serves it again.`)
-    }
-    if (on && unfinished > 0) {
-      throw new CliError(`cannot archive "${id}": it has ${unfinished} unfinished task(s) — finish or cancel them first (maop task list --project ${id})`)
     }
     if (args.bool('dry-run')) return 0
     const p = on ? store.projects.archive(id, asActor(args.str('by'))) : store.projects.unarchive(id, asActor(args.str('by')))

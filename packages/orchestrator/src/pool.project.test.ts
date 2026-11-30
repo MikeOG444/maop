@@ -153,7 +153,7 @@ it('serves every active project: work in two projects finishes, workers register
   expect(spawned.length).toBeGreaterThan(0)
   for (const args of spawned) {
     expect(args).not.toContain('--project')
-    expect(args[args.indexOf('--projects') + 1]!.split(',').sort()).toEqual(['acme', 'beta'])
+    expect(args[args.indexOf('--projects') + 1]).toBe('@active')
   }
   for (const w of store.listWorkers()) expect([...(w.meta['projects'] as string[])].sort()).toEqual(['acme', 'beta'])
 }, 30_000)
@@ -185,3 +185,39 @@ it('an archived project gets no workers; its queued work is reported, not served
   const notes = store.listEvents({ taskId: t.id, limit: 100 }).filter((e) => e.type === EVENT.NOTE)
   expect(notes).toHaveLength(1)
 })
+
+it('a project created after the workers started is served by the running workers, without a respawn', async () => {
+  store.projects.registerLegacy('acme')
+  const first = store.createTask(leaf('acme', 'first'), 'human:demo')
+  let spawns = 0
+  const inner = inProcessSpawn(store, catalog, { ...config, pool: { ...config.pool, idleStopMs: 10_000 } })
+  const spawnFn = ((cmd: string, args: readonly string[], opts: { cwd?: string }) => {
+    spawns += 1
+    return (inner as unknown as (c: string, a: readonly string[], o: { cwd?: string }) => unknown)(cmd, args, opts)
+  }) as unknown as typeof inner
+  const cfg = { ...config, pool: { ...config.pool, maxWorkers: 2, idleStopMs: 10_000 } }
+  const orchestrator = new Orchestrator({ config: cfg, store, catalog })
+  const pool = new WorkerPool({ config: cfg, store, catalog, repoRoot: REPO_ROOT, spawnFn })
+  const run = async (until: () => boolean, ms: number) => {
+    const deadline = Date.now() + ms
+    while (Date.now() < deadline && !until()) {
+      orchestrator.tick()
+      pool.tick()
+      await new Promise((r) => setTimeout(r, 25))
+    }
+  }
+  try {
+    await run(() => store.getTask(first.id)!.state === 'done', 15_000)
+    expect(store.getTask(first.id)!.state).toBe('done')
+    const before = spawns
+    // a new project appears while the (idle, long-lived) workers are still up
+    store.projects.register({ id: 'late', name: 'Late', path: null, source: 'created' }, 'human:demo')
+    const late = store.createTask(leaf('late', 'late work'), 'human:demo')
+    await run(() => store.getTask(late.id)!.state === 'done', 10_000)
+    expect(store.getTask(late.id)!.state).toBe('done')
+    expect(spawns).toBe(before)
+    for (const w of store.listWorkers().filter((w) => w.status === 'online')) expect(w.meta['projects']).toContain('late')
+  } finally {
+    await pool.stop({ graceMs: 2000 })
+  }
+}, 40_000)

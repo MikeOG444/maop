@@ -21,6 +21,7 @@ import {
 import type { Catalog } from '@maop/catalog'
 import type { WorkerPool } from './pool.ts'
 import { listPrds, prdProgress, ProgressContext } from './progress.ts'
+import { ProjectDelivery, ResultActionError } from './delivery.ts'
 
 export interface ApiOptions {
   config: MaopConfig
@@ -28,6 +29,8 @@ export interface ApiOptions {
   catalog: Catalog
   /** The orchestrator's worker pool, when config.pool.enabled; absent otherwise. */
   pool?: WorkerPool
+  /** The orchestrator's project code delivery (one is made when absent). */
+  delivery?: ProjectDelivery
 }
 
 const DASHBOARD_DIR = fileURLToPath(new URL('../../dashboard/public', import.meta.url))
@@ -83,6 +86,7 @@ export function createApp(opts: ApiOptions): Hono {
   const { store, catalog, pool } = opts
   const app = new Hono()
   const progress = () => new ProgressContext(store, opts.config, pool)
+  const delivery = opts.delivery ?? new ProjectDelivery({ store, config: opts.config })
 
   app.onError((err, c) => {
     // JSON errors only; never leak a stack trace to the client
@@ -224,6 +228,39 @@ export function createApp(opts: ApiOptions): Hono {
   })
 
   app.get('/api/attention', (c) => c.json(progress().needsYou()))
+
+  // A PRD's code result: repo, published branch, base, integrated commit,
+  // diff stat (?diff=1 adds the bounded diff), verification, workspace and
+  // the commands to open it; plus the owner's explicit actions on it.
+  app.get('/api/prds/:id/result', async (c) => {
+    const id = c.req.param('id')
+    if (!store.getTask(id)) return c.json({ error: 'not found' }, 404)
+    const diff = c.req.query('diff')
+    return c.json(await delivery.result(id, { diff: diff === '1' || diff === 'true' }))
+  })
+
+  app.post('/api/prds/:id/result/:action', async (c) => {
+    const id = c.req.param('id')
+    const action = c.req.param('action')
+    if (!store.getTask(id)) return c.json({ error: 'not found' }, 404)
+    if (action !== 'merge' && action !== 'push' && action !== 'remote') return c.json({ error: `unknown result action: ${action}` }, 404)
+    const body = await readJsonObject(c)
+    const strOpt = (v: unknown) => v === undefined || typeof v === 'string'
+    if (!body || typeof body.by !== 'string' || body.by === '' || !strOpt(body.remote) || !strOpt(body.name) || !strOpt(body.url)) {
+      return c.json({ error: 'body must be { by: string, remote?: string, name?: string, url?: string }' }, 400)
+    }
+    try {
+      const out = await delivery.request(id, action, body.by, {
+        remote: body.remote as string | undefined,
+        name: body.name as string | undefined,
+        url: body.url as string | undefined,
+      })
+      return c.json({ ...out, result: await delivery.result(id) })
+    } catch (err) {
+      if (err instanceof ResultActionError) return c.json({ error: err.message }, err.status)
+      throw err
+    }
+  })
 
   app.get('/api/tasks/:id/cost', (c) => {
     const cost = store.taskCost(c.req.param('id'))

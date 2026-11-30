@@ -83,3 +83,19 @@ touching shared files minimally:
 
 After merge: adversarial review of the integrated branch, fixes, full test +
 typecheck + demo, and an end-to-end proof per phase ("What proves it works").
+
+## Owner decisions (confirmed 2026-11-29)
+
+- Verified code results are published automatically as a local `maop/…` branch.
+- Clicking Merge / Push / Add remote is the approval; no second step in Needs you.
+- `maop task rework <child>` may supersede a finished child (the one documented
+  exception to "a terminal task never transitions again").
+- New may initialize Git in a non-empty folder that is not a repository.
+
+## Follow-ups
+
+- **Self-hosting MAOP.** Today MAOP keeps its state (database, workspaces) in the
+  folder it runs from, so it refuses to open `~/maop` as a project. Design, as its
+  own piece of work, how MAOP's state moves out of the repo (e.g. `~/.maop`) and
+  how the existing `~/maop/.maop` record migrates, so agents can work on MAOP
+  itself. Not part of this milestone; think the solution through first.

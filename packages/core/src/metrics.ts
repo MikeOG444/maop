@@ -356,7 +356,10 @@ export function scopedMetrics(store: Store, query: MetricsQuery = {}): ScopedMet
       | { id: string; title: string; state: TaskState; project: string; parent_id: string | null }
       | undefined
     if (!row) throw new MetricsInputError(`unknown PRD '${prdId}'`, 404)
-    if (row.parent_id) throw new MetricsInputError(`task '${prdId}' is not a PRD (it has a parent); use its root task`)
+    if (row.parent_id) {
+      const root = store.rootOf(prdId)
+      throw new MetricsInputError(`task '${prdId}' is not a PRD (it has a parent)${root.parentId ? '' : `; its PRD is '${root.id}'`}`)
+    }
     if (project && row.project !== project.id) throw new MetricsInputError(`PRD '${prdId}' belongs to project '${row.project}', not '${project.id}'`)
     if (!project) {
       const p = store.projects.get(row.project)
@@ -402,7 +405,7 @@ export function scopedMetrics(store: Store, query: MetricsQuery = {}): ScopedMet
     projectIds = [project!.id]
   } else {
     const self = sums.get('') ?? emptyTotals()
-    rows.push({ kind: 'self', id: prd!.id, label: 'PRD task itself (planning, assembly, verification)', state: prd!.state, totals: self })
+    rows.push({ kind: 'self', id: prd!.id, label: 'PRD task itself', state: prd!.state, totals: self })
     const ids = [...sums.keys()].filter((k) => k !== '')
     const info = taskInfo(store, ids)
     rows.push(

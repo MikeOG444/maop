@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { MetricsInputError, normalizeRange, presetRange, purgedBeforeKey, scopedMetrics, Store } from '../src/index.ts'
-import { expectConsistent, RANGE, seedMetrics } from './metrics.fixture.ts'
+import { addTotals, emptyTotals, MetricsInputError, normalizeRange, presetRange, purgedBeforeKey, scopedMetrics, type ScopedMetrics, Store } from '../src/index.ts'
+import { RANGE, seedMetrics, stable } from './metrics.fixture.ts'
 
 let store: Store
 beforeEach(() => {
@@ -8,6 +8,17 @@ beforeEach(() => {
   seedMetrics(store)
 })
 afterEach(() => store.close())
+
+/** Totals agree with the sum of the breakdown; every drillable row equals the scope it drills to. */
+function expectConsistent(store: Store, m: ScopedMetrics, range: { from?: string; to?: string }): void {
+  const sum = m.breakdown.rows.reduce((acc, r) => addTotals(acc, r.totals), emptyTotals())
+  expect(stable({ ...m, totals: sum })).toEqual(stable(m))
+  for (const row of m.breakdown.rows) {
+    if (!row.drill) continue
+    const below = scopedMetrics(store, { ...range, project: row.drill.project, prdId: row.drill.prd })
+    expect(stable(below).totals).toEqual(stable({ ...m, totals: row.totals }).totals)
+  }
+}
 
 const row = (m: ReturnType<typeof scopedMetrics>, id: string | null) => m.breakdown.rows.find((r) => r.id === id)!
 

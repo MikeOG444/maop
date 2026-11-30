@@ -1,8 +1,7 @@
 // Shared seed for the scoped-metrics proofs (core, API and CLI): two projects
 // with separate PRDs, nested subtrees, runs with and without usage, pass/fail
 // verifications, and activity on both sides of the range.
-import { expect } from 'vitest'
-import { addTotals, emptyTotals, scopedMetrics, type ScopedMetrics, type Store } from '../src/index.ts'
+import type { ScopedMetrics, Store } from '../src/index.ts'
 
 export const RANGE = { from: '2026-11-01T00:00:00.000Z', to: '2026-11-20T00:00:00.000Z' }
 const IN = '2026-11-10T00:00:00.000Z'
@@ -83,15 +82,4 @@ export function seedMetrics(store: Store): void {
 /** Round money for comparison (sums of floats). */
 export function stable(m: ScopedMetrics): ScopedMetrics {
   return JSON.parse(JSON.stringify(m, (_k, v) => (typeof v === 'number' && !Number.isInteger(v) ? Math.round(v * 1e6) / 1e6 : v)))
-}
-
-/** Totals agree with the sum of the breakdown; every drillable row equals the scope it drills to. */
-export function expectConsistent(store: Store, m: ScopedMetrics, range: { from?: string; to?: string }): void {
-  const sum = m.breakdown.rows.reduce((acc, r) => addTotals(acc, r.totals), emptyTotals())
-  expect(stable({ ...m, totals: sum })).toEqual(stable(m))
-  for (const row of m.breakdown.rows) {
-    if (!row.drill) continue
-    const below = scopedMetrics(store, { ...range, project: row.drill.project, prdId: row.drill.prd })
-    expect(stable(below).totals).toEqual(stable({ ...m, totals: row.totals }).totals)
-  }
 }

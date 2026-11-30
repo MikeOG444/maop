@@ -17,27 +17,60 @@ export interface PromptExtras {
   deliveryToVerify?: Delivery
   /** For planning: the catalog roles a plan may assign. */
   availableRoles?: { name: string; description: string }[]
+  /** For planning: how much depth and work budget this branch has left. */
+  planningBudget?: PlanningBudget
+  /** For planning: why earlier plans for this task were rejected or stopped. */
+  planFeedback?: string[]
 }
 
-function planningContract(roles: { name: string; description: string }[]): string[] {
+/** How much planning this branch has left (core config.planning). */
+export interface PlanningBudget {
+  /** This task's depth: 0 for the root. It plans at level depth + 1. */
+  depth: number
+  maxDepth: number
+  /** Generated briefs and tasks already in this intake's tree, excluding the root. */
+  tasksUsed: number
+  maxTasksPerIntake: number
+}
+
+function planningContract(roles: { name: string; description: string }[], budget?: PlanningBudget, feedback: string[] = []): string[] {
+  const level = budget ? budget.depth + 1 : 1
+  const lastLevel = budget ? level >= budget.maxDepth : false
   return [
-    'You are PLANNING this task. Return status "delivered" with a `plan` object: { children: [...], role, notes? }.',
-    'Set plan.role (required): the role that closes out this parent task after every child is verified.',
+    'You are PLANNING this task. First decide its size from the WORK, by whether you can define executable work from the context you have, the outcomes, scope, dependencies and the project limits. Document length alone never decides size: a long, fully specified change can be a single task, and a short brief can need several planning passes.',
+    '- "single": one catalog role can deliver one bounded outcome with the available context, clear acceptance criteria and a feasible execution budget. Route it directly: plan = { "assessment": {...}, "role": "<role>" } with no children.',
+    '- "flat": you can specify every necessary task now, each with a role, bounded scope, acceptance criteria and dependencies. Use one plan even if it has several tasks or roles. No briefs.',
+    '- "oversized": at least one substantial outcome still needs its own plan before its executable tasks can be specified confidently. Make that outcome a child brief ("kind": "brief", no role); it goes through its own planning pass. Other branches can be executable tasks right away.',
+    '- When progress depends on the owner (choosing an outcome, changing scope, granting approval), a choice only the owner can make: return status "awaiting_approval" with the specific decision instead of a plan. For missing source material: return status "blocked" with a blocker naming what is missing.',
     '',
-    'Each entry in plan.children is a task with these fields:',
+    'Return status "delivered" with plan = { "assessment": { "size": "single"|"flat"|"oversized", "rationale": "<why this size>" }, "parent": {...}, "children": [...], "notes"? }.',
+    '"parent" says how THIS task closes once every child is verified:',
+    '- { "mode": "assemble" } when its only job is to collect the verified child outputs: MAOP assembles them itself, no role needed.',
+    '- { "mode": "combine", "role": "<role>" } when the outputs need real work to become the deliverable (for example a tech-writer turning three pages into one guide).',
+    'Either way an independent verifier then checks the result against THIS task\'s own acceptance criteria.',
+    '',
     'Every child is a complete handoff, or the whole plan is rejected:',
-    '- title, outcome (what done means, in prose), role',
-    '- deliverable: the expected artifact, in prose (for example "the command reference as Markdown text in artifact.content")',
+    '- "key": a short, stable, plan-local name such as "upload". Keep the same key for the same assignment if you plan again.',
+    '- "kind": "task" (executable now, with a role) or "brief" (needs its own planning pass, no role)',
+    '- title, outcome (what done means, in prose), and role for a task',
+    '- deliverable (tasks): the expected artifact, in prose (for example "the command reference as Markdown text in artifact.content")',
     '- scope: { "notes": "what is in and out of bounds" } (plus repo, paths or constraints where they apply)',
     '- acceptanceCriteria: observable checks, each a string or a reference to one of THIS task\'s criteria by id, such as { "ref": "PRD-1" }',
+    '- requirements: the source requirements this child serves (PRD section names or criterion ids)',
     '- owner: copy the accountable owner of this task. A child without an owner is never dispatched.',
-    "- context: a child sees only its own spec, so copy in every context reference it needs (such as this task's doc: path).",
-    "- project: leave it out; children inherit this task's project.",
-    '- "key": a short plan-local name, such as "a".',
+    "- project: leave it out; children inherit this task's project. The source PRD reference is copied to every child.",
     '- "dependsOn": keys of sibling children whose verified output this child consumes. Do not write task ids; they do not exist yet.',
     '',
-    'Children without a dependency between them run in parallel. Add a dependency only when one child consumes the other\'s output.',
+    "Children without a dependency between them run in parallel. Add a dependency only when one child consumes the other's output.",
     'Each child runs in its own empty workspace unless it has a repository in scope. A dependent child receives the artifact summary and inline content of each dependency, so ask for text deliverables to be returned in artifact.content.',
+    ...(budget
+      ? [
+          '',
+          `Limits: this is planning level ${level} of ${budget.maxDepth}; this intake has room for ${Math.max(0, budget.maxTasksPerIntake - budget.tasksUsed)} more briefs and tasks.`,
+          ...(lastLevel ? ['You may not create briefs at this depth: specify executable tasks, or return "blocked" naming what cannot be specified.'] : []),
+        ]
+      : []),
+    ...(feedback.length ? ['', 'An earlier plan for this task did not apply. Fix this before planning again:', ...feedback.map((f) => `- ${f}`)] : []),
     '',
     ...(roles.length ? ['Available roles:', ...roles.map((r) => `- ${r.name}: ${r.description}`)] : []),
   ]
@@ -202,7 +235,7 @@ export function buildPrompt(assignment: Assignment, role: PinnedRole, extras: Pr
   }
 
   if (step === 'execute' && claim.role === PLANNER_ROLE) {
-    lines.push(...section('Your step: plan', planningContract(extras.availableRoles ?? [])))
+    lines.push(...section('Your step: plan', planningContract(extras.availableRoles ?? [], extras.planningBudget, extras.planFeedback)))
   }
   if (step === 'verify' && extras.deliveryToVerify) {
     const d = extras.deliveryToVerify

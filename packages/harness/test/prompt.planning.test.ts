@@ -21,7 +21,7 @@ const availableRoles = [{ name: 'tech-writer', description: 'Writes docs' }]
 describe('planner handoff', () => {
   it('tells the planner the child fields, how to express dependencies, and which roles exist', () => {
     const prompt = buildPrompt(assignment('planner'), role, { availableRoles })
-    for (const needle of ['dependsOn', '"key"', 'acceptanceCriteria', 'owner', 'plan.role', 'tech-writer: Writes docs']) {
+    for (const needle of ['dependsOn', '"key"', 'acceptanceCriteria', 'owner', '"parent"', 'tech-writer: Writes docs']) {
       expect(prompt).toContain(needle)
     }
   })
@@ -58,5 +58,28 @@ describe('handoff in the prompt', () => {
   it('gives the planner the required child fields and the PRD criteria it may reference', () => {
     const prompt = buildPrompt(withCriteria('planner', 'execute'), role, { availableRoles })
     for (const needle of ['deliverable', 'scope', '{ "ref": "PRD-1" }']) expect(prompt).toContain(needle)
+  })
+})
+
+describe('oversized planning contract', () => {
+  const budget = (depth: number) => ({ depth, maxDepth: 3, tasksUsed: 5, maxTasksPerIntake: 40 })
+  it('covers sizing, kinds, closing, requirements, and blockers and decisions', () => {
+    const prompt = buildPrompt(assignment('planner'), role, { availableRoles, planningBudget: budget(0) })
+    for (const needle of ['assessment', '"single"', '"flat"', '"oversized"', '"kind"', '"brief"', '"parent"', '"assemble"', '"combine"', 'requirements', '"key"']) {
+      expect(prompt).toContain(needle)
+    }
+    expect(prompt).toContain('Document length alone never decides size')
+    expect(prompt).toContain('missing source material: return status "blocked"')
+    expect(prompt).toContain('a choice only the owner can make: return status "awaiting_approval"')
+    expect(prompt).toContain('planning level 1 of 3')
+    expect(prompt).toContain('35 more briefs and tasks')
+    expect(prompt).not.toContain('You may not create briefs at this depth')
+  })
+  it('forbids briefs at the last planning level', () => {
+    expect(buildPrompt(assignment('planner'), role, { availableRoles, planningBudget: budget(2) })).toContain('You may not create briefs at this depth')
+  })
+  it('shows why an earlier plan was rejected or stopped', () => {
+    const prompt = buildPrompt(assignment('planner'), role, { availableRoles, planFeedback: ['plan rejected, handoff incomplete for \'A\': scope'] })
+    expect(prompt).toContain("plan rejected, handoff incomplete for 'A': scope")
   })
 })

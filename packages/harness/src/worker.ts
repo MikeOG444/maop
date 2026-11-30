@@ -4,6 +4,7 @@ import { PLANNER_ROLE, type MaopConfig, type Store, type WorkerOutcome } from '@
 import { buildPrompt, buildSystemPromptAppend, type PromptExtras } from './prompt.ts'
 import { createRunner, type Runner, type RunnerKind } from './runners/index.ts'
 import type { RunContext, RunResult } from './runners/types.ts'
+import { checkOutcome } from './plan-check.ts'
 import { prepareWorkspace } from './workspace.ts'
 
 /**
@@ -260,6 +261,20 @@ export class Worker {
         }
         if (depSummaries.length) extras.depSummaries = depSummaries
         if (claim.step === 'execute' && claim.role === PLANNER_ROLE) {
+          const planning = this.config.planning ?? { maxDepth: 3, maxTasksPerIntake: 40, maxPlanningRounds: 3 }
+          extras.planningBudget = {
+            depth: this.store.depthOf(task),
+            maxDepth: planning.maxDepth,
+            tasksUsed: this.store.descendants(this.store.rootOf(task.id).id).length,
+            maxTasksPerIntake: planning.maxTasksPerIntake,
+          }
+          extras.planFeedback = this.store
+            .listEvents({ taskId: task.id, limit: 500 })
+            .filter((e) => e.type === 'note' && /^plan rejected|^outcome rejected/.test(String(e.data['text'])))
+            .map((e) => String(e.data['text']))
+            .slice(-3)
+          const stopped = this.store.listPlans(task.id).filter((p) => p.status === 'stopped').at(-1)
+          if (stopped?.stopReason) extras.planFeedback.push(stopped.stopReason)
           extras.availableRoles = this.catalog
             .listRoles()
             .filter((r) => r.config.name !== PLANNER_ROLE)
@@ -323,6 +338,13 @@ export class Worker {
             : `release requested on ${task.id} (${releaseReason}) but the claim was no longer active`
         )
         return true
+      }
+
+      // An outcome the store would refuse becomes a failed outcome naming why
+      // (retried now, not after the lease runs out); plans name catalog roles.
+      outcome = checkOutcome(outcome, this.catalog, claim.role === PLANNER_ROLE && claim.step === 'execute')
+      if (outcome.status === 'failed' && outcome.notes?.startsWith('outcome rejected:')) {
+        this.store.appendNote(task.id, this.agentId, outcome.notes)
       }
 
       // Provenance fallback: even if the runner forgot to tag usage, the run

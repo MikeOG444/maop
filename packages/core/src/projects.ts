@@ -127,7 +127,7 @@ export function expandPath(p: string, base: string = process.cwd()): string {
 
 function real(p: string): string {
   try {
-    return realpathSync(p)
+    return realpathSync.native(p)
   } catch {
     // not created yet: resolve the nearest existing ancestor so comparisons
     // against registered (real) paths still hold on systems with symlinked

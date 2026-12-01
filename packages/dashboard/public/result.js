@@ -107,6 +107,28 @@ function viewHtml({ view: v, diff, open }) {
     v.commands.open && isRebuiltWorkspace(v.workspace) ? `<div class="muted">That folder is ${esc(REBUILT_LABEL)}: to change the result, revise a task instead.</div>` : '',
   ].join('')
   const canAct = v.status === 'published'
+  // where the files are: the project folder shows the owner's own branch, so the
+  // result is opened as its own folder (a worktree of the result branch)
+  const files = canAct && v.published
+    ? v.local?.exists
+      ? `<div class="res-files">
+          <div><b>Your files</b> are in <code>${esc(v.local.path)}</code>
+            <button type="button" class="ghost" data-copy="${esc(v.local.path)}">Copy path</button></div>
+          <div class="muted">Branch ${esc(v.local.branch ?? 'detached')}${v.local.dirty ? ` · ${esc(String(v.local.dirty))} uncommitted change(s)` : ''}${v.local.behind ? ' · a newer result is available' : ''}. Nothing was merged; your project folder is unchanged.</div>
+          <div class="res-actions">
+            <button type="button" data-result-action="reveal-finder">Show in Finder</button>
+            <button type="button" data-result-action="reveal-vscode">Open in VS Code</button>
+            ${v.local.behind ? '<button type="button" class="ghost" data-result-action="open">Update to the newest result</button>' : ''}
+          </div>
+        </div>`
+      : `<div class="res-files">
+          <div><b>Your files</b> are on branch <code>${esc(v.published.branch)}</code>, not on the branch your project folder has checked out, so you won't see them there yet.</div>
+          <div class="res-actions">
+            <button type="button" data-result-action="open">Open locally</button>
+            <span class="muted">Makes a folder next to your project with the result checked out. Nothing is merged.</span>
+          </div>
+        </div>`
+    : ''
   const pubFailed = v.publication?.status === 'failed'
   const retry = pubFailed
     ? `<div class="res-actions">
@@ -138,14 +160,31 @@ function viewHtml({ view: v, diff, open }) {
     : ''
   return `${head}
     <div class="res-combined ${v.status === 'published' || v.status === 'verified' ? 'ok' : v.status === 'conflict' ? 'bad' : 'pending'}">${pill} ${esc(v.message)}</div>
-    ${conflict}${facts}${parts}${stat}${ver}${cmds}${retry}${actions}${log}`
+    ${conflict}${files}${facts}${parts}${stat}${ver}${cmds}${retry}${actions}${log}`
 }
 
 function ver_(v) {
   return `${v.verdict} by ${v.by} · ${shortId(v.id)}`
 }
 
+async function openLocal(rootId, kind) {
+  const by = await identity()
+  if (!by) return
+  const reveal = kind.startsWith('reveal-')
+  const body = reveal ? { by, app: kind === 'reveal-finder' ? 'finder' : 'vscode' } : { by }
+  try {
+    const out = await api(`/api/prds/${encodeURIComponent(rootId)}/result/${reveal ? 'reveal' : 'open'}`, { body })
+    if (!reveal) toast(out.created ? `Opened locally at ${out.path}` : out.updated ? 'Local copy updated' : `Local copy is at ${out.path}`, 'ok')
+    if (out.note) toast(out.note, 'ok')
+    cache.set(rootId, { ...(cache.get(rootId) ?? {}), view: out.result, at: Date.now() })
+    paintSlot(rootId)
+  } catch {
+    /* api() already showed the error */
+  }
+}
+
 async function runAction(rootId, kind) {
+  if (kind === 'open' || kind.startsWith('reveal-')) return openLocal(rootId, kind)
   const by = await identity()
   if (!by) return
   const body = { by }

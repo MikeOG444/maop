@@ -266,7 +266,7 @@ async function repoGitDir(path: string): Promise<string | null> {
   try {
     if (!existsSync(path)) return null
     const top = (await git(['-C', path, 'rev-parse', '--show-toplevel'])).trim()
-    if (realpathSync(top) !== realpathSync(path)) return null
+    if (realpathSync.native(top) !== realpathSync.native(path)) return null
     return (await git(['-C', path, 'rev-parse', '--absolute-git-dir'])).trim()
   } catch {
     return null
@@ -316,7 +316,7 @@ function fileBytes(path: string): number {
 
 function realOrSelf(p: string): string {
   try {
-    return realpathSync(p)
+    return realpathSync.native(p)
   } catch {
     return p
   }

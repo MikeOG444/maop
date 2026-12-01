@@ -27,7 +27,7 @@ async function git(args: string[], cwd?: string): Promise<{ stdout: string; stde
 async function isWorkingTreeRoot(dir: string): Promise<boolean> {
   try {
     const { stdout } = await git(['rev-parse', '--show-toplevel'], dir)
-    return realpathSync(stdout.trim()) === realpathSync(dir)
+    return realpathSync.native(stdout.trim()) === realpathSync.native(dir)
   } catch {
     return false
   }

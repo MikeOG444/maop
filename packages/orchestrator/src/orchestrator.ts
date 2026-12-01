@@ -30,6 +30,7 @@ import { createApp } from './api.ts'
 import { WorkerPool } from './pool.ts'
 import { RetentionLoop } from './retention.ts'
 import { ProjectDelivery } from './delivery.ts'
+import { RoleApprovals } from './role-approvals.ts'
 
 // MAOP repo root (orchestrator/src → ../../..): where node_modules/.bin/tsx
 // and packages/harness/src/main.ts live for pool-spawned workers.
@@ -48,6 +49,7 @@ export class Orchestrator {
   private readonly config: MaopConfig
   private readonly store: Store
   private readonly catalog: Catalog
+  private readonly roleApprovals: RoleApprovals
   /** Project code delivery: integration, publication and result actions (async Git work, delivery.ts). */
   readonly delivery: ProjectDelivery
 
@@ -63,6 +65,7 @@ export class Orchestrator {
     this.config = opts.config
     this.store = opts.store
     this.catalog = opts.catalog
+    this.roleApprovals = new RoleApprovals(opts.store, opts.catalog, opts.config.catalogDir)
     this.delivery = new ProjectDelivery({ store: opts.store, config: opts.config })
   }
 
@@ -78,6 +81,10 @@ export class Orchestrator {
     // delivered work with no recorded criteria until its owner confirms them
     store.holdIncompleteHandoffs(ACTOR)
 
+    // a3. a pinned role that changed waits for the owner's approval: ask in the
+    // decision inbox, apply approvals, withdraw questions that no longer apply
+    this.roleApprovals.tick()
+
     // b. intake: tasks only leave via revise; record once what is missing
     for (const task of store.listTasks({ state: 'intake' })) {
       if (this.notedIntake.has(task.id)) continue
@@ -88,7 +95,7 @@ export class Orchestrator {
         ACTOR,
         gaps.length
           ? `In intake: ${describeGaps(gaps)}. ${gaps[0]!.resolver} can resolve it. Next: ${gaps[0]!.nextAction}`
-          : `In intake: the handoff is complete; release it with 'maop task revise ${task.id}'.`
+          : `In intake: the handoff is complete; release it with 'maop task release ${task.id}' (or Release in the dashboard).`
       )
     }
 
@@ -196,7 +203,7 @@ export class Orchestrator {
       task.id,
       ACTOR,
       `role ${roleName} version ${current} is not the approved pinned version ${pinned}. ` +
-        `The task stays in 'tasked' until the current version is re-approved with 'maop roles pin ${roleName}'.`
+        `The task stays in 'tasked' until you approve the current version: in Decisions (Needs you), or with 'maop roles pin ${roleName}'.`
     )
   }
 

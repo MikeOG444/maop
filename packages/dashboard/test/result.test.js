@@ -123,3 +123,29 @@ it('a failed publication shows why and offers Retry publish, posting it only on 
   await vi.waitFor(() => expect(retried[0]).toEqual({ by: 'human:owner' }))
   await vi.waitFor(() => expect(document.getElementById('code-result').querySelector('[data-result-action="publish"]')).toBeNull())
 })
+
+it('says where the files are and opens them locally without merging', async () => {
+  const opened = []
+  const LOCAL = { path: '/projects/app-maop/greeting-abc123', exists: true, branch: 'maop/greeting-abc123', head: 'c'.repeat(40), dirty: 0, behind: false }
+  fetch.mockImplementation((url, init) => {
+    if (url === '/api/prds/t_root/result') return json(VIEW)
+    if (url === '/api/prds/t_root/result/open' || url === '/api/prds/t_root/result/reveal') {
+      opened.push([url.split('/').pop(), JSON.parse(String(init.body))])
+      return json({ ...LOCAL, created: true, updated: false, note: null, result: { ...VIEW, local: LOCAL } })
+    }
+    return json({ error: 'not found' }, 404)
+  })
+  const { resultSlotHtml, refreshResult } = await import('../public/result.js')
+  document.getElementById('view').innerHTML = resultSlotHtml('t_root')
+  await refreshResult('t_root', true)
+  const el = () => document.getElementById('code-result')
+  expect(el().textContent).toContain("not on the branch your project folder has checked out")
+  el().querySelector('[data-result-action="open"]').click()
+  await vi.waitFor(() => expect(el().textContent).toContain('/projects/app-maop/greeting-abc123'))
+  expect(el().textContent).toContain('Nothing was merged')
+  el().querySelector('[data-result-action="reveal-vscode"]').click()
+  await vi.waitFor(() => expect(opened.map(([a]) => a)).toContain('reveal'))
+  expect(opened[0]).toEqual(['open', { by: 'human:owner' }])
+  expect(opened.find(([a]) => a === 'reveal')[1]).toEqual({ by: 'human:owner', app: 'vscode' })
+  expect(opened.some(([a]) => a === 'merge')).toBe(false)
+})

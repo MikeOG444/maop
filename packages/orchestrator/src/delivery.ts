@@ -19,6 +19,7 @@
  */
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import { localCopyStatus, openLocalCopy, revealFolder, type LocalCopy, type RevealApp } from './local-copy.ts'
 import {
   checkCloneUrl,
   EVENT,
@@ -95,11 +96,13 @@ export interface ResultView {
   checks: { name: string; status: string; detail?: string }[]
   diff: DiffView | null
   workspace: string | null
+  /** The owner's local copy of the published result: a folder next to the project with the result branch checked out (made by "Open locally"). */
+  local: LocalCopy | null
   remotes: { name: string; url: string }[]
   /** An integration conflict: who, where, and the exact commands that resolve it (`maop task rework <child>` per child, `maop task replan <parent>`). */
   conflict: { decisionId: string | null; children: { taskId: string; title: string }[]; files: string[]; reason: string; commands: string[] } | null
   actions: { id: string; kind: string; status: string; key: string; result: unknown; createdAt: string; updatedAt: string }[]
-  commands: { switch: string | null; diff: string | null; log: string | null; open: string | null; merge: string | null; push: string | null; publish: string | null }
+  commands: { switch: string | null; diff: string | null; log: string | null; open: string | null; openLocal: string | null; merge: string | null; push: string | null; publish: string | null }
 }
 
 /** Single-quote a shell argument when it needs it. */
@@ -388,6 +391,45 @@ export class ProjectDelivery {
     })
   }
 
+  /**
+   * "Open locally": check the published result branch out into its own folder
+   * next to the project (local-copy.ts) and optionally show it in Finder or VS
+   * Code. Owner-initiated and local only: nothing is merged or pushed, the
+   * project folder and its branch are untouched. Recorded on the PRD's history.
+   */
+  async openLocal(prdId: string, by: string, app?: RevealApp): Promise<LocalCopy & { created: boolean; updated: boolean; note: string | null }> {
+    const root = this.root(prdId)
+    const project = this.store.git.repoProject(root)
+    if (!project?.path) throw new ResultActionError(`${root.title} belongs to a project without a repository; its results are inline text`)
+    const result = this.store.git.rootResult(root.id)
+    if (!result) throw new ResultActionError(`${root.title} has no verified code result yet`)
+    const pub = this.store.git.publication(root.id, result.commit)
+    if (pub?.status !== 'succeeded') throw new ResultActionError(`the verified result of ${root.title} is not published yet; it is published automatically within a few seconds of verification`)
+    const published = pub.result as { branch: string; commit: string }
+    let copy: Awaited<ReturnType<typeof openLocalCopy>>
+    try {
+      copy = await openLocalCopy(project.path, published.branch, published.commit)
+    } catch (err) {
+      throw new ResultActionError(err instanceof Error ? err.message : String(err))
+    }
+    if (copy.created || copy.updated) {
+      this.store.appendNote(root.id, by, `local copy of ${published.branch} ${copy.created ? 'made' : 'updated'} at ${copy.path}${copy.note ? ` (${copy.note})` : ''}`)
+    }
+    if (app) await this.reveal(prdId, app)
+    return copy
+  }
+
+  /** Show the PRD's local copy in Finder or open it in VS Code. */
+  async reveal(prdId: string, app: RevealApp): Promise<void> {
+    const view = await this.result(prdId)
+    if (!view.local?.exists) throw new ResultActionError('there is no local copy yet: open it locally first')
+    try {
+      await revealFolder(view.local.path, app)
+    } catch (err) {
+      throw new ResultActionError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
   private root(prdId: string): Task {
     if (!this.store.getTask(prdId)) throw new ResultActionError(`no task ${prdId}`, 404)
     return this.store.rootOf(prdId)
@@ -421,7 +463,8 @@ export class ProjectDelivery {
       remotes: [],
       conflict: null,
       actions: [],
-      commands: { switch: null, diff: null, log: null, open: null, merge: null, push: null, publish: null },
+      local: null,
+      commands: { switch: null, diff: null, log: null, open: null, openLocal: null, merge: null, push: null, publish: null },
     }
     if (!repoProject?.path) {
       view.status = 'inline'
@@ -463,7 +506,9 @@ export class ProjectDelivery {
         const r = pub.result as { branch: string; commit: string }
         view.published = { branch: r.branch, commit: r.commit, at: pub.updatedAt }
         view.status = 'published'
-        view.message = `Verified and published to ${repo} as ${r.branch}. Your working tree and current branch were not touched.`
+        view.message =
+          `Verified and published to ${repo} as branch ${r.branch}. Your project folder still shows the branch you have checked out, ` +
+          `so the new files are not there yet: Open locally gives you a folder with them, without merging anything.`
       } else {
         view.status = 'verified'
         if (pub?.status === 'failed') {
@@ -545,7 +590,19 @@ export class ProjectDelivery {
     }
     if (view.merged) view.message += ` Merged into ${view.merged.into} at ${view.merged.commit.slice(0, 12)}${view.merged.fastForward ? ' (fast-forward)' : ''}.`
     for (const p of view.pushed) view.message += ` Pushed ${p.branch} to ${p.remote}.`
-    if (view.workspace) view.commands.open = `code ${q(view.workspace)}`
+    if (branch && view.commit) {
+      try {
+        view.local = await localCopyStatus(repo, branch, view.published!.commit)
+      } catch {
+        view.local = null
+      }
+      view.commands.openLocal = `maop result ${root.id} open`
+      if (view.local?.exists) {
+        view.commands.open = `code ${q(view.local.path)}`
+        view.message = `Verified and published to ${repo} as branch ${branch}. Your local copy is at ${view.local.path}` + (view.local.behind ? ' (a newer result is available: open locally again to update it).' : '.')
+      }
+    }
+    if (!view.commands.open && view.workspace) view.commands.open = `code ${q(view.workspace)}`
     return view
   }
 }

@@ -430,7 +430,7 @@ export class WorkerPool {
         return (
           lead +
           `role ${item.role} is pinned at version ${item.pinnedVersion?.slice(0, 12)} but the catalog has ${current}. ` +
-          `Approve the current version with 'maop roles pin ${item.role}', or restore the pinned one.`
+          `Approve the current version in Decisions (Needs you) or with 'maop roles pin ${item.role}', or restore the pinned one.`
         )
       }
       case 'version_unreported':

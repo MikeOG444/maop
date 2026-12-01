@@ -97,7 +97,7 @@ const isAncestor = (a: string, b: string, cwd: string) => ok(['merge-base', '--i
 async function isWorkingTreeRoot(dir: string): Promise<boolean> {
   try {
     const top = (await git(['rev-parse', '--show-toplevel'], dir)).trim()
-    return realpathSync(top) === realpathSync(dir)
+    return realpathSync.native(top) === realpathSync.native(dir)
   } catch {
     return false
   }
@@ -105,7 +105,7 @@ async function isWorkingTreeRoot(dir: string): Promise<boolean> {
 
 function realOr(p: string): string {
   try {
-    return realpathSync(p)
+    return realpathSync.native(p)
   } catch {
     return resolve(p)
   }

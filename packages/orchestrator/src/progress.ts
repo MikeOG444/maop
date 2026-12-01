@@ -19,6 +19,7 @@ import {
   type WorkTreeNode,
 } from '@maop/core'
 import type { PoolStatus, WorkerPool } from './pool.ts'
+import { roleApprovalOf } from './role-approvals.ts'
 
 /**
  * Why a task is where it is, in the owner's words.
@@ -205,6 +206,17 @@ export class ProgressContext {
     return s
   }
 
+  private pendingRoleApprovals: Decision[] | null = null
+
+  /** The pending role approval this task's next step waits on, if any. */
+  private roleApprovalFor(task: Task): Decision | undefined {
+    this.pendingRoleApprovals ??= this.store.listDecisions({ status: 'pending', limit: 1000 }).filter((d) => roleApprovalOf(d))
+    if (this.pendingRoleApprovals.length === 0) return undefined
+    const needs =
+      task.state === 'planning' ? 'planner' : task.state === 'delivered' ? task.verifyRole : task.state === 'tasked' || task.state === 'ready' ? task.role : undefined
+    return needs ? this.pendingRoleApprovals.find((d) => roleApprovalOf(d)!.role === needs) : undefined
+  }
+
   private explainUncached(task: Task, decisions?: Decision[]): TaskStatus {
     const status = (kind: StatusKind, label: string, extra: Partial<TaskStatus> = {}): TaskStatus => ({
       kind, label, reason: null, next: null, step: null, waitingOn: [], ownerAction: null, ...extra,
@@ -231,6 +243,14 @@ export class ProgressContext {
         ownerAction: { kind: 'ack', id: task.id, title: task.title },
       })
     }
+    const roleQuestion = this.roleApprovalFor(task)
+    if (roleQuestion) {
+      return status('owner', 'Waiting for your decision', {
+        reason: roleQuestion.title,
+        next: 'Approve or deny it in the decision inbox',
+        ownerAction: { kind: 'decision', id: roleQuestion.id, title: roleQuestion.title },
+      })
+    }
     if (pending.length > 0 || task.state === 'awaiting_approval') {
       const d = pending[0]
       return status('owner', 'Waiting for your decision', {
@@ -248,7 +268,7 @@ export class ProgressContext {
       })
     }
     if (task.state === 'intake') {
-      return status('draft', 'Draft — not released', { next: `Release it when it is ready (maop task revise ${task.id})` })
+      return status('draft', 'Draft — not released', { next: `Release it when it is ready (maop task release ${task.id}, or Release in the dashboard)` })
     }
     if (task.state === 'blocked') {
       return status('blocked', 'Blocked', {
@@ -366,8 +386,10 @@ export class ProgressContext {
     const inTree = rootId ? new Set([rootId, ...this.store.descendants(rootId).map((t) => t.id)]) : null
     const items: NeedsYouItem[] = []
     for (const d of this.store.listDecisions({ status: 'pending', limit: 1000 })) {
-      if (inTree && (!d.taskId || !inTree.has(d.taskId))) continue
-      const task = d.taskId ? this.task(d.taskId) : undefined
+      // a role approval is global; it belongs to a PRD whose work waits for it
+      const roleWait = roleApprovalOf(d)?.waiting.map((w) => w.id).filter((id) => !inTree || inTree.has(id)) ?? []
+      if (inTree && (!d.taskId || !inTree.has(d.taskId)) && roleWait.length === 0) continue
+      const task = d.taskId ? this.task(d.taskId) : roleWait.length ? this.task(roleWait[0]!) : undefined
       items.push({
         kind: 'decision',
         id: d.id,

@@ -104,7 +104,7 @@ export interface PublishCandidate {
 function samePath(a: string, b: string): boolean {
   if (a === b) return true
   try {
-    return realpathSync(a) === realpathSync(b)
+    return realpathSync.native(a) === realpathSync.native(b)
   } catch {
     return false
   }
